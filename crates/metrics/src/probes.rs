@@ -46,6 +46,15 @@ pub struct SystemTimesSample {
     pub user: u64,
 }
 
+/// Raw physical disk PDH counter values collected in a single query tick.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DiskPdhSample {
+    /// `\PhysicalDisk(_Total)\Disk Read Bytes/sec`.
+    pub read_bytes_per_sec: f64,
+    /// `\PhysicalDisk(_Total)\Disk Write Bytes/sec`.
+    pub write_bytes_per_sec: f64,
+}
+
 /// OS probe for physical memory metrics (`GlobalMemoryStatusEx`).
 pub trait MemoryProbe: Send {
     /// Verifies that the memory probe can initialize on this host.
@@ -84,6 +93,18 @@ pub trait CpuFallbackProbe: Send {
     fn read_frequency_mhz(&mut self) -> Result<f64, ProbeError>;
 }
 
+/// OS probe for physical disk PDH counters (`Disk Read Bytes/sec`, `Disk Write Bytes/sec`).
+pub trait DiskPdhProbe: Send {
+    /// Opens the independent Disk PDH query and adds required counters.
+    fn open(&mut self) -> Result<(), ProbeError>;
+
+    /// Closes the Disk PDH query handle if open.
+    fn close(&mut self);
+
+    /// Collects and formats Disk PDH counter values.
+    fn collect(&mut self) -> Result<DiskPdhSample, ProbeError>;
+}
+
 /// Sanitize a percentage value into `0.0..=100.0`, rejecting `NaN` and `Inf`.
 pub(crate) fn sanitize_percent(value: f64) -> Option<f32> {
     if !value.is_finite() {
@@ -98,6 +119,14 @@ pub(crate) fn sanitize_frequency_ghz(value: f64) -> Option<f32> {
         return None;
     }
     Some(value as f32)
+}
+
+/// Sanitize a non-negative throughput in bytes/sec, rejecting `NaN`, `Inf`, and `< 0.0`.
+pub(crate) fn sanitize_bytes_per_sec(value: f64) -> Option<u64> {
+    if !value.is_finite() || value < 0.0 {
+        return None;
+    }
+    Some(value.round() as u64)
 }
 
 struct UnavailableMemoryProbe;
@@ -148,6 +177,20 @@ impl CpuFallbackProbe for UnavailableCpuFallbackProbe {
     }
 }
 
+struct UnavailableDiskPdhProbe;
+
+impl DiskPdhProbe for UnavailableDiskPdhProbe {
+    fn open(&mut self) -> Result<(), ProbeError> {
+        Err(ProbeError::Unavailable("disk pdh probe unavailable".into()))
+    }
+
+    fn close(&mut self) {}
+
+    fn collect(&mut self) -> Result<DiskPdhSample, ProbeError> {
+        Err(ProbeError::Unavailable("disk pdh probe unavailable".into()))
+    }
+}
+
 /// Collection of OS probes injected into [`crate::MetricsSampler`].
 ///
 /// `ProbeBundle::default()` initializes all probes as unavailable stubs so tests
@@ -156,6 +199,7 @@ pub struct ProbeBundle {
     pub(crate) memory: Box<dyn MemoryProbe>,
     pub(crate) cpu_pdh: Box<dyn CpuPdhProbe>,
     pub(crate) cpu_fallback: Box<dyn CpuFallbackProbe>,
+    pub(crate) disk_pdh: Box<dyn DiskPdhProbe>,
 }
 
 impl Default for ProbeBundle {
@@ -164,6 +208,7 @@ impl Default for ProbeBundle {
             memory: Box::new(UnavailableMemoryProbe),
             cpu_pdh: Box::new(UnavailableCpuPdhProbe),
             cpu_fallback: Box::new(UnavailableCpuFallbackProbe),
+            disk_pdh: Box::new(UnavailableDiskPdhProbe),
         }
     }
 }
@@ -175,6 +220,7 @@ impl ProbeBundle {
             memory: crate::memory::native_memory_probe(),
             cpu_pdh: crate::cpu::native_cpu_pdh_probe(),
             cpu_fallback: crate::cpu::native_cpu_fallback_probe(),
+            disk_pdh: crate::disk::native_disk_pdh_probe(),
         }
     }
 
@@ -196,6 +242,13 @@ impl ProbeBundle {
     #[cfg(feature = "test-support")]
     pub fn with_cpu_fallback<P: CpuFallbackProbe + 'static>(mut self, probe: P) -> Self {
         self.cpu_fallback = Box::new(probe);
+        self
+    }
+
+    /// Replaces the physical disk PDH probe.
+    #[cfg(feature = "test-support")]
+    pub fn with_disk_pdh<P: DiskPdhProbe + 'static>(mut self, probe: P) -> Self {
+        self.disk_pdh = Box::new(probe);
         self
     }
 }
