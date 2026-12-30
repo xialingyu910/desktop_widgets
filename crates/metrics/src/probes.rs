@@ -100,6 +100,36 @@ pub struct GpuPdhSample {
     pub memory_permission_restricted: bool,
 }
 
+/// Raw physical disk PDH counter values collected in a single query tick.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DiskPdhSample {
+    /// `\PhysicalDisk(_Total)\Disk Read Bytes/sec`.
+    pub read_bytes_per_sec: f64,
+    /// `\PhysicalDisk(_Total)\Disk Write Bytes/sec`.
+    pub write_bytes_per_sec: f64,
+}
+
+/// Raw network interface row read from `GetIfTable2` (`MIB_IF_ROW2`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawNetworkInterface {
+    /// Reboot-stable `InterfaceGuid` string.
+    pub interface_guid: String,
+    /// Human-readable adapter name (`Alias`, falling back to `Description`).
+    pub name: String,
+    /// `true` when `MIB_IF_ROW2.Type == IF_TYPE_SOFTWARE_LOOPBACK`.
+    pub is_loopback: bool,
+    /// `MIB_IF_ROW2.InterfaceAndOperStatusFlags.HardwareInterface`.
+    pub is_hardware: bool,
+    /// `MIB_IF_ROW2.InterfaceAndOperStatusFlags.FilterInterface`.
+    pub is_filter: bool,
+    /// `true` when `MIB_IF_ROW2.OperStatus == IfOperStatusUp`.
+    pub is_oper_up: bool,
+    /// Cumulative received octets (`InOctets`).
+    pub in_octets: u64,
+    /// Cumulative transmitted octets (`OutOctets`).
+    pub out_octets: u64,
+}
+
 /// OS probe for physical memory metrics (`GlobalMemoryStatusEx`).
 pub trait MemoryProbe: Send {
     /// Verifies that the memory probe can initialize on this host.
@@ -156,6 +186,29 @@ pub trait GpuPdhProbe: Send {
     fn collect(&mut self) -> Result<GpuPdhSample, ProbeError>;
 }
 
+/// OS probe for physical disk PDH counters (`Disk Read Bytes/sec`, `Disk Write Bytes/sec`).
+pub trait DiskPdhProbe: Send {
+    /// Opens the independent Disk PDH query and adds required counters.
+    fn open(&mut self) -> Result<(), ProbeError>;
+
+    /// Closes the Disk PDH query handle if open.
+    fn close(&mut self);
+
+    /// Collects and formats Disk PDH counter values.
+    fn collect(&mut self) -> Result<DiskPdhSample, ProbeError>;
+}
+
+/// OS probe for network interface table snapshots (`GetIfTable2`).
+pub trait NetworkProbe: Send {
+    /// Verifies that the network probe can initialize on this host.
+    fn check_setup(&mut self) -> Result<(), ProbeError> {
+        Ok(())
+    }
+
+    /// Reads the current snapshot of OS network interfaces.
+    fn read_interfaces(&mut self) -> Result<Vec<RawNetworkInterface>, ProbeError>;
+}
+
 /// Sanitize a percentage value into `0.0..=100.0`, rejecting `NaN` and `Inf`.
 pub(crate) fn sanitize_percent(value: f64) -> Option<f32> {
     if !value.is_finite() {
@@ -170,6 +223,14 @@ pub(crate) fn sanitize_frequency_ghz(value: f64) -> Option<f32> {
         return None;
     }
     Some(value as f32)
+}
+
+/// Sanitize a non-negative throughput in bytes/sec, rejecting `NaN`, `Inf`, and `< 0.0`.
+pub(crate) fn sanitize_bytes_per_sec(value: f64) -> Option<u64> {
+    if !value.is_finite() || value < 0.0 {
+        return None;
+    }
+    Some(value.round() as u64)
 }
 
 struct UnavailableMemoryProbe;
@@ -244,6 +305,32 @@ impl GpuPdhProbe for UnavailableGpuPdhProbe {
     }
 }
 
+struct UnavailableDiskPdhProbe;
+
+impl DiskPdhProbe for UnavailableDiskPdhProbe {
+    fn open(&mut self) -> Result<(), ProbeError> {
+        Err(ProbeError::Unavailable("disk pdh probe unavailable".into()))
+    }
+
+    fn close(&mut self) {}
+
+    fn collect(&mut self) -> Result<DiskPdhSample, ProbeError> {
+        Err(ProbeError::Unavailable("disk pdh probe unavailable".into()))
+    }
+}
+
+struct UnavailableNetworkProbe;
+
+impl NetworkProbe for UnavailableNetworkProbe {
+    fn check_setup(&mut self) -> Result<(), ProbeError> {
+        Err(ProbeError::Unavailable("network probe unavailable".into()))
+    }
+
+    fn read_interfaces(&mut self) -> Result<Vec<RawNetworkInterface>, ProbeError> {
+        Err(ProbeError::Unavailable("network probe unavailable".into()))
+    }
+}
+
 /// Collection of OS probes injected into [`crate::MetricsSampler`].
 ///
 /// `ProbeBundle::default()` initializes all probes as unavailable stubs so tests
@@ -254,6 +341,8 @@ pub struct ProbeBundle {
     pub(crate) cpu_fallback: Box<dyn CpuFallbackProbe>,
     pub(crate) gpu_discovery: Box<dyn GpuDiscoveryProbe>,
     pub(crate) gpu_pdh: Box<dyn GpuPdhProbe>,
+    pub(crate) disk_pdh: Box<dyn DiskPdhProbe>,
+    pub(crate) network: Box<dyn NetworkProbe>,
 }
 
 impl Default for ProbeBundle {
@@ -264,6 +353,8 @@ impl Default for ProbeBundle {
             cpu_fallback: Box::new(UnavailableCpuFallbackProbe),
             gpu_discovery: Box::new(UnavailableGpuDiscoveryProbe),
             gpu_pdh: Box::new(UnavailableGpuPdhProbe),
+            disk_pdh: Box::new(UnavailableDiskPdhProbe),
+            network: Box::new(UnavailableNetworkProbe),
         }
     }
 }
@@ -277,6 +368,8 @@ impl ProbeBundle {
             cpu_fallback: crate::cpu::native_cpu_fallback_probe(),
             gpu_discovery: crate::gpu::native_gpu_discovery_probe(),
             gpu_pdh: crate::gpu::native_gpu_pdh_probe(),
+            disk_pdh: crate::disk::native_disk_pdh_probe(),
+            network: crate::network::native_network_probe(),
         }
     }
 
@@ -312,6 +405,20 @@ impl ProbeBundle {
     #[cfg(feature = "test-support")]
     pub fn with_gpu_pdh<P: GpuPdhProbe + 'static>(mut self, probe: P) -> Self {
         self.gpu_pdh = Box::new(probe);
+        self
+    }
+
+    /// Replaces the physical disk PDH probe.
+    #[cfg(feature = "test-support")]
+    pub fn with_disk_pdh<P: DiskPdhProbe + 'static>(mut self, probe: P) -> Self {
+        self.disk_pdh = Box::new(probe);
+        self
+    }
+
+    /// Replaces the network interface probe (`GetIfTable2`).
+    #[cfg(feature = "test-support")]
+    pub fn with_network<P: NetworkProbe + 'static>(mut self, probe: P) -> Self {
+        self.network = Box::new(probe);
         self
     }
 }
