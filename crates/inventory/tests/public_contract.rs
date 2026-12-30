@@ -14,35 +14,7 @@ fn public_contract_types_and_traits_match_c02_v1() {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<InventoryScanner>();
 
-    let scanner = InventoryScanner::default();
-    let empty = HardwareInventory::default();
-    // scan() must never panic: it succeeds once any native channel produces data,
-    // or returns SourceFailed cleanly when no channel is available in the environment.
-    match scanner.scan() {
-        Ok(inv) => {
-            let summary = InventoryScanner::format_sanitized_summary(&inv);
-            assert!(!summary.is_empty());
-            assert!(!summary.contains("N/A"));
-        }
-        Err(InventoryError::SourceFailed(_)) => {}
-        Err(other) => panic!("unexpected scan error on contract smoke check: {other:?}"),
-    }
-
-    // refresh_volumes() must preserve current volumes unchanged when volume enumeration fails.
-    let existing = HardwareInventory {
-        storage: StorageInventory {
-            volumes: vec![LogicalVolumeInfo {
-                mount_point: "C:\\".into(),
-                label: Some("System".into()),
-                file_system: Some("NTFS".into()),
-                total_bytes: 512 * GIB,
-                free_bytes: 200 * GIB,
-            }],
-            ..Default::default()
-        },
-        ..empty
-    };
-    assert_eq!(scanner.refresh_volumes(&existing), existing);
+    let _scanner = InventoryScanner::default();
 
     // InventoryError Display and Error impls
     let err_timeout: Box<dyn std::error::Error> = Box::new(InventoryError::Timeout);
@@ -52,6 +24,233 @@ fn public_contract_types_and_traits_match_c02_v1() {
     assert!(!err_timeout.to_string().is_empty());
     assert!(!err_busy.to_string().is_empty());
     assert!(err_failed.to_string().contains("boom"));
+}
+
+#[cfg(windows)]
+#[test]
+fn live_unprivileged_scan_collects_win32_core_categories_without_sensitive_identifiers() {
+    let scanner = InventoryScanner::new();
+    let inv = scanner
+        .scan()
+        .expect("unprivileged Windows scan should return hardware inventory");
+
+    // CPU
+    assert!(
+        inv.cpu.name.as_deref().is_some_and(|s| !s.is_empty()),
+        "expected non-empty CPU name: {:?}",
+        inv.cpu
+    );
+    let phys = inv.cpu.physical_cores.expect("expected physical_cores");
+    let logical = inv
+        .cpu
+        .logical_processors
+        .expect("expected logical_processors");
+    assert!(phys > 0, "physical_cores must be > 0");
+    assert!(
+        logical >= phys,
+        "logical_processors ({logical}) must be >= physical_cores ({phys})"
+    );
+    assert!(
+        inv.cpu.architecture.is_some(),
+        "expected CPU architecture: {:?}",
+        inv.cpu
+    );
+
+    // Memory total fallback
+    assert!(
+        inv.memory.total_bytes.is_some_and(|b| b > 0),
+        "expected positive memory total_bytes: {:?}",
+        inv.memory
+    );
+
+    // Logical volumes
+    assert!(
+        !inv.storage.volumes.is_empty(),
+        "expected at least one ready logical volume"
+    );
+    for vol in &inv.storage.volumes {
+        assert!(!vol.mount_point.is_empty());
+        assert!(vol.total_bytes > 0);
+        assert!(vol.free_bytes <= vol.total_bytes);
+    }
+    for pair in inv.storage.volumes.windows(2) {
+        assert!(
+            pair[0].mount_point.to_ascii_uppercase() <= pair[1].mount_point.to_ascii_uppercase(),
+            "volumes must be sorted ascending by mount_point: {:?}",
+            inv.storage.volumes
+        );
+    }
+
+    // Active physical networks (may be empty in offline environments, but every returned item must be valid)
+    for nic in &inv.networks {
+        assert!(!nic.name.is_empty());
+        assert!(nic.is_connected, "only connected NICs should be returned");
+    }
+    for pair in inv.networks.windows(2) {
+        assert!(
+            pair[0].link_speed_mbps >= pair[1].link_speed_mbps,
+            "networks must be sorted descending by link_speed_mbps: {:?}",
+            inv.networks
+        );
+    }
+
+    // OS
+    let product = inv
+        .os
+        .product_name
+        .as_deref()
+        .expect("expected OS product_name");
+    assert!(!product.is_empty());
+    let build = inv
+        .os
+        .build_number
+        .as_deref()
+        .expect("expected OS build_number");
+    assert!(!build.is_empty());
+    if let Some(major_build) = build.split('.').next().and_then(|s| s.parse::<u32>().ok())
+        && major_build >= 22_000
+    {
+        assert!(
+            !product.contains("Windows 10"),
+            "Windows 11 build {build} must not report Windows 10 product_name: {product:?}"
+        );
+    }
+    assert!(inv.os.architecture.is_some(), "expected OS architecture");
+
+    // Sanitized summary must render cleanly and never leak MAC addresses or UUIDs
+    let summary = InventoryScanner::format_sanitized_summary(&inv);
+    assert!(!summary.contains("N/A"));
+    assert!(
+        !contains_mac_or_uuid(&summary),
+        "summary must not contain MAC or UUID:\n{summary}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn live_refresh_volumes_updates_volumes_while_preserving_other_categories_disks_and_note() {
+    let scanner = InventoryScanner::new();
+    let existing = HardwareInventory {
+        cpu: CpuInventory {
+            name: Some("Sentinel CPU".into()),
+            physical_cores: Some(8),
+            logical_processors: Some(16),
+            ..Default::default()
+        },
+        memory: MemoryInventory {
+            total_bytes: Some(32 * GIB),
+            modules: vec![MemoryModuleInfo {
+                slot: Some("DIMM_A1".into()),
+                capacity_bytes: Some(32 * GIB),
+                ..Default::default()
+            }],
+        },
+        gpus: vec![GpuInventory {
+            name: "Sentinel GPU".into(),
+            vendor: Some("NVIDIA".into()),
+            dedicated_vram_bytes: Some(16 * GIB),
+            driver_version: Some("560.00".into()),
+            is_discrete: true,
+        }],
+        motherboard_bios: MotherboardBiosInventory {
+            board_manufacturer: Some("Sentinel Board Co.".into()),
+            board_product: Some("SB-1000".into()),
+            ..Default::default()
+        },
+        storage: StorageInventory {
+            disks: vec![PhysicalDiskInfo {
+                model: "Sentinel NVMe".into(),
+                interface_type: Some("NVMe".into()),
+                media_type: Some("SSD".into()),
+                size_bytes: Some(TIB),
+            }],
+            volumes: vec![LogicalVolumeInfo {
+                mount_point: "Q:\\".into(),
+                label: Some("Stale".into()),
+                file_system: Some("FAT32".into()),
+                total_bytes: 1234,
+                free_bytes: 567,
+            }],
+        },
+        networks: vec![NetworkAdapterInventory {
+            name: "Sentinel NIC".into(),
+            description: Some("Sentinel Adapter".into()),
+            link_speed_mbps: Some(1000),
+            is_connected: true,
+        }],
+        os: OsInventory {
+            product_name: Some("Sentinel OS".into()),
+            display_version: Some("24H2".into()),
+            build_number: Some("26100.1".into()),
+            architecture: Some("x64".into()),
+        },
+        partial_degradation_note: Some("保留的降级说明".into()),
+    };
+
+    let refreshed = scanner.refresh_volumes(&existing);
+
+    assert!(
+        !refreshed.storage.volumes.is_empty(),
+        "refresh_volumes should enumerate real logical volumes on Windows"
+    );
+    assert_ne!(refreshed.storage.volumes, existing.storage.volumes);
+    for vol in &refreshed.storage.volumes {
+        assert!(vol.total_bytes > 0);
+        assert!(vol.free_bytes <= vol.total_bytes);
+    }
+
+    // All non-volume fields, disks, and degradation note must remain untouched.
+    assert_eq!(refreshed.cpu, existing.cpu);
+    assert_eq!(refreshed.memory, existing.memory);
+    assert_eq!(refreshed.gpus, existing.gpus);
+    assert_eq!(refreshed.motherboard_bios, existing.motherboard_bios);
+    assert_eq!(refreshed.storage.disks, existing.storage.disks);
+    assert_eq!(refreshed.networks, existing.networks);
+    assert_eq!(refreshed.os, existing.os);
+    assert_eq!(
+        refreshed.partial_degradation_note,
+        existing.partial_degradation_note
+    );
+}
+
+#[cfg(windows)]
+fn contains_mac_or_uuid(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    for i in 0..bytes.len() {
+        // UUID: 8-4-4-4-12 hex
+        if i + 36 <= bytes.len() {
+            let s = &bytes[i..i + 36];
+            let is_uuid = s.iter().enumerate().all(|(pos, &b)| {
+                if matches!(pos, 8 | 13 | 18 | 23) {
+                    b == b'-'
+                } else {
+                    b.is_ascii_hexdigit()
+                }
+            });
+            if is_uuid {
+                return true;
+            }
+        }
+        // MAC: XX:XX:XX:XX:XX:XX or XX-XX-XX-XX-XX-XX
+        if i + 17 <= bytes.len() {
+            let sep = bytes[i + 2];
+            if (sep == b':' || sep == b'-')
+                && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+                && (i + 17 == bytes.len() || !bytes[i + 17].is_ascii_alphanumeric())
+            {
+                let is_mac = (0..6).all(|g| {
+                    let base = i + g * 3;
+                    bytes[base].is_ascii_hexdigit()
+                        && bytes[base + 1].is_ascii_hexdigit()
+                        && (g == 5 || bytes[base + 2] == sep)
+                });
+                if is_mac {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 #[test]
