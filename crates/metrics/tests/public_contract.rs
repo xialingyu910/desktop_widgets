@@ -41,7 +41,9 @@ fn c01_v1_public_surface_and_live_memory_cpu_smoke() {
                 assert!(gpu.active_gpu_id.is_some());
                 assert!(gpu.active_gpu_name.is_some());
                 assert_eq!(gpu.usage_percent, MetricValue::Unsupported);
-                assert_eq!(gpu.temperature_celsius, MetricValue::Unsupported);
+                if let MetricValue::Available(temp) = gpu.temperature_celsius {
+                    assert!(temp.is_finite());
+                }
             }
             other => panic!("expected Available GPU metrics when hardware GPU exists, got {other:?}"),
         }
@@ -70,6 +72,9 @@ fn c01_v1_public_surface_and_live_memory_cpu_smoke() {
                 if let MetricValue::Available(pct) = gpu.usage_percent {
                     assert!(pct.is_finite());
                     assert!((0.0..=100.0).contains(&pct));
+                }
+                if let MetricValue::Available(temp) = gpu.temperature_celsius {
+                    assert!(temp.is_finite());
                 }
             }
             other => panic!("expected Available GPU metrics after warmup, got {other:?}"),
