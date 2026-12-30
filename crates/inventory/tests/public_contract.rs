@@ -16,12 +16,17 @@ fn public_contract_types_and_traits_match_c02_v1() {
 
     let scanner = InventoryScanner::default();
     let empty = HardwareInventory::default();
-    // scan() must cleanly return Ok or SourceFailed (never panic), depending on available channels/hardware.
-    let scan_result = scanner.scan();
-    assert!(matches!(
-        scan_result,
-        Ok(_) | Err(InventoryError::SourceFailed(_))
-    ));
+    // scan() must never panic: it succeeds once any native channel produces data,
+    // or returns SourceFailed cleanly when no channel is available in the environment.
+    match scanner.scan() {
+        Ok(inv) => {
+            let summary = InventoryScanner::format_sanitized_summary(&inv);
+            assert!(!summary.is_empty());
+            assert!(!summary.contains("N/A"));
+        }
+        Err(InventoryError::SourceFailed(_)) => {}
+        Err(other) => panic!("unexpected scan error on contract smoke check: {other:?}"),
+    }
 
     // refresh_volumes() must preserve current volumes unchanged when volume enumeration fails.
     let existing = HardwareInventory {
