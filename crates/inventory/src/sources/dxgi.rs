@@ -60,6 +60,28 @@ struct DisplayDriverEntry {
     driver_version: String,
 }
 
+const WIN32_ERROR_SUCCESS: u32 = 0;
+const WIN32_ERROR_MORE_DATA: u32 = 234;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RegEnumAction {
+    Accept { next: Option<u32> },
+    Skip { next: Option<u32> },
+    Stop,
+}
+
+fn next_reg_enum_action(status_code: u32, index: u32) -> RegEnumAction {
+    match status_code {
+        WIN32_ERROR_SUCCESS => RegEnumAction::Accept {
+            next: index.checked_add(1),
+        },
+        WIN32_ERROR_MORE_DATA => RegEnumAction::Skip {
+            next: index.checked_add(1),
+        },
+        _ => RegEnumAction::Stop,
+    }
+}
+
 /// Collects physical GPU adapters, dedicated VRAM, discrete classification,
 /// and Display Class driver versions via DXGI/D3DKMT.
 pub(crate) fn collect_dxgi() -> Result<Vec<GpuInventory>, String> {
@@ -79,7 +101,7 @@ mod win_impl {
     use std::mem::{size_of, transmute};
 
     use contracts::GpuInventory;
-    use windows::Win32::Foundation::{ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, FreeLibrary, HMODULE};
+    use windows::Win32::Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS, FreeLibrary, HMODULE};
     use windows::Win32::Graphics::Dxgi::{
         CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_NOT_FOUND, IDXGIFactory1,
     };
@@ -91,7 +113,13 @@ mod win_impl {
     use windows::core::{PCWSTR, PWSTR, s, w};
 
     use super::{
-        AdapterLuid, D3dkmtAdapterType, DisplayDriverEntry, RawDxgiAdapter, build_gpu_inventory,
+        AdapterLuid, D3dkmtAdapterType, DisplayDriverEntry, RawDxgiAdapter, RegEnumAction,
+        WIN32_ERROR_MORE_DATA, WIN32_ERROR_SUCCESS, build_gpu_inventory, next_reg_enum_action,
+    };
+
+    const _: () = {
+        assert!(WIN32_ERROR_SUCCESS == ERROR_SUCCESS.0);
+        assert!(WIN32_ERROR_MORE_DATA == ERROR_MORE_DATA.0);
     };
 
     const KMTQAITYPE_ADAPTERTYPE: u32 = 15;
@@ -313,16 +341,23 @@ mod win_impl {
                     None,
                 )
             };
-            if enum_status == ERROR_NO_MORE_ITEMS {
-                break;
-            }
-            if enum_status == ERROR_SUCCESS {
-                let name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
-                if !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit()) {
-                    subkey_names.push(name);
+            match next_reg_enum_action(enum_status.0, index) {
+                RegEnumAction::Accept { next } => {
+                    let name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+                    if !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit()) {
+                        subkey_names.push(name);
+                    }
+                    match next {
+                        Some(next_idx) => index = next_idx,
+                        None => break,
+                    }
                 }
+                RegEnumAction::Skip { next } => match next {
+                    Some(next_idx) => index = next_idx,
+                    None => break,
+                },
+                RegEnumAction::Stop => break,
             }
-            index = index.saturating_add(1);
         }
 
         subkey_names.sort();
@@ -1092,6 +1127,44 @@ mod tests {
             timeout_note.contains("DXGI") && timeout_note.contains("超时"),
             "unexpected timeout note: {timeout_note}"
         );
+    }
+
+    #[test]
+    fn reg_enum_action_stops_on_errors_and_overflow_and_skips_more_data() {
+        const ERROR_ACCESS_DENIED: u32 = 5;
+        const ERROR_INVALID_HANDLE: u32 = 6;
+        const ERROR_NO_MORE_ITEMS: u32 = 259;
+        const ERROR_KEY_DELETED: u32 = 1018;
+
+        assert_eq!(
+            next_reg_enum_action(WIN32_ERROR_SUCCESS, 0),
+            RegEnumAction::Accept { next: Some(1) }
+        );
+        assert_eq!(
+            next_reg_enum_action(WIN32_ERROR_SUCCESS, u32::MAX),
+            RegEnumAction::Accept { next: None }
+        );
+        assert_eq!(
+            next_reg_enum_action(WIN32_ERROR_MORE_DATA, 4),
+            RegEnumAction::Skip { next: Some(5) }
+        );
+        assert_eq!(
+            next_reg_enum_action(WIN32_ERROR_MORE_DATA, u32::MAX),
+            RegEnumAction::Skip { next: None }
+        );
+
+        for terminal_err in [
+            ERROR_NO_MORE_ITEMS,
+            ERROR_ACCESS_DENIED,
+            ERROR_INVALID_HANDLE,
+            ERROR_KEY_DELETED,
+        ] {
+            assert_eq!(
+                next_reg_enum_action(terminal_err, 0),
+                RegEnumAction::Stop,
+                "Win32 error {terminal_err} must terminate enumeration immediately"
+            );
+        }
     }
 
     #[cfg(windows)]

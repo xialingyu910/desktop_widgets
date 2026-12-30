@@ -2,8 +2,8 @@ use contracts::{CpuInventory, MemoryModuleInfo, MotherboardBiosInventory};
 use smbioslib::{
     BoardType, MemoryDeviceType, MemoryDeviceTypeData, MemoryIndicatedSize, MemorySize,
     MemorySizeExtended, MemorySpeed, MemorySpeedExtended, ProcessorSpeed, ProcessorType,
-    SMBiosBaseboardInformation, SMBiosData, SMBiosInformation, SMBiosMemoryDevice,
-    SMBiosProcessorInformation, SMBiosString, table_load_from_device,
+    SMBiosBaseboardInformation, SMBiosData as RawSmbiosTable, SMBiosInformation,
+    SMBiosMemoryDevice, SMBiosProcessorInformation, SMBiosString, table_load_from_device,
 };
 
 use super::SmbiosData;
@@ -19,11 +19,11 @@ pub(crate) fn collect_smbios() -> Result<SmbiosData, String> {
 
 #[cfg(test)]
 pub(crate) fn parse_smbios_raw(raw: Vec<u8>) -> Result<SmbiosData, String> {
-    let table = SMBiosData::from_vec_and_version(raw, None);
+    let table = RawSmbiosTable::from_vec_and_version(raw, None);
     parse_smbios_data(&table)
 }
 
-fn parse_smbios_data(table: &SMBiosData) -> Result<SmbiosData, String> {
+fn parse_smbios_data(table: &RawSmbiosTable) -> Result<SmbiosData, String> {
     if table.iter().next().is_none() {
         return Err("SMBIOS table is empty or malformed".into());
     }
@@ -43,7 +43,7 @@ fn clean_smbios_string(field: SMBiosString) -> Option<String> {
     field.to_utf8_lossy().and_then(|s| clean_text(&s))
 }
 
-fn parse_motherboard_bios(table: &SMBiosData) -> MotherboardBiosInventory {
+fn parse_motherboard_bios(table: &RawSmbiosTable) -> MotherboardBiosInventory {
     let mut mb = MotherboardBiosInventory::default();
 
     for bios in table.defined_struct_iter::<SMBiosInformation<'_>>() {
@@ -95,7 +95,7 @@ fn valid_processor_speed(speed: Option<ProcessorSpeed>) -> Option<u32> {
     }
 }
 
-fn parse_cpu_supplement(table: &SMBiosData) -> CpuInventory {
+fn parse_cpu_supplement(table: &RawSmbiosTable) -> CpuInventory {
     let mut cpu = CpuInventory::default();
 
     // Filter out explicitly unpopulated sockets and non-central processors.
@@ -205,7 +205,7 @@ fn format_memory_type(ty: Option<MemoryDeviceTypeData>) -> Option<String> {
     Some(label.to_string())
 }
 
-fn parse_memory_modules(table: &SMBiosData) -> Vec<MemoryModuleInfo> {
+fn parse_memory_modules(table: &RawSmbiosTable) -> Vec<MemoryModuleInfo> {
     const KIB: u64 = 1024;
     const MIB: u64 = 1024 * KIB;
 

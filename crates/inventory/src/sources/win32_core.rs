@@ -45,7 +45,10 @@ struct RawNetworkRow {
 
 fn non_empty_trimmed(value: Option<String>) -> Option<String> {
     value
-        .map(|s| s.trim().trim_matches('\0').to_string())
+        .map(|s| {
+            s.trim_matches(|c: char| c == '\0' || c.is_whitespace())
+                .to_string()
+        })
         .filter(|s| !s.is_empty())
 }
 
@@ -100,10 +103,7 @@ fn filter_and_sort_volumes(candidates: Vec<RawVolumeCandidate>) -> Vec<LogicalVo
             if !should_include_drive_type(candidate.drive_type) {
                 return None;
             }
-            let mount_point = candidate.mount_point.trim().trim_matches('\0').to_string();
-            if mount_point.is_empty() {
-                return None;
-            }
+            let mount_point = non_empty_trimmed(Some(candidate.mount_point))?;
             let (total_bytes, free_bytes) = candidate.capacity?;
             if total_bytes == 0 {
                 return None;
@@ -688,29 +688,12 @@ mod win32_impl {
     }
 
     fn has_any_core_data(data: &Win32CoreData) -> bool {
-        let has_cpu = data.cpu.name.is_some()
-            || data.cpu.manufacturer.is_some()
-            || data.cpu.physical_cores.is_some()
-            || data.cpu.logical_processors.is_some()
-            || data.cpu.base_clock_mhz.is_some()
-            || data.cpu.architecture.is_some();
-        let has_mb = data.motherboard_bios.board_manufacturer.is_some()
-            || data.motherboard_bios.board_product.is_some()
-            || data.motherboard_bios.board_version.is_some()
-            || data.motherboard_bios.bios_vendor.is_some()
-            || data.motherboard_bios.bios_version.is_some()
-            || data.motherboard_bios.bios_release_date.is_some();
-        let has_os = data.os.product_name.is_some()
-            || data.os.display_version.is_some()
-            || data.os.build_number.is_some()
-            || data.os.architecture.is_some();
-
-        has_cpu
+        data.cpu != CpuInventory::default()
             || data.memory_total_bytes.is_some()
-            || has_mb
+            || data.motherboard_bios != MotherboardBiosInventory::default()
             || !data.volumes.is_empty()
             || !data.networks.is_empty()
-            || has_os
+            || data.os != OsInventory::default()
     }
 
     pub(super) fn collect_win32_core() -> Result<Win32CoreData, String> {
@@ -1019,5 +1002,36 @@ mod tests {
         assert_eq!(nics[3].name, "USB Gigabit Ethernet");
         assert_eq!(nics[3].link_speed_mbps, None);
         assert!(nics[3].is_connected);
+    }
+
+    #[test]
+    fn nul_wrapped_whitespace_is_trimmed_to_empty() {
+        assert_eq!(non_empty_trimmed(Some("\0   \0".into())), None);
+        assert_eq!(non_empty_trimmed(Some("  \0\t\0  ".into())), None);
+        assert_eq!(
+            non_empty_trimmed(Some("\0  C:\\  \0".into())),
+            Some("C:\\".into())
+        );
+
+        let volumes = filter_and_sort_volumes(vec![
+            RawVolumeCandidate {
+                mount_point: "\0   \0".into(),
+                drive_type: DRIVE_TYPE_FIXED,
+                label: Some("Ghost".into()),
+                file_system: Some("NTFS".into()),
+                capacity: Some((1000, 500)),
+            },
+            RawVolumeCandidate {
+                mount_point: "\0 C:\\ \0".into(),
+                drive_type: DRIVE_TYPE_FIXED,
+                label: Some("\0   \0".into()),
+                file_system: Some("NTFS".into()),
+                capacity: Some((1000, 500)),
+            },
+        ]);
+
+        assert_eq!(volumes.len(), 1);
+        assert_eq!(volumes[0].mount_point, "C:\\");
+        assert_eq!(volumes[0].label, None);
     }
 }

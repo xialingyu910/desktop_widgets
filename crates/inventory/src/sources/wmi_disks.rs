@@ -153,7 +153,7 @@ mod win_impl {
         WBEM_FLAG_FORWARD_ONLY, WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_S_FALSE, WBEM_S_TIMEDOUT,
         WbemLocator,
     };
-    use windows::core::{BSTR, HRESULT, PCWSTR, VARIANT, w};
+    use windows::core::{BSTR, HRESULT, IUnknown, Interface, PCWSTR, Param, VARIANT, w};
 
     use super::{
         MSFT_PHYSICAL_DISK_QUERY, RawMsftPhysicalDisk, RawWin32DiskDrive, WIN32_DISK_DRIVE_QUERY,
@@ -242,16 +242,14 @@ mod win_impl {
         query_win32_disk_drives(&locator)
     }
 
-    fn connect_namespace(locator: &IWbemLocator, namespace: &str) -> Result<IWbemServices, String> {
-        let ns = BSTR::from(namespace);
-        let empty = BSTR::new();
-        let services =
-            unsafe { locator.ConnectServer(&ns, &empty, &empty, &empty, 0, &empty, None) }
-                .map_err(|err| format!("IWbemLocator::ConnectServer({namespace}) failed: {err}"))?;
-
+    fn set_proxy_blanket<T>(proxy: &T, context: &str) -> Result<(), String>
+    where
+        T: Interface,
+        for<'a> &'a T: Param<IUnknown>,
+    {
         unsafe {
             CoSetProxyBlanket(
-                &services,
+                proxy,
                 RPC_C_AUTHN_WINNT,
                 RPC_C_AUTHZ_NONE,
                 PCWSTR::null(),
@@ -261,15 +259,24 @@ mod win_impl {
                 EOAC_NONE,
             )
         }
-        .map_err(|err| format!("CoSetProxyBlanket({namespace}) failed: {err}"))?;
+        .map_err(|err| format!("CoSetProxyBlanket({context}) failed: {err}"))
+    }
 
+    fn connect_namespace(locator: &IWbemLocator, namespace: &str) -> Result<IWbemServices, String> {
+        let ns = BSTR::from(namespace);
+        let empty = BSTR::new();
+        let services =
+            unsafe { locator.ConnectServer(&ns, &empty, &empty, &empty, 0, &empty, None) }
+                .map_err(|err| format!("IWbemLocator::ConnectServer({namespace}) failed: {err}"))?;
+
+        set_proxy_blanket(&services, namespace)?;
         Ok(services)
     }
 
     fn exec_wql(services: &IWbemServices, query: &str) -> Result<IEnumWbemClassObject, String> {
         let lang = BSTR::from("WQL");
         let wql = BSTR::from(query);
-        unsafe {
+        let enumerator = unsafe {
             services.ExecQuery(
                 &lang,
                 &wql,
@@ -277,7 +284,12 @@ mod win_impl {
                 None,
             )
         }
-        .map_err(|err| format!("IWbemServices::ExecQuery failed: {err}"))
+        .map_err(|err| format!("IWbemServices::ExecQuery failed: {err}"))?;
+
+        // Apply IMPERSONATE blanket to the enumerator proxy as well so `Next()` succeeds
+        // even when a GUI host initialized process-wide COM security with IDENTIFY.
+        set_proxy_blanket(&enumerator, "IEnumWbemClassObject")?;
+        Ok(enumerator)
     }
 
     fn for_each_wmi_object<F>(enumerator: &IEnumWbemClassObject, mut visit: F) -> Result<(), String>

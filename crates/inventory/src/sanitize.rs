@@ -198,8 +198,8 @@ pub(crate) fn sanitize_volumes(volumes: Vec<LogicalVolumeInfo>) -> Vec<LogicalVo
     let mut cleaned: Vec<LogicalVolumeInfo> = volumes
         .into_iter()
         .filter_map(|vol| {
-            let mount_point = vol.mount_point.trim().trim_matches('\0').to_string();
-            if mount_point.is_empty() || vol.total_bytes == 0 {
+            let mount_point = clean_text(&vol.mount_point)?;
+            if vol.total_bytes == 0 {
                 return None;
             }
             let free_bytes = vol.free_bytes.min(vol.total_bytes);
@@ -699,5 +699,84 @@ mod tests {
             nic_names,
             vec!["Ethernet 2", "Alpha NIC", "Wi-Fi", "Fallback NIC"]
         );
+    }
+
+    #[test]
+    fn sanitize_volumes_scrubs_mount_point_identifiers_control_chars_and_placeholders() {
+        let volumes = sanitize_volumes(vec![
+            LogicalVolumeInfo {
+                mount_point: "  C:\\\0  ".into(),
+                label: Some("System".into()),
+                file_system: Some("NTFS".into()),
+                total_bytes: 500,
+                free_bytes: 200,
+            },
+            LogicalVolumeInfo {
+                mount_point: "\\\\?\\Volume{550e8400-e29b-41d4-a716-446655440000}\\".into(),
+                label: Some("Recovery".into()),
+                file_system: Some("NTFS".into()),
+                total_bytes: 500,
+                free_bytes: 200,
+            },
+            LogicalVolumeInfo {
+                mount_point: "D:\\\r\nInjected\0Line".into(),
+                label: None,
+                file_system: None,
+                total_bytes: 500,
+                free_bytes: 200,
+            },
+            LogicalVolumeInfo {
+                mount_point: "{550e8400-e29b-41d4-a716-446655440000}".into(),
+                total_bytes: 500,
+                free_bytes: 200,
+                ..Default::default()
+            },
+            LogicalVolumeInfo {
+                mount_point: "00:1A:2B:3C:4D:5E".into(),
+                total_bytes: 500,
+                free_bytes: 200,
+                ..Default::default()
+            },
+            LogicalVolumeInfo {
+                mount_point: "N/A".into(),
+                total_bytes: 500,
+                free_bytes: 200,
+                ..Default::default()
+            },
+            LogicalVolumeInfo {
+                mount_point: "Unknown".into(),
+                total_bytes: 500,
+                free_bytes: 200,
+                ..Default::default()
+            },
+            LogicalVolumeInfo {
+                mount_point: "\0   \0".into(),
+                total_bytes: 500,
+                free_bytes: 200,
+                ..Default::default()
+            },
+        ]);
+
+        // Pure UUID, MAC, "N/A", "Unknown", and NUL-wrapped whitespace must be rejected.
+        assert_eq!(volumes.len(), 3, "unexpected volumes: {volumes:?}");
+
+        let mounts: Vec<&str> = volumes.iter().map(|v| v.mount_point.as_str()).collect();
+        assert!(
+            mounts.contains(&"C:\\"),
+            "valid drive root must be kept: {mounts:?}"
+        );
+        for vol in &volumes {
+            assert!(
+                !vol.mount_point
+                    .contains("550e8400-e29b-41d4-a716-446655440000"),
+                "UUID must be scrubbed from mount_point: {:?}",
+                vol.mount_point
+            );
+            assert!(
+                !vol.mount_point.chars().any(char::is_control),
+                "control chars must be scrubbed from mount_point: {:?}",
+                vol.mount_point
+            );
+        }
     }
 }

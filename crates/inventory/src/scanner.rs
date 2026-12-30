@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use contracts::{
     CpuInventory, GpuInventory, HardwareInventory, MemoryInventory, MotherboardBiosInventory,
-    PhysicalDiskInfo, StorageInventory,
+    OsInventory, PhysicalDiskInfo, StorageInventory,
 };
 
 use crate::InventoryError;
@@ -270,7 +270,10 @@ where
         .name(thread_name.into())
         .spawn(move || {
             let _guard = ArcFlagGuard(flag);
-            let result = work();
+            let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
+                Ok(res) => res,
+                Err(_) => Err("worker panicked".into()),
+            };
             let _ = sender.send(wrap(result));
         }) {
         Ok(_) => ChannelState::Pending,
@@ -281,35 +284,41 @@ where
     }
 }
 
-fn resolve_channel<T>(
-    state: ChannelState<T>,
-    key: &str,
-    display_name: &str,
-    succeeded_channels: &mut usize,
-    any_timeout: &mut bool,
-    degradation_reasons: &mut Vec<String>,
-    error_details: &mut Vec<String>,
-) -> Option<T> {
-    match state {
-        ChannelState::Ok(data) => {
-            *succeeded_channels += 1;
-            Some(data)
-        }
-        ChannelState::TimedOut | ChannelState::Pending => {
-            *any_timeout = true;
-            degradation_reasons.push(format!("{display_name} 超时已降级"));
-            error_details.push(format!("{key}: timeout"));
-            None
-        }
-        ChannelState::SkippedBusy => {
-            degradation_reasons.push(format!("{display_name} 上次查询仍在后台挂起已跳过"));
-            error_details.push(format!("{key}: skipped while previous call in flight"));
-            None
-        }
-        ChannelState::Failed(err) => {
-            degradation_reasons.push(format!("{display_name} 采集失败已降级"));
-            error_details.push(format!("{key}: {err}"));
-            None
+#[derive(Default)]
+struct ChannelResolution {
+    succeeded_channels: usize,
+    any_timeout: bool,
+    degradation_reasons: Vec<String>,
+    error_details: Vec<String>,
+}
+
+impl ChannelResolution {
+    fn resolve<T>(&mut self, state: ChannelState<T>, key: &str, display_name: &str) -> Option<T> {
+        match state {
+            ChannelState::Ok(data) => {
+                self.succeeded_channels += 1;
+                Some(data)
+            }
+            ChannelState::TimedOut | ChannelState::Pending => {
+                self.any_timeout = true;
+                self.degradation_reasons
+                    .push(format!("{display_name} 超时已降级"));
+                self.error_details.push(format!("{key}: timeout"));
+                None
+            }
+            ChannelState::SkippedBusy => {
+                self.degradation_reasons
+                    .push(format!("{display_name} 上次查询仍在后台挂起已跳过"));
+                self.error_details
+                    .push(format!("{key}: skipped while previous call in flight"));
+                None
+            }
+            ChannelState::Failed(err) => {
+                self.degradation_reasons
+                    .push(format!("{display_name} 采集失败已降级"));
+                self.error_details.push(format!("{key}: {err}"));
+                None
+            }
         }
     }
 }
@@ -320,66 +329,33 @@ fn finalize_scan(
     dxgi: ChannelState<Vec<GpuInventory>>,
     wmi: ChannelState<Vec<PhysicalDiskInfo>>,
 ) -> Result<HardwareInventory, InventoryError> {
-    let mut degradation_reasons: Vec<String> = Vec::new();
-    let mut error_details: Vec<String> = Vec::new();
-    let mut succeeded_channels = 0usize;
-    let mut any_timeout = false;
+    let mut resolution = ChannelResolution::default();
 
-    let win32_data = resolve_channel(
-        win32,
-        "win32_core",
-        "系统核心信息",
-        &mut succeeded_channels,
-        &mut any_timeout,
-        &mut degradation_reasons,
-        &mut error_details,
-    );
-    let smbios_data = resolve_channel(
-        smbios,
-        "smbios",
-        "主板与内存明细 (SMBIOS)",
-        &mut succeeded_channels,
-        &mut any_timeout,
-        &mut degradation_reasons,
-        &mut error_details,
-    );
-    let dxgi_data = resolve_channel(
-        dxgi,
-        "dxgi",
-        "显卡信息 (DXGI)",
-        &mut succeeded_channels,
-        &mut any_timeout,
-        &mut degradation_reasons,
-        &mut error_details,
-    );
-    let wmi_data = resolve_channel(
-        wmi,
-        "wmi_disks",
-        "物理磁盘信息 (WMI)",
-        &mut succeeded_channels,
-        &mut any_timeout,
-        &mut degradation_reasons,
-        &mut error_details,
-    );
+    let win32_data = resolution.resolve(win32, "win32_core", "系统核心信息");
+    let smbios_data = resolution.resolve(smbios, "smbios", "主板与内存明细 (SMBIOS)");
+    let dxgi_data = resolution.resolve(dxgi, "dxgi", "显卡信息 (DXGI)");
+    let wmi_data = resolution.resolve(wmi, "wmi_disks", "物理磁盘信息 (WMI)");
 
     let mut inventory = merge_channel_data(win32_data, smbios_data, dxgi_data, wmi_data);
 
-    if degradation_reasons.is_empty() {
+    if resolution.degradation_reasons.is_empty() {
         return Ok(inventory);
     }
 
-    if succeeded_channels > 0 && has_any_valid_data(&inventory) {
+    if resolution.succeeded_channels > 0 && has_any_valid_data(&inventory) {
         inventory.partial_degradation_note = Some(format!(
             "部分硬件信息已降级：{}",
-            degradation_reasons.join("；")
+            resolution.degradation_reasons.join("；")
         ));
         return Ok(inventory);
     }
 
-    if any_timeout {
+    if resolution.any_timeout {
         Err(InventoryError::Timeout)
     } else {
-        Err(InventoryError::SourceFailed(error_details.join("; ")))
+        Err(InventoryError::SourceFailed(
+            resolution.error_details.join("; "),
+        ))
     }
 }
 
@@ -405,7 +381,7 @@ fn merge_channel_data(
                 MotherboardBiosInventory::default(),
                 Vec::new(),
                 Vec::new(),
-                contracts::OsInventory::default(),
+                OsInventory::default(),
             ),
         };
 
@@ -438,7 +414,7 @@ fn merge_channel_data(
         .filter_map(|m| m.capacity_bytes)
         .fold(0u64, u64::saturating_add);
     let total_bytes = if dimm_sum > 0 {
-        Some(dimm_sum)
+        Some(win32_mem_total.map_or(dimm_sum, |w| dimm_sum.max(w)))
     } else {
         win32_mem_total
     };
@@ -475,28 +451,13 @@ fn merge_channel_data(
 }
 
 fn has_any_valid_data(inv: &HardwareInventory) -> bool {
-    let has_cpu = inv.cpu.name.is_some()
-        || inv.cpu.manufacturer.is_some()
-        || inv.cpu.physical_cores.is_some()
-        || inv.cpu.logical_processors.is_some()
-        || inv.cpu.base_clock_mhz.is_some()
-        || inv.cpu.architecture.is_some();
-    let has_memory = inv.memory.total_bytes.is_some() || !inv.memory.modules.is_empty();
-    let has_gpus = !inv.gpus.is_empty();
-    let has_mb = inv.motherboard_bios.board_manufacturer.is_some()
-        || inv.motherboard_bios.board_product.is_some()
-        || inv.motherboard_bios.board_version.is_some()
-        || inv.motherboard_bios.bios_vendor.is_some()
-        || inv.motherboard_bios.bios_version.is_some()
-        || inv.motherboard_bios.bios_release_date.is_some();
-    let has_storage = !inv.storage.disks.is_empty() || !inv.storage.volumes.is_empty();
-    let has_networks = !inv.networks.is_empty();
-    let has_os = inv.os.product_name.is_some()
-        || inv.os.display_version.is_some()
-        || inv.os.build_number.is_some()
-        || inv.os.architecture.is_some();
-
-    has_cpu || has_memory || has_gpus || has_mb || has_storage || has_networks || has_os
+    inv.cpu != CpuInventory::default()
+        || inv.memory != MemoryInventory::default()
+        || !inv.gpus.is_empty()
+        || inv.motherboard_bios != MotherboardBiosInventory::default()
+        || inv.storage != StorageInventory::default()
+        || !inv.networks.is_empty()
+        || inv.os != OsInventory::default()
 }
 
 #[cfg(test)]
@@ -1195,5 +1156,93 @@ mod tests {
 
         assert_eq!(scanner.scan(), Err(crate::InventoryError::Timeout));
         let _ = wmi_tx.send(());
+    }
+
+    #[test]
+    fn memory_total_never_undercounts_win32_when_smbios_dimm_sum_is_incomplete() {
+        let mut adapters = FakeAdapters::healthy();
+        adapters.win32_core = Box::new(|| {
+            let mut core = sample_win32();
+            core.memory_total_bytes = Some(31 * GIB);
+            Ok(core)
+        });
+        adapters.smbios = Box::new(|| {
+            Ok(SmbiosData {
+                memory_modules: vec![
+                    MemoryModuleInfo {
+                        slot: Some("DIMM_A1".into()),
+                        capacity_bytes: Some(16 * GIB),
+                        speed_mhz: Some(5600),
+                        memory_type: Some("DDR5".into()),
+                        ..Default::default()
+                    },
+                    MemoryModuleInfo {
+                        slot: Some("DIMM_B1".into()),
+                        capacity_bytes: None, // Unknown size or soldered RAM omitted
+                        speed_mhz: Some(5600),
+                        memory_type: Some("DDR5".into()),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            })
+        });
+
+        let scanner = InventoryScanner::with_adapters_and_timeouts(
+            Arc::new(adapters),
+            ScanTimeouts::default(),
+        );
+        let inv = scanner.scan().expect("scan should succeed");
+        assert_eq!(inv.memory.total_bytes, Some(31 * GIB));
+        assert_eq!(inv.memory.modules.len(), 2);
+    }
+
+    #[test]
+    fn panicked_worker_reports_failed_immediately_without_waiting_for_total_deadline() {
+        let (wmi_tx, wmi_rx) = std::sync::mpsc::channel::<()>();
+        let wmi_rx = std::sync::Mutex::new(Some(wmi_rx));
+
+        let mut adapters = FakeAdapters::healthy();
+        adapters.smbios = Box::new(|| panic!("simulated smbios worker panic"));
+        adapters.wmi_disks = Box::new(move || {
+            let rx = wmi_rx.lock().unwrap().take();
+            if let Some(rx) = rx {
+                let _ = rx.recv();
+            }
+            Ok(sample_disks())
+        });
+
+        let scanner = InventoryScanner::with_adapters_and_timeouts(
+            Arc::new(adapters),
+            ScanTimeouts {
+                wmi_timeout: Duration::from_millis(60),
+                total_timeout: Duration::from_millis(2000),
+            },
+        );
+
+        let started = std::time::Instant::now();
+        let inv = scanner
+            .scan()
+            .expect("panicked smbios + hung wmi should still return partial inventory");
+        let elapsed = started.elapsed();
+
+        let _ = wmi_tx.send(());
+
+        assert!(
+            elapsed < Duration::from_millis(1000),
+            "panicked worker should not stall scan until total_deadline, took {elapsed:?}"
+        );
+        let note = inv
+            .partial_degradation_note
+            .as_deref()
+            .expect("must record degradation note for panicked SMBIOS and timed-out WMI");
+        assert!(
+            note.contains("SMBIOS) 采集失败已降级"),
+            "panicked SMBIOS must be reported as Failed, not TimedOut: {note}"
+        );
+        assert!(
+            note.contains("WMI) 超时已降级"),
+            "hung WMI must be reported as TimedOut: {note}"
+        );
     }
 }
