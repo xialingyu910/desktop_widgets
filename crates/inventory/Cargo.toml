@@ -5,3 +5,4 @@ edition.workspace = true
 
 [dependencies]
 contracts.workspace = true
+smbios-lib = "0.9"
