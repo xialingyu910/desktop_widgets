@@ -1,0 +1,1995 @@
+<!DOCTYPE html>
+<!--
+  THROWAWAY UI PROTOTYPE — NOT PRODUCTION CODE
+  Ticket: #7 设计 Compact View 与 Detail View 的布局与展开交互原型
+  Plan: Three radically different structural variants of Compact View + Detail View
+        (A: Vertical Stack + Anchored Side Popover,
+         B: Horizontal Telemetry Strip + In-Place Expand,
+         C: Mini Ring-Gauge Dashboard + Independent Inspector Window),
+        switchable via ?variant=A|B|C and a floating bottom bar, inside an
+        interactive Windows desktop + taskbar/tray simulator.
+-->
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Desktop Widgets v1 — UI &amp; 交互原型 (Prototype)</title>
+  <style>
+    :root {
+      --font-ui: "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+      --font-mono: "Cascadia Mono", "Consolas", "SFMono-Regular", monospace;
+
+      /* Theme tokens (Dark default) */
+      --card-rgb: 24, 26, 32;
+      --card-alpha: 0.85;
+      --card-border: rgba(255, 255, 255, 0.12);
+      --card-divider: rgba(255, 255, 255, 0.08);
+      --card-shadow: 0 12px 32px rgba(0, 0, 0, 0.42), 0 2px 6px rgba(0, 0, 0, 0.28);
+      --text-primary: #f3f5f8;
+      --text-secondary: #a2abb8;
+      --text-muted: #768091;
+      --surface-subtle: rgba(255, 255, 255, 0.06);
+      --surface-hover: rgba(255, 255, 255, 0.11);
+      --track-bg: rgba(255, 255, 255, 0.10);
+
+      --accent-cpu: #4cc2ff;
+      --accent-ram: #a78bfa;
+      --accent-gpu: #34d399;
+      --accent-disk: #fbbf24;
+      --accent-net: #fb7185;
+      --accent-primary: #60a5fa;
+      --warn-amber: #f59e0b;
+      --danger-red: #f87171;
+
+      --taskbar-h: 44px;
+    }
+
+    [data-theme="light"] {
+      --card-rgb: 248, 250, 252;
+      --card-border: rgba(15, 23, 42, 0.12);
+      --card-divider: rgba(15, 23, 42, 0.08);
+      --card-shadow: 0 12px 30px rgba(15, 23, 42, 0.16), 0 2px 6px rgba(15, 23, 42, 0.08);
+      --text-primary: #0f172a;
+      --text-secondary: #475569;
+      --text-muted: #64748b;
+      --surface-subtle: rgba(15, 23, 42, 0.05);
+      --surface-hover: rgba(15, 23, 42, 0.09);
+      --track-bg: rgba(15, 23, 42, 0.10);
+
+      --accent-cpu: #0284c7;
+      --accent-ram: #7c3aed;
+      --accent-gpu: #059669;
+      --accent-disk: #d97706;
+      --accent-net: #e11d48;
+      --accent-primary: #2563eb;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; }
+
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      font-family: var(--font-ui);
+      font-size: 13px;
+      color: var(--text-primary);
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .mono {
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* ================= DESKTOP BACKDROP ================= */
+    #desktop {
+      position: relative;
+      width: 100vw;
+      height: calc(100vh - var(--taskbar-h));
+      overflow: hidden;
+      transition: background 0.3s ease;
+    }
+    #desktop[data-wallpaper="dark-bloom"] {
+      background:
+        radial-gradient(circle at 78% 24%, rgba(56, 189, 248, 0.32), transparent 44%),
+        radial-gradient(circle at 22% 76%, rgba(139, 92, 246, 0.30), transparent 46%),
+        radial-gradient(circle at 52% 48%, rgba(16, 185, 129, 0.12), transparent 55%),
+        linear-gradient(135deg, #0b1020 0%, #111827 45%, #0f172a 100%);
+    }
+    #desktop[data-wallpaper="light-bloom"] {
+      background:
+        radial-gradient(circle at 76% 24%, rgba(56, 189, 248, 0.38), transparent 44%),
+        radial-gradient(circle at 26% 78%, rgba(196, 181, 253, 0.45), transparent 46%),
+        linear-gradient(135deg, #dbeafe 0%, #e0e7ff 50%, #f1f5f9 100%);
+    }
+    #desktop[data-wallpaper="busy-grid"] {
+      background:
+        repeating-linear-gradient(45deg, rgba(255,255,255,0.06) 0 18px, rgba(0,0,0,0.12) 18px 36px),
+        linear-gradient(120deg, #1e3a8a, #7c2d12, #065f46);
+    }
+
+    /* Desktop icons for visual grounding */
+    .desktop-icons {
+      position: absolute;
+      top: 16px;
+      left: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      z-index: 1;
+      pointer-events: none;
+    }
+    .d-icon {
+      width: 68px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 4px;
+      color: #fff;
+      text-shadow: 0 1px 4px rgba(0, 0, 0, 0.75);
+      font-size: 11px;
+      text-align: center;
+    }
+    .d-icon-box {
+      width: 38px;
+      height: 38px;
+      border-radius: 8px;
+      background: rgba(255, 255, 255, 0.16);
+      border: 1px solid rgba(255, 255, 255, 0.25);
+      display: grid;
+      place-items: center;
+      font-size: 18px;
+    }
+
+    /* ================= SIMULATED FOREGROUND APP WINDOW ================= */
+    #sample-app {
+      position: absolute;
+      left: 120px;
+      top: 68px;
+      width: 500px;
+      height: 310px;
+      border-radius: 10px;
+      background: #1e1e24;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      box-shadow: 0 20px 48px rgba(0, 0, 0, 0.5);
+      color: #e2e8f0;
+      display: flex;
+      flex-direction: column;
+      z-index: 20;
+      transition: opacity 0.2s ease, transform 0.2s ease;
+    }
+    #sample-app.minimized {
+      opacity: 0;
+      transform: translateY(40px) scale(0.95);
+      pointer-events: none;
+    }
+    .app-titlebar {
+      height: 34px;
+      padding: 0 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+      cursor: grab;
+      font-size: 12px;
+      color: #94a3b8;
+    }
+    .app-titlebar:active { cursor: grabbing; }
+    .app-body {
+      padding: 16px;
+      font-size: 12.5px;
+      line-height: 1.65;
+      color: #cbd5e1;
+      overflow: auto;
+    }
+    .app-body code {
+      font-family: var(--font-mono);
+      background: rgba(255, 255, 255, 0.08);
+      padding: 1px 5px;
+      border-radius: 4px;
+      font-size: 11.5px;
+    }
+    .app-close-btn {
+      background: none;
+      border: none;
+      color: #94a3b8;
+      cursor: pointer;
+      padding: 2px 6px;
+      border-radius: 4px;
+    }
+    .app-close-btn:hover { background: rgba(255,255,255,0.1); color: #fff; }
+
+    /* ================= SNAP GUIDE ================= */
+    #snap-guide {
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+      z-index: 90;
+      border: 2px solid transparent;
+      transition: border-color 0.12s ease;
+    }
+    #snap-guide.snap-left { border-left-color: rgba(96, 165, 250, 0.85); }
+    #snap-guide.snap-right { border-right-color: rgba(96, 165, 250, 0.85); }
+    #snap-guide.snap-top { border-top-color: rgba(96, 165, 250, 0.85); }
+    #snap-guide.snap-bottom { border-bottom-color: rgba(96, 165, 250, 0.85); }
+
+    /* ================= SIMULATOR CONTROLS HUD (TOP-LEFT-ISH / TOP-CENTER) ================= */
+    #sim-hud {
+      position: absolute;
+      top: 10px;
+      left: 50%;
+      transform: translateX(-50%);
+      z-index: 120;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+      justify-content: center;
+      padding: 5px 10px;
+      border-radius: 999px;
+      background: rgba(15, 23, 42, 0.86);
+      color: #e2e8f0;
+      border: 1px solid rgba(255, 255, 255, 0.15);
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+      font-size: 11.5px;
+      max-width: 94vw;
+    }
+    #sim-hud .hud-tag {
+      font-weight: 600;
+      color: #93c5fd;
+      padding-right: 4px;
+      border-right: 1px solid rgba(255, 255, 255, 0.16);
+    }
+    #sim-hud button, #sim-hud select {
+      background: rgba(255, 255, 255, 0.09);
+      color: #f1f5f9;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      border-radius: 6px;
+      padding: 3px 8px;
+      font-size: 11.5px;
+      font-family: var(--font-ui);
+      cursor: pointer;
+    }
+    #sim-hud button:hover, #sim-hud select:hover { background: rgba(255, 255, 255, 0.18); }
+    #sim-hud button.active { background: #2563eb; border-color: #60a5fa; color: #fff; }
+    #sim-hud select option { background: #0f172a; color: #f8fafc; }
+
+    /* ================= STATE READOUT (BOTTOM-LEFT ABOVE TASKBAR) ================= */
+    #state-readout {
+      position: absolute;
+      left: 12px;
+      bottom: 12px;
+      z-index: 110;
+      padding: 6px 10px;
+      border-radius: 8px;
+      background: rgba(15, 23, 42, 0.80);
+      border: 1px solid rgba(255, 255, 255, 0.13);
+      color: #cbd5e1;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      line-height: 1.5;
+      pointer-events: none;
+      max-width: 420px;
+    }
+    #state-readout b { color: #93c5fd; font-weight: 600; }
+
+    /* ================= COMPACT VIEW CONTAINER ================= */
+    #compact-widget {
+      position: absolute;
+      border-radius: 12px;
+      background: rgba(var(--card-rgb), var(--card-alpha));
+      border: 1px solid var(--card-border);
+      box-shadow: var(--card-shadow);
+      color: var(--text-primary);
+      transition: box-shadow 0.15s ease, opacity 0.15s ease;
+    }
+    /* Z-order: Desktop mode sits BELOW sample-app (z=20), Always-on-Top sits ABOVE sample-app */
+    #compact-widget.layer-desktop { z-index: 10; }
+    #compact-widget.layer-topmost { z-index: 35; }
+    #compact-widget.hidden { display: none; }
+    #compact-widget.click-through {
+      pointer-events: none;
+      outline: 1.5px dashed rgba(96, 165, 250, 0.55);
+      outline-offset: 2px;
+    }
+    #compact-widget.dragging {
+      cursor: grabbing !important;
+      box-shadow: 0 18px 42px rgba(0, 0, 0, 0.5);
+    }
+
+    /* Shared micro UI helpers */
+    .btn-ghost {
+      background: var(--surface-subtle);
+      color: var(--text-primary);
+      border: 1px solid var(--card-border);
+      border-radius: 6px;
+      padding: 3px 8px;
+      font-size: 11.5px;
+      font-family: var(--font-ui);
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      transition: background 0.12s ease;
+    }
+    .btn-ghost:hover { background: var(--surface-hover); }
+    .btn-ghost.active {
+      background: rgba(96, 165, 250, 0.22);
+      border-color: rgba(96, 165, 250, 0.5);
+    }
+
+    .badge-chip {
+      font-size: 10px;
+      padding: 1px 5px;
+      border-radius: 4px;
+      background: var(--surface-subtle);
+      color: var(--text-secondary);
+      border: 1px solid var(--card-border);
+    }
+    .badge-chip.warn { color: var(--warn-amber); border-color: rgba(245, 158, 11, 0.35); }
+
+    .bar-track {
+      width: 100%;
+      height: 4px;
+      border-radius: 999px;
+      background: var(--track-bg);
+      overflow: hidden;
+    }
+    .bar-fill {
+      height: 100%;
+      border-radius: 999px;
+      transition: width 0.35s ease;
+    }
+
+    /* ---------- VARIANT A: Vertical Stack Card ---------- */
+    .va-card {
+      width: 248px;
+      padding: 10px 12px 11px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .va-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding-bottom: 6px;
+      border-bottom: 1px solid var(--card-divider);
+      cursor: grab;
+    }
+    .va-title {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--text-secondary);
+      letter-spacing: 0.2px;
+    }
+    .va-row {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .va-row-top {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .va-label {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--text-secondary);
+    }
+    .dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      display: inline-block;
+      flex-shrink: 0;
+    }
+    .va-val-main {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+    .va-val-sub {
+      font-size: 11px;
+      color: var(--text-muted);
+      margin-left: 5px;
+    }
+    .va-io-grid {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12px;
+    }
+    .va-io-pair {
+      display: inline-flex;
+      gap: 8px;
+      color: var(--text-primary);
+    }
+    .va-io-pair span { color: var(--text-muted); font-size: 11px; margin-right: 2px; }
+
+    /* ---------- VARIANT B: Horizontal Telemetry Strip + In-Place Expand ---------- */
+    .vb-wrapper {
+      display: flex;
+      flex-direction: column;
+    }
+    .vb-wrapper.expand-up {
+      flex-direction: column-reverse;
+    }
+    .vb-strip {
+      display: flex;
+      align-items: center;
+      gap: 0;
+      padding: 8px 10px;
+      cursor: grab;
+      min-height: 52px;
+    }
+    .vb-cell {
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      gap: 2px;
+      padding: 0 12px;
+      border-right: 1px solid var(--card-divider);
+      min-width: 96px;
+    }
+    .vb-cell:first-child { padding-left: 4px; }
+    .vb-cell-label {
+      font-size: 10.5px;
+      font-weight: 600;
+      color: var(--text-muted);
+      display: flex;
+      align-items: center;
+      gap: 5px;
+    }
+    .vb-cell-val {
+      font-size: 13px;
+      font-weight: 600;
+      white-space: nowrap;
+    }
+    .vb-cell-sub {
+      font-size: 10.5px;
+      color: var(--text-secondary);
+      white-space: nowrap;
+    }
+    .vb-actions {
+      padding-left: 10px;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .vb-detail-inplace {
+      width: 660px;
+      max-width: calc(100vw - 32px);
+      border-top: 1px solid var(--card-divider);
+      padding: 12px 14px 14px;
+      max-height: 410px;
+      overflow-y: auto;
+    }
+    .vb-wrapper.expand-up .vb-detail-inplace {
+      border-top: none;
+      border-bottom: 1px solid var(--card-divider);
+    }
+    .vb-bento {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px;
+      margin-top: 10px;
+    }
+    .vb-bento-card {
+      background: var(--surface-subtle);
+      border: 1px solid var(--card-divider);
+      border-radius: 8px;
+      padding: 9px 11px;
+    }
+    .vb-bento-card.span-2 { grid-column: span 2; }
+
+    /* ---------- VARIANT C: Mini Ring-Gauge Dashboard ---------- */
+    .vc-card {
+      width: 288px;
+      padding: 11px 12px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .vc-rings {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 8px;
+      cursor: grab;
+    }
+    .vc-ring-tile {
+      background: var(--surface-subtle);
+      border: 1px solid var(--card-divider);
+      border-radius: 10px;
+      padding: 8px 6px 7px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 4px;
+    }
+    .vc-svg-wrap {
+      position: relative;
+      width: 58px;
+      height: 58px;
+      display: grid;
+      place-items: center;
+    }
+    .vc-svg-wrap svg {
+      transform: rotate(-90deg);
+      width: 58px;
+      height: 58px;
+    }
+    .vc-ring-center {
+      position: absolute;
+      text-align: center;
+      line-height: 1.1;
+    }
+    .vc-ring-pct {
+      font-size: 13px;
+      font-weight: 700;
+    }
+    .vc-ring-name {
+      font-size: 10px;
+      font-weight: 600;
+      color: var(--text-secondary);
+    }
+    .vc-ring-sub {
+      font-size: 10px;
+      color: var(--text-muted);
+      text-align: center;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      max-width: 100%;
+    }
+    .vc-io-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .vc-io-pill {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 6px 9px;
+      border-radius: 8px;
+      background: var(--surface-subtle);
+      border: 1px solid var(--card-divider);
+      font-size: 11.5px;
+    }
+    .vc-footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding-top: 6px;
+      border-top: 1px solid var(--card-divider);
+    }
+
+    /* ================= DETAIL VIEW (EXTERNAL POPOVER / INDEPENDENT WINDOW) ================= */
+    #detail-surface {
+      position: absolute;
+      z-index: 60; /* Always interactive foreground window, unaffected by Compact click-through */
+      border-radius: 12px;
+      background: rgba(var(--card-rgb), 0.96);
+      border: 1px solid var(--card-border);
+      box-shadow: 0 22px 54px rgba(0, 0, 0, 0.48), 0 4px 12px rgba(0, 0, 0, 0.24);
+      color: var(--text-primary);
+      display: none;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    #detail-surface.open { display: flex; }
+
+    .detail-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--card-divider);
+      gap: 8px;
+      flex-shrink: 0;
+    }
+    .detail-header.draggable { cursor: grab; }
+    .detail-header.draggable:active { cursor: grabbing; }
+    .detail-title {
+      font-size: 13.5px;
+      font-weight: 600;
+      display: flex;
+      align-items: center;
+      gap: 7px;
+    }
+    .detail-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    /* Variant A Side Popover */
+    .va-detail-body {
+      width: 390px;
+      max-height: 490px;
+      overflow-y: auto;
+      padding: 12px 14px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    /* Variant C Independent Inspector Window (Sidebar + Content) */
+    .vc-detail-layout {
+      width: 600px;
+      height: 430px;
+      max-width: calc(100vw - 32px);
+      display: grid;
+      grid-template-columns: 146px 1fr;
+      overflow: hidden;
+    }
+    .vc-sidebar {
+      border-right: 1px solid var(--card-divider);
+      padding: 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      background: var(--surface-subtle);
+      overflow-y: auto;
+    }
+    .vc-nav-item {
+      text-align: left;
+      background: transparent;
+      border: none;
+      color: var(--text-secondary);
+      padding: 7px 10px;
+      border-radius: 7px;
+      font-size: 12px;
+      font-family: var(--font-ui);
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .vc-nav-item:hover { background: var(--surface-hover); color: var(--text-primary); }
+    .vc-nav-item.active {
+      background: rgba(96, 165, 250, 0.20);
+      color: var(--text-primary);
+      font-weight: 600;
+    }
+    .vc-detail-content {
+      padding: 14px 16px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    /* Hardware Inventory shared typography */
+    .hw-section-title {
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.5px;
+      color: var(--accent-primary);
+      margin-bottom: 6px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .hw-kv-list {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .hw-kv {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 12px;
+      font-size: 12px;
+      line-height: 1.45;
+    }
+    .hw-k { color: var(--text-muted); flex-shrink: 0; }
+    .hw-v { color: var(--text-primary); text-align: right; word-break: break-word; }
+    .hw-vol-bar {
+      margin-top: 3px;
+      margin-bottom: 4px;
+    }
+    .hw-privacy-note {
+      font-size: 11px;
+      color: var(--text-muted);
+      padding: 7px 14px;
+      border-top: 1px solid var(--card-divider);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-shrink: 0;
+    }
+
+    /* ================= NATIVE-STYLE CONTEXT MENU ================= */
+    #context-menu {
+      position: fixed;
+      z-index: 200;
+      min-width: 224px;
+      padding: 5px;
+      border-radius: 9px;
+      background: rgba(var(--card-rgb), 0.98);
+      border: 1px solid var(--card-border);
+      box-shadow: 0 14px 36px rgba(0, 0, 0, 0.45);
+      display: none;
+      flex-direction: column;
+      gap: 1px;
+      font-size: 12.5px;
+    }
+    #context-menu.open { display: flex; }
+    .ctx-item {
+      padding: 6px 10px;
+      border-radius: 5px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      cursor: pointer;
+      color: var(--text-primary);
+    }
+    .ctx-item:hover { background: var(--surface-hover); }
+    .ctx-item.disabled { opacity: 0.45; pointer-events: none; }
+    .ctx-sep {
+      height: 1px;
+      background: var(--card-divider);
+      margin: 4px 6px;
+    }
+    .ctx-check { width: 14px; display: inline-block; color: var(--accent-primary); font-weight: 700; }
+    .ctx-sub-row {
+      display: flex;
+      gap: 4px;
+      padding: 4px 8px 6px;
+      flex-wrap: wrap;
+    }
+    .ctx-pill {
+      font-size: 11px;
+      padding: 2px 7px;
+      border-radius: 5px;
+      border: 1px solid var(--card-border);
+      background: var(--surface-subtle);
+      color: var(--text-secondary);
+      cursor: pointer;
+    }
+    .ctx-pill.active {
+      background: rgba(96, 165, 250, 0.25);
+      border-color: rgba(96, 165, 250, 0.6);
+      color: var(--text-primary);
+      font-weight: 600;
+    }
+    .ctx-sub-label {
+      font-size: 10.5px;
+      color: var(--text-muted);
+      padding: 3px 10px 0;
+    }
+
+    /* ================= WINDOWS TASKBAR + TRAY ================= */
+    #taskbar {
+      position: fixed;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      height: var(--taskbar-h);
+      background: rgba(20, 22, 28, 0.92);
+      border-top: 1px solid rgba(255, 255, 255, 0.1);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 12px;
+      z-index: 130;
+      color: #e2e8f0;
+    }
+    .tb-center {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .tb-btn {
+      height: 32px;
+      padding: 0 10px;
+      border-radius: 6px;
+      background: rgba(255, 255, 255, 0.08);
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      color: #e2e8f0;
+      font-size: 12px;
+      font-family: var(--font-ui);
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .tb-btn:hover { background: rgba(255, 255, 255, 0.15); }
+    .tb-btn.active { border-bottom: 2px solid #60a5fa; }
+    .tb-tray {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    #tray-icon {
+      width: 30px;
+      height: 30px;
+      border-radius: 6px;
+      background: rgba(96, 165, 250, 0.18);
+      border: 1px solid rgba(96, 165, 250, 0.45);
+      color: #93c5fd;
+      display: grid;
+      place-items: center;
+      cursor: pointer;
+      font-size: 14px;
+      font-weight: 700;
+      position: relative;
+    }
+    #tray-icon:hover { background: rgba(96, 165, 250, 0.30); }
+    #tray-clock {
+      font-size: 11.5px;
+      text-align: right;
+      line-height: 1.25;
+      color: #cbd5e1;
+      padding: 0 4px;
+    }
+    #show-desktop-btn {
+      height: 32px;
+      padding: 0 8px;
+      border-left: 1px solid rgba(255, 255, 255, 0.18);
+      background: transparent;
+      border-top: none;
+      border-right: none;
+      border-bottom: none;
+      color: #94a3b8;
+      font-size: 11px;
+      cursor: pointer;
+    }
+    #show-desktop-btn:hover { background: rgba(255, 255, 255, 0.12); color: #fff; }
+
+    /* ================= PROTOTYPE SWITCHER (FLOATING BOTTOM-CENTER) ================= */
+    #prototype-switcher {
+      position: fixed;
+      left: 50%;
+      bottom: calc(var(--taskbar-h) + 12px);
+      transform: translateX(-50%);
+      z-index: 150;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 6px 12px;
+      border-radius: 999px;
+      background: #0f172a;
+      color: #f8fafc;
+      border: 1.5px solid #38bdf8;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+      font-size: 12.5px;
+      font-weight: 600;
+    }
+    #prototype-switcher button {
+      width: 28px;
+      height: 28px;
+      border-radius: 50%;
+      border: 1px solid rgba(255, 255, 255, 0.2);
+      background: rgba(255, 255, 255, 0.1);
+      color: #fff;
+      cursor: pointer;
+      font-size: 14px;
+      display: grid;
+      place-items: center;
+    }
+    #prototype-switcher button:hover { background: #2563eb; border-color: #60a5fa; }
+    #switcher-label { min-width: 240px; text-align: center; }
+
+    /* ================= TOAST ================= */
+    #toast {
+      position: fixed;
+      top: 56px;
+      left: 50%;
+      transform: translateX(-50%) translateY(-8px);
+      z-index: 250;
+      padding: 7px 14px;
+      border-radius: 8px;
+      background: #0f172a;
+      color: #f8fafc;
+      border: 1px solid rgba(96, 165, 250, 0.5);
+      box-shadow: 0 10px 26px rgba(0, 0, 0, 0.4);
+      font-size: 12px;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.2s ease, transform 0.2s ease;
+    }
+    #toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+    /* Custom subtle scrollbar */
+    ::-webkit-scrollbar { width: 6px; height: 6px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: rgba(148, 163, 184, 0.35); border-radius: 999px; }
+  </style>
+</head>
+<body data-theme="dark">
+  <div id="desktop" data-wallpaper="dark-bloom">
+    <!-- Desktop icons -->
+    <div class="desktop-icons">
+      <div class="d-icon"><div class="d-icon-box">💻</div><span>此电脑</span></div>
+      <div class="d-icon"><div class="d-icon-box">📁</div><span>desktop_widgets</span></div>
+      <div class="d-icon"><div class="d-icon-box">🗑️</div><span>回收站</span></div>
+    </div>
+
+    <!-- Top Simulator Controls HUD -->
+    <div id="sim-hud">
+      <span class="hud-tag">桌面模拟</span>
+      <select id="wallpaper-select" title="切换壁纸以测试透明度可读性">
+        <option value="dark-bloom">壁纸: Win11 深色</option>
+        <option value="light-bloom">壁纸: Win11 浅色</option>
+        <option value="busy-grid">壁纸: 杂乱高对比</option>
+      </select>
+      <button id="btn-toggle-gpu-temp" title="模拟笔记本独显休眠或无 NVML 时隐藏温度">GPU温度: 开</button>
+      <button id="btn-toggle-degrade" title="模拟 PDH 受限导致磁盘主指标降级为 —">降级占位: 关</button>
+      <button id="btn-toggle-app" class="active">示例应用窗口</button>
+      <button id="btn-open-menu">打开托盘菜单</button>
+    </div>
+
+    <!-- Sample Foreground Application Window (to test Desktop vs Always-on-Top and Win+D) -->
+    <div id="sample-app">
+      <div class="app-titlebar" id="sample-app-drag">
+        <span>示例前台窗口 — 用于验证贴桌面层级、Win+D 与点击穿透</span>
+        <button class="app-close-btn" id="btn-min-app" title="最小化">─</button>
+      </div>
+      <div class="app-body">
+        <p><strong>试试这些交互：</strong></p>
+        <ul style="margin: 8px 0 0 18px; display: flex; flex-direction: column; gap: 5px;">
+          <li>拖动本窗口盖住 <strong>Compact View</strong>：默认 <code>贴桌面</code> 模式下小组件在下方；右键切换 <code>置顶</code> 后小组件浮在上方。</li>
+          <li>点击右下角 <code>Win+D</code>：本窗口最小化，但 <strong>Compact View</strong> 保持常驻桌面不消失。</li>
+          <li>拖动 <strong>Compact View</strong> 靠近屏幕边缘 14px 会自动磁吸贴边（按住 <code>Alt</code> 临时禁用磁吸）。</li>
+          <li>右键 <strong>Compact View</strong> 或右下角 <strong>托盘图标 [DW]</strong> 可调节 5 档透明度、深浅主题、指标开关、锁定与点击穿透。</li>
+          <li>使用底部蓝色切换条或键盘 <code>←</code> / <code>→</code> 对比 <strong>A / B / C</strong> 三套结构原型。</li>
+        </ul>
+      </div>
+    </div>
+
+    <!-- Snap edge visual guide -->
+    <div id="snap-guide"></div>
+
+    <!-- Compact View Widget -->
+    <div id="compact-widget" class="layer-desktop"></div>
+
+    <!-- External Detail View Surface (used by Variant A side popover & Variant C independent window) -->
+    <div id="detail-surface"></div>
+
+    <!-- Live State Readout -->
+    <div id="state-readout"></div>
+  </div>
+
+  <!-- Floating Prototype Switcher -->
+  <div id="prototype-switcher" role="region" aria-label="Prototype Variant Switcher">
+    <button id="btn-prev-variant" title="上一个原型 (←)">←</button>
+    <div id="switcher-label"></div>
+    <button id="btn-next-variant" title="下一个原型 (→)">→</button>
+  </div>
+
+  <!-- Native-style Context Menu -->
+  <div id="context-menu"></div>
+
+  <!-- Toast -->
+  <div id="toast"></div>
+
+  <!-- Simulated Windows Taskbar -->
+  <div id="taskbar">
+    <div style="font-size: 11.5px; color: #94a3b8;">Windows 11 任务栏模拟</div>
+    <div class="tb-center">
+      <button class="tb-btn active" id="tb-app-btn">📝 示例应用窗口</button>
+    </div>
+    <div class="tb-tray">
+      <div id="tray-icon" title="Desktop Widgets（左键显示/隐藏，右键打开菜单）">DW</div>
+      <div id="tray-clock">19:30<br />2026/12/30</div>
+      <button id="show-desktop-btn" title="模拟 Win+D 显示桌面">Win+D</button>
+    </div>
+  </div>
+
+  <script>
+    /* =========================================================================
+       1. PROTOTYPE STATE (In-memory only, no persistence)
+       ========================================================================= */
+    const VARIANTS = [
+      { key: "A", name: "纵向卡片 + 侧边贴靠抽屉" },
+      { key: "B", name: "横向灵动条 + 原地展开面板" },
+      { key: "C", name: "环形表盘卡 + 独立居中浮窗" }
+    ];
+
+    const state = {
+      variant: readVariantFromUrl(),
+      compactVisible: true,
+      detailOpen: false,
+      detailActiveTab: "all", // for Variant C sidebar
+      layer: "desktop",       // "desktop" | "topmost"
+      locked: false,
+      clickThrough: false,
+      theme: "dark",          // "system" | "dark" | "light"
+      opacity: 85,            // 100 | 85 | 70 | 50 | 30
+      intervalMs: 1000,       // 1000 | 2000 | 5000
+      autostart: true,
+      visibleMetrics: { cpu: true, ram: true, gpu: true, disk: true, net: true },
+      simGpuTempAvailable: true,
+      simDiskDegraded: false,
+      appMinimized: false,
+      pos: { x: 0, y: 0 },      // initialized per variant
+      detailPos: { x: 220, y: 90 }, // for Variant C independent draggable window
+      snappedEdges: []
+    };
+
+    // Simulated live Metric Snapshot
+    const metrics = {
+      cpuPct: 24,
+      cpuGhz: 4.35,
+      ramPct: 48,
+      ramUsedGb: 15.4,
+      ramTotalGb: 32.0,
+      gpuPct: 18,
+      vramUsedGb: 2.4,
+      vramTotalGb: 8.0,
+      gpuTempC: 51,
+      diskReadMb: 18.4,
+      diskWriteMb: 6.2,
+      netUpBytes: 142 * 1024,
+      netDownBytes: 3.6 * 1024 * 1024
+    };
+
+    // Simulated static Hardware Inventory (7 sanitized categories from Issue #5)
+    const hardware = {
+      refreshedAt: "刚刚（已缓存）",
+      cpu: {
+        name: "Intel Core i7-14700K",
+        cores: "20 核 / 28 线程（8P + 12E）",
+        cache: "L2 28 MB · L3 33 MB",
+        baseClock: "3.40 GHz"
+      },
+      ram: {
+        total: "32 GB DDR5 @ 6000 MT/s",
+        slots: [
+          "DIMM A2: 16 GB · 6000 MT/s · Crucial",
+          "DIMM B2: 16 GB · 6000 MT/s · Crucial"
+        ]
+      },
+      gpus: [
+        { name: "NVIDIA GeForce RTX 4070 Laptop GPU", vendor: "NVIDIA", vram: "8 GB GDDR6", driver: "566.36", active: true },
+        { name: "Intel UHD Graphics 770", vendor: "Intel", vram: "共享系统内存", driver: "32.0.101.6078", active: false }
+      ],
+      board: {
+        model: "ASUS ROG STRIX Z790-E GAMING WIFI",
+        bios: "2503 (2025-09-12)"
+      },
+      storage: {
+        disks: [
+          { model: "Samsung SSD 990 PRO 2TB", size: "2.0 TB", media: "NVMe SSD" },
+          { model: "WD_BLACK SN850X 1TB", size: "1.0 TB", media: "NVMe SSD" }
+        ],
+        volumes: [
+          { letter: "C:", fs: "NTFS", usedGb: 268, totalGb: 500 },
+          { letter: "D:", fs: "NTFS", usedGb: 912, totalGb: 1500 },
+          { letter: "E:", fs: "NTFS", usedGb: 340, totalGb: 931 }
+        ]
+      },
+      network: [
+        { name: "Intel Wi-Fi 6E AX211 160MHz", type: "Wi-Fi", link: "1201 Mbps", ipv4: "192.168.1.104" },
+        { name: "Realtek PCIe 2.5GbE Family", type: "以太网", link: "未连接", ipv4: "—" }
+      ],
+      os: {
+        edition: "Windows 11 Pro 24H2",
+        build: "26100.2894",
+        host: "WORKSTATION-WIN"
+      }
+    };
+
+    /* =========================================================================
+       2. HELPERS
+       ========================================================================= */
+    function readVariantFromUrl() {
+      const v = (new URLSearchParams(location.search).get("variant") || "A").toUpperCase();
+      return ["A", "B", "C"].includes(v) ? v : "A";
+    }
+
+    function setVariant(key) {
+      state.variant = key;
+      const url = new URL(location.href);
+      url.searchParams.set("variant", key);
+      history.replaceState(null, "", url);
+      resetPositionForVariant();
+      renderAll();
+    }
+
+    function resetPositionForVariant() {
+      const desk = document.getElementById("desktop").getBoundingClientRect();
+      state.snappedEdges = [];
+      if (state.variant === "B") {
+        state.pos = { x: Math.max(16, Math.round((desk.width - 620) / 2)), y: 56 };
+      } else if (state.variant === "C") {
+        state.pos = { x: Math.max(16, desk.width - 308), y: 64 };
+      } else {
+        state.pos = { x: Math.max(16, desk.width - 268), y: 64 };
+      }
+      state.detailPos = {
+        x: Math.max(24, Math.round((desk.width - 600) / 2)),
+        y: Math.max(58, Math.round((desk.height - 430) / 2))
+      };
+    }
+
+    function formatNetRate(bytesPerSec) {
+      if (bytesPerSec < 1024) return `${Math.round(bytesPerSec)} B/s`;
+      if (bytesPerSec < 1024 * 1024) return `${(bytesPerSec / 1024).toFixed(1)} KB/s`;
+      return `${(bytesPerSec / (1024 * 1024)).toFixed(1)} MB/s`;
+    }
+
+    function showToast(msg) {
+      const el = document.getElementById("toast");
+      el.textContent = msg;
+      el.classList.add("show");
+      clearTimeout(showToast._t);
+      showToast._t = setTimeout(() => el.classList.remove("show"), 2000);
+    }
+
+    function buildClipboardSummary() {
+      const lines = [
+        "=== Hardware Inventory (Desensitized) ===",
+        `CPU: ${hardware.cpu.name} (${hardware.cpu.cores}, ${hardware.cpu.baseClock})`,
+        `Memory: ${hardware.ram.total}`,
+        ...hardware.ram.slots.map(s => `  - ${s}`),
+        `GPU:`,
+        ...hardware.gpus.map(g => `  - ${g.name} (${g.vram}, Driver ${g.driver})`),
+        `Motherboard: ${hardware.board.model} (BIOS ${hardware.board.bios})`,
+        `Storage:`,
+        ...hardware.storage.disks.map(d => `  - ${d.model} ${d.size} [${d.media}]`),
+        ...hardware.storage.volumes.map(v => `  - ${v.letter} ${v.usedGb}/${v.totalGb} GB (${v.fs})`),
+        `Network:`,
+        ...hardware.network.map(n => `  - ${n.name} [${n.type}] ${n.link} ${n.ipv4}`),
+        `OS: ${hardware.os.edition} (Build ${hardware.os.build}) · ${hardware.os.host}`
+      ];
+      return lines.join("\n");
+    }
+
+    function copyInventorySummary() {
+      const text = buildClipboardSummary();
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).catch(() => {});
+      }
+      showToast("已复制脱敏硬件配置摘要（7 类）到剪贴板");
+    }
+
+    function refreshInventory() {
+      const now = new Date();
+      const ts = now.toTimeString().slice(0, 8);
+      hardware.refreshedAt = `已于 ${ts} 刷新`;
+      // Slightly jitter C: free space to show live logical volume refresh
+      hardware.storage.volumes[0].usedGb = +(268 + (Math.random() - 0.5) * 0.4).toFixed(1);
+      renderAll();
+      showToast("已刷新硬件清单与逻辑卷剩余空间");
+    }
+
+    /* =========================================================================
+       3. HARDWARE INVENTORY RENDER HELPERS
+       ========================================================================= */
+    function renderHwSection(key) {
+      if (key === "cpu") {
+        return `
+          <div>
+            <div class="hw-section-title"><span>CPU</span></div>
+            <div class="hw-kv-list">
+              <div class="hw-kv"><span class="hw-k">型号</span><span class="hw-v">${hardware.cpu.name}</span></div>
+              <div class="hw-kv"><span class="hw-k">核心 / 线程</span><span class="hw-v">${hardware.cpu.cores}</span></div>
+              <div class="hw-kv"><span class="hw-k">缓存</span><span class="hw-v mono">${hardware.cpu.cache}</span></div>
+              <div class="hw-kv"><span class="hw-k">基准频率</span><span class="hw-v mono">${hardware.cpu.baseClock}</span></div>
+            </div>
+          </div>`;
+      }
+      if (key === "ram") {
+        return `
+          <div>
+            <div class="hw-section-title"><span>内存</span></div>
+            <div class="hw-kv-list">
+              <div class="hw-kv"><span class="hw-k">总容量 / 规格</span><span class="hw-v mono">${hardware.ram.total}</span></div>
+              ${hardware.ram.slots.map((s, i) => `<div class="hw-kv"><span class="hw-k">插槽 ${i + 1}</span><span class="hw-v mono">${s}</span></div>`).join("")}
+            </div>
+          </div>`;
+      }
+      if (key === "gpu") {
+        return `
+          <div>
+            <div class="hw-section-title"><span>GPU（全部物理显卡）</span></div>
+            <div class="hw-kv-list">
+              ${hardware.gpus.map(g => `
+                <div class="hw-kv">
+                  <span class="hw-k">${g.active ? "★ 主监控" : "副显卡"}</span>
+                  <span class="hw-v">${g.name}</span>
+                </div>
+                <div class="hw-kv">
+                  <span class="hw-k">显存 / 驱动</span>
+                  <span class="hw-v mono">${g.vram} · v${g.driver}</span>
+                </div>
+              `).join("")}
+            </div>
+          </div>`;
+      }
+      if (key === "board") {
+        return `
+          <div>
+            <div class="hw-section-title"><span>主板与 BIOS</span></div>
+            <div class="hw-kv-list">
+              <div class="hw-kv"><span class="hw-k">主板</span><span class="hw-v">${hardware.board.model}</span></div>
+              <div class="hw-kv"><span class="hw-k">BIOS</span><span class="hw-v mono">${hardware.board.bios}</span></div>
+            </div>
+          </div>`;
+      }
+      if (key === "storage") {
+        return `
+          <div>
+            <div class="hw-section-title"><span>存储与逻辑卷</span></div>
+            <div class="hw-kv-list">
+              ${hardware.storage.disks.map(d => `
+                <div class="hw-kv"><span class="hw-k">${d.media}</span><span class="hw-v">${d.model} · <span class="mono">${d.size}</span></span></div>
+              `).join("")}
+              ${hardware.storage.volumes.map(v => {
+                const pct = Math.round((v.usedGb / v.totalGb) * 100);
+                return `
+                  <div style="margin-top:3px;">
+                    <div class="hw-kv">
+                      <span class="hw-k mono">${v.letter} (${v.fs})</span>
+                      <span class="hw-v mono">${v.usedGb} / ${v.totalGb} GB (${pct}%)</span>
+                    </div>
+                    <div class="bar-track hw-vol-bar"><div class="bar-fill" style="width:${pct}%; background: var(--accent-disk);"></div></div>
+                  </div>`;
+              }).join("")}
+            </div>
+          </div>`;
+      }
+      if (key === "network") {
+        return `
+          <div>
+            <div class="hw-section-title"><span>网络（物理网卡）</span></div>
+            <div class="hw-kv-list">
+              ${hardware.network.map(n => `
+                <div class="hw-kv"><span class="hw-k">${n.type}</span><span class="hw-v">${n.name}</span></div>
+                <div class="hw-kv"><span class="hw-k">速率 / IPv4</span><span class="hw-v mono">${n.link} · ${n.ipv4}</span></div>
+              `).join("")}
+            </div>
+          </div>`;
+      }
+      if (key === "os") {
+        return `
+          <div>
+            <div class="hw-section-title"><span>系统</span></div>
+            <div class="hw-kv-list">
+              <div class="hw-kv"><span class="hw-k">版本</span><span class="hw-v">${hardware.os.edition}</span></div>
+              <div class="hw-kv"><span class="hw-k">Build</span><span class="hw-v mono">${hardware.os.build}</span></div>
+              <div class="hw-kv"><span class="hw-k">主机名</span><span class="hw-v mono">${hardware.os.host}</span></div>
+            </div>
+          </div>`;
+      }
+      return "";
+    }
+
+    /* =========================================================================
+       4. VARIANT RENDERERS (A, B, C)
+       ========================================================================= */
+    function renderVariantA() {
+      const m = state.visibleMetrics;
+      const gpuTempHtml = state.simGpuTempAvailable
+        ? `<span class="va-val-sub mono">${metrics.gpuTempC}°C</span>`
+        : "";
+      const diskHtml = state.simDiskDegraded
+        ? `<span class="va-val-main mono" title="受系统权限限制">—</span>`
+        : `<div class="va-io-pair mono"><div><span>R</span>${metrics.diskReadMb.toFixed(1)}</div><div><span>W</span>${metrics.diskWriteMb.toFixed(1)} MB/s</div></div>`;
+
+      return `
+        <div class="va-card">
+          <div class="va-header" data-drag-handle="compact">
+            <div class="va-title">
+              <span>系统监控</span>
+              ${state.locked ? `<span class="badge-chip">已锁</span>` : ""}
+              ${state.layer === "topmost" ? `<span class="badge-chip">置顶</span>` : ""}
+              ${state.clickThrough ? `<span class="badge-chip warn">穿透</span>` : ""}
+            </div>
+            <button class="btn-ghost ${state.detailOpen ? "active" : ""}" data-action="toggle-detail">
+              详细 ${state.detailOpen ? "×" : "›"}
+            </button>
+          </div>
+
+          ${m.cpu ? `
+            <div class="va-row">
+              <div class="va-row-top">
+                <span class="va-label"><i class="dot" style="background:var(--accent-cpu)"></i>CPU</span>
+                <div><span class="va-val-main mono">${metrics.cpuPct}%</span><span class="va-val-sub mono">${metrics.cpuGhz.toFixed(2)} GHz</span></div>
+              </div>
+              <div class="bar-track"><div class="bar-fill" style="width:${metrics.cpuPct}%; background:var(--accent-cpu)"></div></div>
+            </div>` : ""}
+
+          ${m.ram ? `
+            <div class="va-row">
+              <div class="va-row-top">
+                <span class="va-label"><i class="dot" style="background:var(--accent-ram)"></i>内存</span>
+                <div><span class="va-val-main mono">${metrics.ramPct}%</span><span class="va-val-sub mono">${metrics.ramUsedGb.toFixed(1)}/${metrics.ramTotalGb.toFixed(0)} GB</span></div>
+              </div>
+              <div class="bar-track"><div class="bar-fill" style="width:${metrics.ramPct}%; background:var(--accent-ram)"></div></div>
+            </div>` : ""}
+
+          ${m.gpu ? `
+            <div class="va-row">
+              <div class="va-row-top">
+                <span class="va-label"><i class="dot" style="background:var(--accent-gpu)"></i>GPU</span>
+                <div><span class="va-val-main mono">${metrics.gpuPct}%</span><span class="va-val-sub mono">${metrics.vramUsedGb.toFixed(1)}/${metrics.vramTotalGb.toFixed(0)} GB</span>${gpuTempHtml}</div>
+              </div>
+              <div class="bar-track"><div class="bar-fill" style="width:${metrics.gpuPct}%; background:var(--accent-gpu)"></div></div>
+            </div>` : ""}
+
+          ${m.disk ? `
+            <div class="va-io-grid">
+              <span class="va-label"><i class="dot" style="background:var(--accent-disk)"></i>磁盘</span>
+              ${diskHtml}
+            </div>` : ""}
+
+          ${m.net ? `
+            <div class="va-io-grid">
+              <span class="va-label"><i class="dot" style="background:var(--accent-net)"></i>网络</span>
+              <div class="va-io-pair mono">
+                <div><span>↑</span>${formatNetRate(metrics.netUpBytes)}</div>
+                <div><span>↓</span>${formatNetRate(metrics.netDownBytes)}</div>
+              </div>
+            </div>` : ""}
+        </div>`;
+    }
+
+    function renderVariantB() {
+      const m = state.visibleMetrics;
+      const desk = document.getElementById("desktop").getBoundingClientRect();
+      const expandUp = state.pos.y > desk.height * 0.55;
+
+      const gpuSub = `${metrics.vramUsedGb.toFixed(1)}/${metrics.vramTotalGb.toFixed(0)}G${state.simGpuTempAvailable ? ` · ${metrics.gpuTempC}°C` : ""}`;
+      const diskContent = state.simDiskDegraded
+        ? `<div class="vb-cell-val mono" title="受系统权限限制">—</div><div class="vb-cell-sub">权限受限</div>`
+        : `<div class="vb-cell-val mono">R ${metrics.diskReadMb.toFixed(1)}</div><div class="vb-cell-sub mono">W ${metrics.diskWriteMb.toFixed(1)} MB/s</div>`;
+
+      const inplaceDetail = state.detailOpen ? `
+        <div class="vb-detail-inplace">
+          <div style="display:flex; align-items:center; justify-content:space-between; gap:8px;">
+            <div class="detail-title">硬件详情 <span class="badge-chip">${hardware.refreshedAt}</span></div>
+            <div class="detail-actions">
+              <button class="btn-ghost" data-action="copy-summary">复制配置摘要</button>
+              <button class="btn-ghost" data-action="refresh-hw">刷新</button>
+              <button class="btn-ghost" data-action="close-detail">收起</button>
+            </div>
+          </div>
+          <div class="vb-bento">
+            <div class="vb-bento-card">${renderHwSection("cpu")}</div>
+            <div class="vb-bento-card">${renderHwSection("ram")}</div>
+            <div class="vb-bento-card">${renderHwSection("gpu")}</div>
+            <div class="vb-bento-card">${renderHwSection("board")}</div>
+            <div class="vb-bento-card span-2">${renderHwSection("storage")}</div>
+            <div class="vb-bento-card">${renderHwSection("network")}</div>
+            <div class="vb-bento-card">${renderHwSection("os")}</div>
+          </div>
+          <div style="margin-top:8px; font-size:11px; color:var(--text-muted); display:flex; justify-content:space-between;">
+            <span>已自动隐藏序列号、UUID、MAC 等敏感信息</span>
+            <span>按 Esc 收起</span>
+          </div>
+        </div>` : "";
+
+      return `
+        <div class="vb-wrapper ${expandUp ? "expand-up" : ""}">
+          <div class="vb-strip" data-drag-handle="compact">
+            ${m.cpu ? `
+              <div class="vb-cell">
+                <div class="vb-cell-label"><i class="dot" style="background:var(--accent-cpu)"></i>CPU</div>
+                <div class="vb-cell-val mono">${metrics.cpuPct}%</div>
+                <div class="vb-cell-sub mono">${metrics.cpuGhz.toFixed(2)} GHz</div>
+              </div>` : ""}
+            ${m.ram ? `
+              <div class="vb-cell">
+                <div class="vb-cell-label"><i class="dot" style="background:var(--accent-ram)"></i>内存</div>
+                <div class="vb-cell-val mono">${metrics.ramPct}%</div>
+                <div class="vb-cell-sub mono">${metrics.ramUsedGb.toFixed(1)}/${metrics.ramTotalGb.toFixed(0)} GB</div>
+              </div>` : ""}
+            ${m.gpu ? `
+              <div class="vb-cell">
+                <div class="vb-cell-label"><i class="dot" style="background:var(--accent-gpu)"></i>GPU</div>
+                <div class="vb-cell-val mono">${metrics.gpuPct}%</div>
+                <div class="vb-cell-sub mono">${gpuSub}</div>
+              </div>` : ""}
+            ${m.disk ? `
+              <div class="vb-cell">
+                <div class="vb-cell-label"><i class="dot" style="background:var(--accent-disk)"></i>磁盘</div>
+                ${diskContent}
+              </div>` : ""}
+            ${m.net ? `
+              <div class="vb-cell">
+                <div class="vb-cell-label"><i class="dot" style="background:var(--accent-net)"></i>网络</div>
+                <div class="vb-cell-val mono">↓ ${formatNetRate(metrics.netDownBytes)}</div>
+                <div class="vb-cell-sub mono">↑ ${formatNetRate(metrics.netUpBytes)}</div>
+              </div>` : ""}
+            <div class="vb-actions">
+              ${state.locked ? `<span class="badge-chip">锁</span>` : ""}
+              ${state.layer === "topmost" ? `<span class="badge-chip">顶</span>` : ""}
+              <button class="btn-ghost ${state.detailOpen ? "active" : ""}" data-action="toggle-detail">
+                详细 ${state.detailOpen ? (expandUp ? "▾" : "▴") : (expandUp ? "▴" : "▾")}
+              </button>
+            </div>
+          </div>
+          ${inplaceDetail}
+        </div>`;
+    }
+
+    function renderRingSvg(pct, colorVar) {
+      const r = 24;
+      const c = 2 * Math.PI * r;
+      const offset = c * (1 - Math.max(0, Math.min(100, pct)) / 100);
+      return `
+        <svg viewBox="0 0 58 58">
+          <circle cx="29" cy="29" r="${r}" fill="none" stroke="var(--track-bg)" stroke-width="4.5"></circle>
+          <circle cx="29" cy="29" r="${r}" fill="none" stroke="var(${colorVar})" stroke-width="4.5"
+            stroke-linecap="round" stroke-dasharray="${c.toFixed(1)}" stroke-dashoffset="${offset.toFixed(1)}"></circle>
+        </svg>`;
+    }
+
+    function renderVariantC() {
+      const m = state.visibleMetrics;
+      const gpuSub = `${metrics.vramUsedGb.toFixed(1)}/${metrics.vramTotalGb.toFixed(0)}G${state.simGpuTempAvailable ? ` ${metrics.gpuTempC}°` : ""}`;
+      const diskVal = state.simDiskDegraded
+        ? `<span class="mono" title="受系统权限限制">—（权限受限）</span>`
+        : `<span class="mono">R ${metrics.diskReadMb.toFixed(1)} · W ${metrics.diskWriteMb.toFixed(1)} MB/s</span>`;
+
+      const rings = [];
+      if (m.cpu) rings.push(`
+        <div class="vc-ring-tile">
+          <div class="vc-svg-wrap">
+            ${renderRingSvg(metrics.cpuPct, "--accent-cpu")}
+            <div class="vc-ring-center">
+              <div class="vc-ring-pct mono">${metrics.cpuPct}%</div>
+              <div class="vc-ring-name">CPU</div>
+            </div>
+          </div>
+          <div class="vc-ring-sub mono">${metrics.cpuGhz.toFixed(2)} GHz</div>
+        </div>`);
+      if (m.ram) rings.push(`
+        <div class="vc-ring-tile">
+          <div class="vc-svg-wrap">
+            ${renderRingSvg(metrics.ramPct, "--accent-ram")}
+            <div class="vc-ring-center">
+              <div class="vc-ring-pct mono">${metrics.ramPct}%</div>
+              <div class="vc-ring-name">内存</div>
+            </div>
+          </div>
+          <div class="vc-ring-sub mono">${metrics.ramUsedGb.toFixed(1)}/${metrics.ramTotalGb.toFixed(0)}G</div>
+        </div>`);
+      if (m.gpu) rings.push(`
+        <div class="vc-ring-tile">
+          <div class="vc-svg-wrap">
+            ${renderRingSvg(metrics.gpuPct, "--accent-gpu")}
+            <div class="vc-ring-center">
+              <div class="vc-ring-pct mono">${metrics.gpuPct}%</div>
+              <div class="vc-ring-name">GPU</div>
+            </div>
+          </div>
+          <div class="vc-ring-sub mono">${gpuSub}</div>
+        </div>`);
+
+      return `
+        <div class="vc-card">
+          ${rings.length ? `<div class="vc-rings" data-drag-handle="compact" style="grid-template-columns: repeat(${rings.length}, 1fr);">${rings.join("")}</div>` : ""}
+          <div class="vc-io-list" data-drag-handle="compact">
+            ${m.disk ? `
+              <div class="vc-io-pill">
+                <span class="va-label"><i class="dot" style="background:var(--accent-disk)"></i>磁盘</span>
+                ${diskVal}
+              </div>` : ""}
+            ${m.net ? `
+              <div class="vc-io-pill">
+                <span class="va-label"><i class="dot" style="background:var(--accent-net)"></i>网络</span>
+                <span class="mono">↑ ${formatNetRate(metrics.netUpBytes)} · ↓ ${formatNetRate(metrics.netDownBytes)}</span>
+              </div>` : ""}
+          </div>
+          <div class="vc-footer">
+            <div style="display:flex; gap:5px; align-items:center;">
+              <span class="badge-chip">${state.layer === "topmost" ? "置顶" : "贴桌面"}</span>
+              ${state.locked ? `<span class="badge-chip">锁定</span>` : ""}
+              ${state.clickThrough ? `<span class="badge-chip warn">穿透</span>` : ""}
+            </div>
+            <button class="btn-ghost ${state.detailOpen ? "active" : ""}" data-action="toggle-detail">
+              详细 ↗
+            </button>
+          </div>
+        </div>`;
+    }
+
+    function renderDetailSurface() {
+      const el = document.getElementById("detail-surface");
+      // Variant B renders Detail View in-place inside Compact View
+      if (!state.detailOpen || state.variant === "B") {
+        el.classList.remove("open");
+        return;
+      }
+      el.classList.add("open");
+
+      if (state.variant === "A") {
+        el.innerHTML = `
+          <div class="detail-header">
+            <div class="detail-title">硬件详情 <span class="badge-chip">${hardware.refreshedAt}</span></div>
+            <div class="detail-actions">
+              <button class="btn-ghost" data-action="copy-summary">复制摘要</button>
+              <button class="btn-ghost" data-action="refresh-hw">刷新</button>
+              <button class="btn-ghost" data-action="close-detail">×</button>
+            </div>
+          </div>
+          <div class="va-detail-body">
+            ${["cpu", "ram", "gpu", "board", "storage", "network", "os"].map(renderHwSection).join('<div style="height:1px;background:var(--card-divider)"></div>')}
+          </div>
+          <div class="hw-privacy-note">
+            <span>已脱敏（隐藏序列号/UUID/MAC）</span>
+            <span>侧边贴靠 · Esc 关闭</span>
+          </div>`;
+        positionSidePopover();
+      } else if (state.variant === "C") {
+        const tabs = [
+          { id: "all", label: "全部概览" },
+          { id: "cpu", label: "CPU" },
+          { id: "ram", label: "内存" },
+          { id: "gpu", label: "GPU" },
+          { id: "board", label: "主板与 BIOS" },
+          { id: "storage", label: "存储与卷" },
+          { id: "network", label: "网络" },
+          { id: "os", label: "系统" }
+        ];
+        const sections = state.detailActiveTab === "all"
+          ? ["cpu", "ram", "gpu", "board", "storage", "network", "os"]
+          : [state.detailActiveTab];
+
+        el.innerHTML = `
+          <div class="detail-header draggable" data-drag-handle="detail">
+            <div class="detail-title">硬件详情（独立浮窗） <span class="badge-chip">${hardware.refreshedAt}</span></div>
+            <div class="detail-actions">
+              <button class="btn-ghost" data-action="copy-summary">复制配置摘要</button>
+              <button class="btn-ghost" data-action="refresh-hw">刷新</button>
+              <button class="btn-ghost" data-action="close-detail">×</button>
+            </div>
+          </div>
+          <div class="vc-detail-layout">
+            <div class="vc-sidebar">
+              ${tabs.map(t => `
+                <button class="vc-nav-item ${state.detailActiveTab === t.id ? "active" : ""}" data-tab="${t.id}">
+                  <span>${t.label}</span>
+                </button>`).join("")}
+            </div>
+            <div class="vc-detail-content">
+              ${sections.map(renderHwSection).join('<div style="height:1px;background:var(--card-divider)"></div>')}
+            </div>
+          </div>
+          <div class="hw-privacy-note">
+            <span>独立可拖拽窗口 · 不受点击穿透影响 · 已脱敏</span>
+            <span>Esc 关闭</span>
+          </div>`;
+        el.style.left = `${state.detailPos.x}px`;
+        el.style.top = `${state.detailPos.y}px`;
+      }
+    }
+
+    function positionSidePopover() {
+      const desk = document.getElementById("desktop").getBoundingClientRect();
+      const cw = document.getElementById("compact-widget").getBoundingClientRect();
+      const ds = document.getElementById("detail-surface");
+      const dsW = 392;
+      const gap = 10;
+
+      // Smart flip: prefer left of Compact View if on right half, else right
+      let left;
+      if (state.pos.x + cw.width / 2 > desk.width / 2) {
+        left = state.pos.x - dsW - gap;
+        if (left < 10) left = state.pos.x + cw.width + gap;
+      } else {
+        left = state.pos.x + cw.width + gap;
+        if (left + dsW > desk.width - 10) left = state.pos.x - dsW - gap;
+      }
+      left = Math.max(10, Math.min(desk.width - dsW - 10, left));
+      const top = Math.max(10, Math.min(desk.height - 540, state.pos.y));
+      ds.style.left = `${left}px`;
+      ds.style.top = `${Math.max(10, top)}px`;
+    }
+
+    /* =========================================================================
+       5. CONTEXT MENU (Shared by Compact View & System Tray)
+       ========================================================================= */
+    function renderContextMenu() {
+      const menu = document.getElementById("context-menu");
+      const metricDefs = [
+        ["cpu", "CPU"], ["ram", "内存"], ["gpu", "GPU"], ["disk", "磁盘"], ["net", "网络"]
+      ];
+      menu.innerHTML = `
+        <div class="ctx-item" data-cmd="toggle-compact">
+          <span>${state.compactVisible ? "隐藏" : "显示"} Compact View</span>
+        </div>
+        <div class="ctx-item" data-cmd="open-detail">
+          <span>打开 Detail View（硬件详情）</span>
+        </div>
+        <div class="ctx-sep"></div>
+        <div class="ctx-item" data-cmd="layer-desktop">
+          <span><span class="ctx-check">${state.layer === "desktop" ? "✓" : ""}</span>贴桌面（Win+D 不消失）</span>
+        </div>
+        <div class="ctx-item" data-cmd="layer-topmost">
+          <span><span class="ctx-check">${state.layer === "topmost" ? "✓" : ""}</span>始终置顶</span>
+        </div>
+        <div class="ctx-item" data-cmd="toggle-lock">
+          <span><span class="ctx-check">${state.locked ? "✓" : ""}</span>锁定位置</span>
+        </div>
+        <div class="ctx-item" data-cmd="toggle-clickthrough">
+          <span><span class="ctx-check">${state.clickThrough ? "✓" : ""}</span>点击穿透（仅 Compact）</span>
+        </div>
+        <div class="ctx-sep"></div>
+        <div class="ctx-sub-label">刷新频率</div>
+        <div class="ctx-sub-row">
+          ${[1000, 2000, 5000].map(ms => `
+            <button class="ctx-pill ${state.intervalMs === ms ? "active" : ""}" data-cmd="interval-${ms}">${ms / 1000}s</button>
+          `).join("")}
+        </div>
+        <div class="ctx-sub-label">显示指标</div>
+        <div class="ctx-sub-row">
+          ${metricDefs.map(([k, label]) => `
+            <button class="ctx-pill ${state.visibleMetrics[k] ? "active" : ""}" data-cmd="metric-${k}">${label}</button>
+          `).join("")}
+        </div>
+        <div class="ctx-sub-label">主题</div>
+        <div class="ctx-sub-row">
+          ${[["system", "跟随系统"], ["dark", "深色"], ["light", "浅色"]].map(([k, label]) => `
+            <button class="ctx-pill ${state.theme === k ? "active" : ""}" data-cmd="theme-${k}">${label}</button>
+          `).join("")}
+        </div>
+        <div class="ctx-sub-label">背景不透明度</div>
+        <div class="ctx-sub-row">
+          ${[100, 85, 70, 50, 30].map(op => `
+            <button class="ctx-pill ${state.opacity === op ? "active" : ""}" data-cmd="opacity-${op}">${op}%</button>
+          `).join("")}
+        </div>
+        <div class="ctx-sep"></div>
+        <div class="ctx-item" data-cmd="reset-pos"><span>重置位置到主屏</span></div>
+        <div class="ctx-item" data-cmd="toggle-autostart">
+          <span><span class="ctx-check">${state.autostart ? "✓" : ""}</span>开机自启</span>
+        </div>`;
+    }
+
+    function openContextMenu(clientX, clientY) {
+      renderContextMenu();
+      const menu = document.getElementById("context-menu");
+      menu.classList.add("open");
+      const rect = menu.getBoundingClientRect();
+      const x = Math.min(window.innerWidth - rect.width - 8, Math.max(8, clientX));
+      const y = Math.min(window.innerHeight - rect.height - 8, Math.max(8, clientY));
+      menu.style.left = `${x}px`;
+      menu.style.top = `${y}px`;
+    }
+
+    function closeContextMenu() {
+      document.getElementById("context-menu").classList.remove("open");
+    }
+
+    /* =========================================================================
+       6. MASTER RENDER
+       ========================================================================= */
+    function renderAll() {
+      // Theme & Opacity
+      const resolvedTheme = state.theme === "system"
+        ? (document.getElementById("wallpaper-select").value === "light-bloom" ? "light" : "dark")
+        : state.theme;
+      document.body.setAttribute("data-theme", resolvedTheme);
+      document.documentElement.style.setProperty("--card-alpha", (state.opacity / 100).toFixed(2));
+
+      // Compact View
+      const cw = document.getElementById("compact-widget");
+      cw.className = "";
+      cw.classList.add(state.layer === "topmost" ? "layer-topmost" : "layer-desktop");
+      if (!state.compactVisible) cw.classList.add("hidden");
+      if (state.clickThrough) cw.classList.add("click-through");
+
+      if (state.variant === "A") cw.innerHTML = renderVariantA();
+      else if (state.variant === "B") cw.innerHTML = renderVariantB();
+      else cw.innerHTML = renderVariantC();
+
+      cw.style.left = `${state.pos.x}px`;
+      cw.style.top = `${state.pos.y}px`;
+
+      // Detail View
+      renderDetailSurface();
+
+      // Sample app window
+      const appEl = document.getElementById("sample-app");
+      appEl.classList.toggle("minimized", state.appMinimized);
+      document.getElementById("btn-toggle-app").classList.toggle("active", !state.appMinimized);
+      document.getElementById("tb-app-btn").classList.toggle("active", !state.appMinimized);
+
+      // Switcher label
+      const vObj = VARIANTS.find(v => v.key === state.variant);
+      document.getElementById("switcher-label").textContent = `${vObj.key}（${vObj.name}）`;
+
+      // State readout (Rule 5: Surface the state)
+      document.getElementById("state-readout").innerHTML =
+        `<b>Variant</b>=${state.variant} · <b>Layer</b>=${state.layer} · <b>Lock</b>=${state.locked} · <b>ClickThrough</b>=${state.clickThrough}<br>` +
+        `<b>Theme</b>=${state.theme}(${resolvedTheme}) · <b>Opacity</b>=${state.opacity}% · <b>Rate</b>=${state.intervalMs / 1000}s · <b>Detail</b>=${state.detailOpen ? "open" : "closed"} · <b>Pos</b>=(${Math.round(state.pos.x)},${Math.round(state.pos.y)})`;
+    }
+
+    /* =========================================================================
+       7. DRAG + EDGE SNAP (14px, Alt disables snap)
+       ========================================================================= */
+    let dragCtx = null;
+
+    document.addEventListener("mousedown", (e) => {
+      if (e.button !== 0) return;
+
+      // Compact View drag
+      const compactHandle = e.target.closest('[data-drag-handle="compact"]');
+      if (compactHandle && !e.target.closest("button")) {
+        if (state.locked || state.clickThrough) {
+          showToast(state.clickThrough ? "点击穿透已开启，请从托盘关闭" : "位置已锁定，无法拖拽");
+          return;
+        }
+        const cw = document.getElementById("compact-widget");
+        cw.classList.add("dragging");
+        dragCtx = {
+          kind: "compact",
+          startX: e.clientX,
+          startY: e.clientY,
+          origX: state.pos.x,
+          origY: state.pos.y
+        };
+        return;
+      }
+
+      // Variant C Detail View drag
+      const detailHandle = e.target.closest('[data-drag-handle="detail"]');
+      if (detailHandle && !e.target.closest("button")) {
+        dragCtx = {
+          kind: "detail",
+          startX: e.clientX,
+          startY: e.clientY,
+          origX: state.detailPos.x,
+          origY: state.detailPos.y
+        };
+        return;
+      }
+
+      // Sample App drag
+      if (e.target.closest("#sample-app-drag") && !e.target.closest("button")) {
+        const app = document.getElementById("sample-app");
+        dragCtx = {
+          kind: "app",
+          startX: e.clientX,
+          startY: e.clientY,
+          origX: app.offsetLeft,
+          origY: app.offsetTop
+        };
+      }
+    });
+
+    document.addEventListener("mousemove", (e) => {
+      if (!dragCtx) return;
+      const desk = document.getElementById("desktop").getBoundingClientRect();
+      const dx = e.clientX - dragCtx.startX;
+      const dy = e.clientY - dragCtx.startY;
+
+      if (dragCtx.kind === "compact") {
+        const cw = document.getElementById("compact-widget");
+        const rect = cw.getBoundingClientRect();
+        let nx = Math.max(0, Math.min(desk.width - rect.width, dragCtx.origX + dx));
+        let ny = Math.max(0, Math.min(desk.height - rect.height, dragCtx.origY + dy));
+
+        const guide = document.getElementById("snap-guide");
+        guide.className = "";
+        const SNAP = 14;
+        if (!e.altKey) {
+          if (nx <= SNAP) { nx = 8; guide.classList.add("snap-left"); }
+          else if (desk.width - (nx + rect.width) <= SNAP) { nx = desk.width - rect.width - 8; guide.classList.add("snap-right"); }
+          if (ny <= SNAP) { ny = 8; guide.classList.add("snap-top"); }
+          else if (desk.height - (ny + rect.height) <= SNAP) { ny = desk.height - rect.height - 8; guide.classList.add("snap-bottom"); }
+        }
+        state.pos.x = nx;
+        state.pos.y = ny;
+        cw.style.left = `${nx}px`;
+        cw.style.top = `${ny}px`;
+        if (state.variant === "A" && state.detailOpen) positionSidePopover();
+      } else if (dragCtx.kind === "detail") {
+        const ds = document.getElementById("detail-surface");
+        const rect = ds.getBoundingClientRect();
+        state.detailPos.x = Math.max(8, Math.min(desk.width - rect.width - 8, dragCtx.origX + dx));
+        state.detailPos.y = Math.max(8, Math.min(desk.height - rect.height - 8, dragCtx.origY + dy));
+        ds.style.left = `${state.detailPos.x}px`;
+        ds.style.top = `${state.detailPos.y}px`;
+      } else if (dragCtx.kind === "app") {
+        const app = document.getElementById("sample-app");
+        app.style.left = `${dragCtx.origX + dx}px`;
+        app.style.top = `${Math.max(0, dragCtx.origY + dy)}px`;
+      }
+    });
+
+    document.addEventListener("mouseup", () => {
+      if (!dragCtx) return;
+      if (dragCtx.kind === "compact") {
+        document.getElementById("compact-widget").classList.remove("dragging");
+        document.getElementById("snap-guide").className = "";
+        renderAll();
+      }
+      dragCtx = null;
+    });
+
+    /* =========================================================================
+       8. CLICK, CONTEXT MENU & KEYBOARD EVENTS
+       ========================================================================= */
+    document.addEventListener("click", (e) => {
+      if (!e.target.closest("#context-menu") && !e.target.closest("#tray-icon") && !e.target.closest("#btn-open-menu")) {
+        closeContextMenu();
+      }
+
+      const actionEl = e.target.closest("[data-action]");
+      if (actionEl) {
+        const act = actionEl.dataset.action;
+        if (act === "toggle-detail") { state.detailOpen = !state.detailOpen; renderAll(); }
+        else if (act === "close-detail") { state.detailOpen = false; renderAll(); }
+        else if (act === "copy-summary") copyInventorySummary();
+        else if (act === "refresh-hw") refreshInventory();
+        return;
+      }
+
+      const tabEl = e.target.closest("[data-tab]");
+      if (tabEl) {
+        state.detailActiveTab = tabEl.dataset.tab;
+        renderAll();
+        return;
+      }
+
+      const cmdEl = e.target.closest("[data-cmd]");
+      if (cmdEl) {
+        const cmd = cmdEl.dataset.cmd;
+        if (cmd === "toggle-compact") state.compactVisible = !state.compactVisible;
+        else if (cmd === "open-detail") { state.detailOpen = true; }
+        else if (cmd === "layer-desktop") state.layer = "desktop";
+        else if (cmd === "layer-topmost") state.layer = "topmost";
+        else if (cmd === "toggle-lock") state.locked = !state.locked;
+        else if (cmd === "toggle-clickthrough") {
+          state.clickThrough = !state.clickThrough;
+          if (state.clickThrough) state.locked = true;
+          showToast(state.clickThrough ? "已开启点击穿透（请从托盘菜单关闭）" : "已关闭点击穿透");
+        } else if (cmd.startsWith("interval-")) {
+          state.intervalMs = Number(cmd.split("-")[1]);
+          restartTicker();
+        } else if (cmd.startsWith("metric-")) {
+          const k = cmd.split("-")[1];
+          const enabledCount = Object.values(state.visibleMetrics).filter(Boolean).length;
+          if (state.visibleMetrics[k] && enabledCount <= 1) {
+            showToast("至少保留 1 项可见指标");
+          } else {
+            state.visibleMetrics[k] = !state.visibleMetrics[k];
+          }
+        } else if (cmd.startsWith("theme-")) {
+          state.theme = cmd.split("-")[1];
+        } else if (cmd.startsWith("opacity-")) {
+          state.opacity = Number(cmd.split("-")[1]);
+        } else if (cmd === "reset-pos") {
+          resetPositionForVariant();
+          showToast("已重置 Compact View 到主屏默认位置");
+        } else if (cmd === "toggle-autostart") {
+          state.autostart = !state.autostart;
+        }
+        renderContextMenu();
+        renderAll();
+      }
+    });
+
+    // Right-click on Compact View
+    document.getElementById("compact-widget").addEventListener("contextmenu", (e) => {
+      e.preventDefault();
+      openContextMenu(e.clientX, e.clientY);
+    });
+
+    // System Tray left-click (toggle Compact View) & right-click (menu)
+    const trayEl = document.getElementById("tray-icon");
+    trayEl.addEventListener("click", (e) => {
+      e.stopPropagation();
+      state.compactVisible = !state.compactVisible;
+      renderAll();
+      showToast(state.compactVisible ? "已显示 Compact View" : "已隐藏 Compact View");
+    });
+    trayEl.addEventListener("contextmenu", (e) => {
+      e.preventDefault();
+      openContextMenu(e.clientX - 220, e.clientY - 360);
+    });
+
+    // HUD buttons
+    document.getElementById("btn-open-menu").addEventListener("click", (e) => {
+      e.stopPropagation();
+      const rect = e.target.getBoundingClientRect();
+      openContextMenu(rect.left, rect.bottom + 8);
+    });
+    document.getElementById("wallpaper-select").addEventListener("change", (e) => {
+      document.getElementById("desktop").setAttribute("data-wallpaper", e.target.value);
+      renderAll();
+    });
+    document.getElementById("btn-toggle-gpu-temp").addEventListener("click", (e) => {
+      state.simGpuTempAvailable = !state.simGpuTempAvailable;
+      e.target.textContent = `GPU温度: ${state.simGpuTempAvailable ? "开" : "隐藏"}`;
+      renderAll();
+    });
+    document.getElementById("btn-toggle-degrade").addEventListener("click", (e) => {
+      state.simDiskDegraded = !state.simDiskDegraded;
+      e.target.textContent = `降级占位: ${state.simDiskDegraded ? "开" : "关"}`;
+      e.target.classList.toggle("active", state.simDiskDegraded);
+      renderAll();
+    });
+    document.getElementById("btn-toggle-app").addEventListener("click", () => {
+      state.appMinimized = !state.appMinimized;
+      renderAll();
+    });
+    document.getElementById("tb-app-btn").addEventListener("click", () => {
+      state.appMinimized = !state.appMinimized;
+      renderAll();
+    });
+    document.getElementById("btn-min-app").addEventListener("click", () => {
+      state.appMinimized = true;
+      renderAll();
+    });
+    document.getElementById("show-desktop-btn").addEventListener("click", () => {
+      state.appMinimized = true;
+      renderAll();
+      showToast("模拟 Win+D：普通窗口已最小化，Compact View 常驻桌面");
+    });
+
+    // Variant Switcher
+    function cycleVariant(dir) {
+      const idx = VARIANTS.findIndex(v => v.key === state.variant);
+      const next = VARIANTS[(idx + dir + VARIANTS.length) % VARIANTS.length];
+      setVariant(next.key);
+    }
+    document.getElementById("btn-prev-variant").addEventListener("click", () => cycleVariant(-1));
+    document.getElementById("btn-next-variant").addEventListener("click", () => cycleVariant(1));
+
+    document.addEventListener("keydown", (e) => {
+      const tag = (e.target && e.target.tagName || "").toLowerCase();
+      if (tag === "input" || tag === "textarea" || tag === "select" || e.target.isContentEditable) return;
+      if (e.key === "ArrowLeft") { e.preventDefault(); cycleVariant(-1); }
+      else if (e.key === "ArrowRight") { e.preventDefault(); cycleVariant(1); }
+      else if (e.key === "Escape") {
+        if (document.getElementById("context-menu").classList.contains("open")) {
+          closeContextMenu();
+        } else if (state.detailOpen) {
+          state.detailOpen = false;
+          renderAll();
+        }
+      }
+    });
+
+    /* =========================================================================
+       9. LIVE METRIC TICKER
+       ========================================================================= */
+    let tickerId = null;
+    function tickMetrics() {
+      const jitter = (val, delta, min, max) => Math.max(min, Math.min(max, val + (Math.random() - 0.5) * 2 * delta));
+      metrics.cpuPct = Math.round(jitter(metrics.cpuPct, 9, 4, 92));
+      metrics.cpuGhz = +jitter(metrics.cpuGhz, 0.35, 2.2, 5.4).toFixed(2);
+      metrics.ramUsedGb = +jitter(metrics.ramUsedGb, 0.3, 8.2, 29.5).toFixed(1);
+      metrics.ramPct = Math.round((metrics.ramUsedGb / metrics.ramTotalGb) * 100);
+      metrics.gpuPct = Math.round(jitter(metrics.gpuPct, 8, 1, 95));
+      metrics.vramUsedGb = +jitter(metrics.vramUsedGb, 0.15, 0.8, 7.6).toFixed(1);
+      metrics.gpuTempC = Math.round(jitter(metrics.gpuTempC, 2, 38, 78));
+      metrics.diskReadMb = +jitter(metrics.diskReadMb, 14, 0, 185).toFixed(1);
+      metrics.diskWriteMb = +jitter(metrics.diskWriteMb, 8, 0, 95).toFixed(1);
+      metrics.netUpBytes = Math.max(400, jitter(metrics.netUpBytes, 95 * 1024, 400, 6 * 1024 * 1024));
+      metrics.netDownBytes = Math.max(1200, jitter(metrics.netDownBytes, 1.4 * 1024 * 1024, 1200, 42 * 1024 * 1024));
+      if (!dragCtx) renderAll();
+    }
+
+    function restartTicker() {
+      clearInterval(tickerId);
+      tickerId = setInterval(tickMetrics, state.intervalMs);
+    }
+
+    // Boot
+    resetPositionForVariant();
+    renderAll();
+    restartTicker();
+  </script>
+</body>
+</html>
