@@ -23,8 +23,9 @@ use crate::probes::ProbeBundle;
 #[cfg(feature = "test-support")]
 pub mod test_support {
     pub use crate::probes::{
-        CpuFallbackProbe, CpuPdhProbe, CpuPdhSample, MemoryProbe, MemoryRawSample, NetworkProbe,
-        ProbeBundle, ProbeError, RawNetworkInterface, SystemTimesSample,
+        CpuFallbackProbe, CpuPdhProbe, CpuPdhSample, DiskPdhProbe, DiskPdhSample, MemoryProbe,
+        MemoryRawSample, NetworkProbe, ProbeBundle, ProbeError, RawNetworkInterface,
+        SystemTimesSample,
     };
 }
 
@@ -73,7 +74,7 @@ impl MetricsSampler {
     ) -> Result<Self, MetricsInitError> {
         let memory = MemoryChannel::new(probes.memory);
         let cpu = CpuChannel::new(probes.cpu_pdh, probes.cpu_fallback);
-        let disk = DiskChannel::new();
+        let disk = DiskChannel::new(probes.disk_pdh);
         let network = NetworkChannel::new(selection.nic_id, probes.network);
         let gpu = GpuChannel::new(selection.gpu_id);
 
