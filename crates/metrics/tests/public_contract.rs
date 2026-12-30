@@ -30,8 +30,23 @@ fn c01_v1_public_surface_and_live_memory_cpu_smoke() {
 
     // First sample is baseline for differential CPU.
     assert_eq!(first.cpu, MetricValue::Unsupported);
+    // GPU returns Available when at least one hardware GPU is present (with
+    // differential usage Unsupported on the baseline tick), or Unsupported
+    // when no hardware GPU exists.
+    if first.available_gpus.is_empty() {
+        assert_eq!(first.gpu, MetricValue::Unsupported);
+    } else {
+        match &first.gpu {
+            MetricValue::Available(gpu) => {
+                assert!(gpu.active_gpu_id.is_some());
+                assert!(gpu.active_gpu_name.is_some());
+                assert_eq!(gpu.usage_percent, MetricValue::Unsupported);
+                assert_eq!(gpu.temperature_celsius, MetricValue::Unsupported);
+            }
+            other => panic!("expected Available GPU metrics when hardware GPU exists, got {other:?}"),
+        }
+    }
     // Unimplemented channels degrade cleanly to Unsupported.
-    assert_eq!(first.gpu, MetricValue::Unsupported);
     assert_eq!(first.disk, MetricValue::Unsupported);
     assert_eq!(first.network, MetricValue::Unsupported);
 
@@ -47,6 +62,18 @@ fn c01_v1_public_surface_and_live_memory_cpu_smoke() {
             }
         }
         other => panic!("expected live CPU metrics after warmup, got {other:?}"),
+    }
+
+    if !second.available_gpus.is_empty() {
+        match &second.gpu {
+            MetricValue::Available(gpu) => {
+                if let MetricValue::Available(pct) = gpu.usage_percent {
+                    assert!(pct.is_finite());
+                    assert!((0.0..=100.0).contains(&pct));
+                }
+            }
+            other => panic!("expected Available GPU metrics after warmup, got {other:?}"),
+        }
     }
 
     // Verify remaining C-01@v1 methods are callable and reset_baseline works.

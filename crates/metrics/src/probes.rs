@@ -46,6 +46,60 @@ pub struct SystemTimesSample {
     pub user: u64,
 }
 
+/// Windows adapter LUID (`HighPart`, `LowPart`) used to correlate DXGI adapters
+/// with PDH `GPU Engine` and `GPU Adapter Memory` counter instances.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct GpuLuid {
+    pub high: i32,
+    pub low: u32,
+}
+
+/// Raw GPU adapter metadata discovered via DXGI and `CfgMgr32`.
+///
+/// Also carries `pnp_instance_id`, `pci_bdf`, and `vendor_id` needed by
+/// downstream thermal probes (e.g., `CfgMgr32` `D0`-gated NVML).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GpuAdapterInfo {
+    pub name: String,
+    pub luid: GpuLuid,
+    pub vendor_id: u32,
+    pub device_id: u32,
+    pub subsys_id: u32,
+    pub revision: u32,
+    pub dedicated_vram_bytes: u64,
+    pub is_software: bool,
+    /// PnP Device Instance ID from `CfgMgr32`, if available.
+    pub pnp_instance_id: Option<String>,
+    /// PCI bus number from `DEVPKEY_Device_BusNumber`, if available.
+    pub pci_bus: Option<u32>,
+    /// PCI Bus:Device.Function (`0000:BB:DD.F`) from `CfgMgr32`, if available.
+    pub pci_bdf: Option<String>,
+}
+
+/// Single PDH `GPU Engine` utilization counter entry.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GpuEngineEntry {
+    pub luid: GpuLuid,
+    pub engine_type: String,
+    pub utilization_percent: f64,
+}
+
+/// Single PDH `GPU Adapter Memory` dedicated usage entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GpuMemoryEntry {
+    pub luid: GpuLuid,
+    pub dedicated_used_bytes: u64,
+}
+
+/// Raw GPU PDH counter entries collected in a single query tick.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GpuPdhSample {
+    pub engine_entries: Vec<GpuEngineEntry>,
+    pub memory_entries: Vec<GpuMemoryEntry>,
+    pub engine_permission_restricted: bool,
+    pub memory_permission_restricted: bool,
+}
+
 /// OS probe for physical memory metrics (`GlobalMemoryStatusEx`).
 pub trait MemoryProbe: Send {
     /// Verifies that the memory probe can initialize on this host.
@@ -82,6 +136,24 @@ pub trait CpuFallbackProbe: Send {
 
     /// Reads current CPU clock frequency in MHz.
     fn read_frequency_mhz(&mut self) -> Result<f64, ProbeError>;
+}
+
+/// OS probe for GPU adapter enumeration (DXGI + `CfgMgr32`).
+pub trait GpuDiscoveryProbe: Send {
+    /// Enumerates all adapters reported by the graphics subsystem.
+    fn enumerate_adapters(&mut self) -> Result<Vec<GpuAdapterInfo>, ProbeError>;
+}
+
+/// OS probe for GPU PDH counters (`GPU Engine` and `GPU Adapter Memory`).
+pub trait GpuPdhProbe: Send {
+    /// Opens the independent GPU PDH query and adds wildcard counters.
+    fn open(&mut self) -> Result<(), ProbeError>;
+
+    /// Closes the GPU PDH query handle if open.
+    fn close(&mut self);
+
+    /// Collects and formats GPU PDH counter arrays.
+    fn collect(&mut self) -> Result<GpuPdhSample, ProbeError>;
 }
 
 /// Sanitize a percentage value into `0.0..=100.0`, rejecting `NaN` and `Inf`.
@@ -148,6 +220,30 @@ impl CpuFallbackProbe for UnavailableCpuFallbackProbe {
     }
 }
 
+struct UnavailableGpuDiscoveryProbe;
+
+impl GpuDiscoveryProbe for UnavailableGpuDiscoveryProbe {
+    fn enumerate_adapters(&mut self) -> Result<Vec<GpuAdapterInfo>, ProbeError> {
+        Err(ProbeError::Unavailable(
+            "gpu discovery probe unavailable".into(),
+        ))
+    }
+}
+
+struct UnavailableGpuPdhProbe;
+
+impl GpuPdhProbe for UnavailableGpuPdhProbe {
+    fn open(&mut self) -> Result<(), ProbeError> {
+        Err(ProbeError::Unavailable("gpu pdh probe unavailable".into()))
+    }
+
+    fn close(&mut self) {}
+
+    fn collect(&mut self) -> Result<GpuPdhSample, ProbeError> {
+        Err(ProbeError::Unavailable("gpu pdh probe unavailable".into()))
+    }
+}
+
 /// Collection of OS probes injected into [`crate::MetricsSampler`].
 ///
 /// `ProbeBundle::default()` initializes all probes as unavailable stubs so tests
@@ -156,6 +252,8 @@ pub struct ProbeBundle {
     pub(crate) memory: Box<dyn MemoryProbe>,
     pub(crate) cpu_pdh: Box<dyn CpuPdhProbe>,
     pub(crate) cpu_fallback: Box<dyn CpuFallbackProbe>,
+    pub(crate) gpu_discovery: Box<dyn GpuDiscoveryProbe>,
+    pub(crate) gpu_pdh: Box<dyn GpuPdhProbe>,
 }
 
 impl Default for ProbeBundle {
@@ -164,6 +262,8 @@ impl Default for ProbeBundle {
             memory: Box::new(UnavailableMemoryProbe),
             cpu_pdh: Box::new(UnavailableCpuPdhProbe),
             cpu_fallback: Box::new(UnavailableCpuFallbackProbe),
+            gpu_discovery: Box::new(UnavailableGpuDiscoveryProbe),
+            gpu_pdh: Box::new(UnavailableGpuPdhProbe),
         }
     }
 }
@@ -175,6 +275,8 @@ impl ProbeBundle {
             memory: crate::memory::native_memory_probe(),
             cpu_pdh: crate::cpu::native_cpu_pdh_probe(),
             cpu_fallback: crate::cpu::native_cpu_fallback_probe(),
+            gpu_discovery: crate::gpu::native_gpu_discovery_probe(),
+            gpu_pdh: crate::gpu::native_gpu_pdh_probe(),
         }
     }
 
@@ -196,6 +298,20 @@ impl ProbeBundle {
     #[cfg(feature = "test-support")]
     pub fn with_cpu_fallback<P: CpuFallbackProbe + 'static>(mut self, probe: P) -> Self {
         self.cpu_fallback = Box::new(probe);
+        self
+    }
+
+    /// Replaces the GPU discovery probe (DXGI + `CfgMgr32`).
+    #[cfg(feature = "test-support")]
+    pub fn with_gpu_discovery<P: GpuDiscoveryProbe + 'static>(mut self, probe: P) -> Self {
+        self.gpu_discovery = Box::new(probe);
+        self
+    }
+
+    /// Replaces the GPU PDH probe (`GPU Engine` / `GPU Adapter Memory`).
+    #[cfg(feature = "test-support")]
+    pub fn with_gpu_pdh<P: GpuPdhProbe + 'static>(mut self, probe: P) -> Self {
+        self.gpu_pdh = Box::new(probe);
         self
     }
 }

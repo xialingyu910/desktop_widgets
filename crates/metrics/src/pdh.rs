@@ -194,9 +194,11 @@ pub(crate) mod win32 {
     use windows_sys::Win32::Foundation::ERROR_SUCCESS;
     use windows_sys::Win32::System::Performance::{
         PDH_ACCESS_DENIED, PDH_CALC_NEGATIVE_DENOMINATOR, PDH_CALC_NEGATIVE_VALUE,
-        PDH_CSTATUS_INVALID_DATA, PDH_CSTATUS_NEW_DATA, PDH_CSTATUS_VALID_DATA, PDH_FMT_COUNTERVALUE,
-        PDH_FMT_DOUBLE, PDH_INVALID_DATA, PDH_NO_DATA, PdhAddEnglishCounterW, PdhCloseQuery,
-        PdhCollectQueryData, PdhGetFormattedCounterValue, PdhOpenQueryW,
+        PDH_CSTATUS_INVALID_DATA, PDH_CSTATUS_NEW_DATA, PDH_CSTATUS_VALID_DATA,
+        PDH_FMT_COUNTERVALUE, PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PDH_FMT_LARGE,
+        PDH_INVALID_DATA, PDH_MORE_DATA, PDH_NO_DATA, PdhAddEnglishCounterW, PdhCloseQuery,
+        PdhCollectQueryData, PdhGetFormattedCounterArrayW, PdhGetFormattedCounterValue,
+        PdhOpenQueryW,
     };
 
     use crate::probes::ProbeError;
@@ -282,6 +284,109 @@ pub(crate) mod win32 {
             }
             // SAFETY: `PDH_FMT_DOUBLE` populates `Anonymous.doubleValue`.
             Ok(unsafe { value.Anonymous.doubleValue })
+        }
+
+        pub(crate) fn get_double_array(
+            counter: PdhCounterHandle,
+        ) -> Result<Vec<(String, f64)>, ProbeError> {
+            Self::get_counter_array(counter, PDH_FMT_DOUBLE, |val| {
+                // SAFETY: `PDH_FMT_DOUBLE` populates `Anonymous.doubleValue`.
+                unsafe { val.Anonymous.doubleValue }
+            })
+        }
+
+        pub(crate) fn get_large_array(
+            counter: PdhCounterHandle,
+        ) -> Result<Vec<(String, i64)>, ProbeError> {
+            Self::get_counter_array(counter, PDH_FMT_LARGE, |val| {
+                // SAFETY: `PDH_FMT_LARGE` populates `Anonymous.largeValue`.
+                unsafe { val.Anonymous.largeValue }
+            })
+        }
+
+        fn get_counter_array<T>(
+            counter: PdhCounterHandle,
+            format: u32,
+            extract: impl Fn(&PDH_FMT_COUNTERVALUE) -> T,
+        ) -> Result<Vec<(String, T)>, ProbeError> {
+            let mut buffer_size: u32 = 0;
+            let mut item_count: u32 = 0;
+
+            // SAFETY: Querying required buffer size with null output pointer.
+            let status = unsafe {
+                PdhGetFormattedCounterArrayW(
+                    counter,
+                    format,
+                    &mut buffer_size,
+                    &mut item_count,
+                    ptr::null_mut(),
+                )
+            };
+
+            if status == ERROR_SUCCESS && item_count == 0 {
+                return Ok(Vec::new());
+            }
+            if status != PDH_MORE_DATA {
+                return Err(map_pdh_status(status, "PdhGetFormattedCounterArrayW(size)"));
+            }
+            if buffer_size == 0 {
+                return Ok(Vec::new());
+            }
+
+            // `Vec<u64>` provides 8-byte alignment suitable for `PDH_FMT_COUNTERVALUE_ITEM_W`.
+            let word_len = (buffer_size as usize).div_ceil(std::mem::size_of::<u64>());
+            let mut storage = vec![0u64; word_len];
+            let mut actual_size = (word_len * std::mem::size_of::<u64>()) as u32;
+            let mut actual_count: u32 = 0;
+
+            // SAFETY: `storage` is 8-byte aligned and at least `buffer_size` bytes long.
+            let status = unsafe {
+                PdhGetFormattedCounterArrayW(
+                    counter,
+                    format,
+                    &mut actual_size,
+                    &mut actual_count,
+                    storage.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W,
+                )
+            };
+            if status != ERROR_SUCCESS {
+                return Err(map_pdh_status(status, "PdhGetFormattedCounterArrayW(data)"));
+            }
+
+            // SAFETY: `PdhGetFormattedCounterArrayW` populated `actual_count` items in `storage`.
+            let items = unsafe {
+                std::slice::from_raw_parts(
+                    storage.as_ptr() as *const PDH_FMT_COUNTERVALUE_ITEM_W,
+                    actual_count as usize,
+                )
+            };
+
+            let mut results = Vec::with_capacity(items.len());
+            for item in items {
+                let cstatus = item.FmtValue.CStatus;
+                if cstatus != PDH_CSTATUS_VALID_DATA && cstatus != PDH_CSTATUS_NEW_DATA {
+                    continue;
+                }
+                if item.szName.is_null() {
+                    continue;
+                }
+                let name = wide_ptr_to_string(item.szName);
+                results.push((name, extract(&item.FmtValue)));
+            }
+
+            Ok(results)
+        }
+    }
+
+    fn wide_ptr_to_string(ptr: *const u16) -> String {
+        let mut len = 0usize;
+        // SAFETY: PDH returns NUL-terminated UTF-16 strings inside the caller buffer.
+        unsafe {
+            while *ptr.add(len) != 0 {
+                len += 1;
+            }
+            let slice = std::slice::from_raw_parts(ptr, len);
+            String::from_utf16_lossy(slice)
         }
     }
 
