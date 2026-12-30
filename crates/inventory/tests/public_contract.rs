@@ -63,6 +63,27 @@ fn live_unprivileged_scan_collects_win32_core_categories_without_sensitive_ident
         inv.memory
     );
 
+    // Physical disks (WMI channel)
+    assert!(
+        !inv.storage.disks.is_empty(),
+        "expected at least one physical disk from live WMI scan: {:?}",
+        inv.storage
+    );
+    for disk in &inv.storage.disks {
+        assert!(!disk.model.is_empty(), "disk model must not be empty");
+        assert!(
+            disk.size_bytes.is_some_and(|b| b > 0),
+            "expected positive disk size_bytes: {disk:?}"
+        );
+    }
+    assert!(
+        inv.partial_degradation_note
+            .as_deref()
+            .is_none_or(|n| !n.contains("WMI")),
+        "live unprivileged WMI channel should not degrade: {:?}",
+        inv.partial_degradation_note
+    );
+
     // Logical volumes
     assert!(
         !inv.storage.volumes.is_empty(),
