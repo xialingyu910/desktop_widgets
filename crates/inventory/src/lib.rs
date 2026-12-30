@@ -1,10 +1,15 @@
+mod format;
+mod sanitize;
+mod scanner;
+mod sources;
+
 use std::fmt;
 
 use contracts::HardwareInventory;
 
 /// Synchronous static **Hardware Inventory** scanner (`C-02@v1`).
 pub struct InventoryScanner {
-    _private: (),
+    core: scanner::ScannerCore,
 }
 
 /// Failure modes for [`InventoryScanner::scan`].
@@ -35,18 +40,30 @@ impl Default for InventoryScanner {
 
 impl InventoryScanner {
     pub fn new() -> Self {
-        todo!("C-02@v1: InventoryScanner::new")
+        Self {
+            core: scanner::ScannerCore::new(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_adapters_and_timeouts(
+        adapters: std::sync::Arc<dyn sources::SourceAdapters>,
+        timeouts: scanner::ScanTimeouts,
+    ) -> Self {
+        Self {
+            core: scanner::ScannerCore::with_adapters_and_timeouts(adapters, timeouts),
+        }
     }
 
     pub fn scan(&self) -> Result<HardwareInventory, InventoryError> {
-        todo!("C-02@v1: InventoryScanner::scan")
+        self.core.scan()
     }
 
-    pub fn refresh_volumes(&self, _current: &HardwareInventory) -> HardwareInventory {
-        todo!("C-02@v1: InventoryScanner::refresh_volumes")
+    pub fn refresh_volumes(&self, current: &HardwareInventory) -> HardwareInventory {
+        self.core.refresh_volumes(current)
     }
 
-    pub fn format_sanitized_summary(_inventory: &HardwareInventory) -> String {
-        todo!("C-02@v1: InventoryScanner::format_sanitized_summary")
+    pub fn format_sanitized_summary(inventory: &HardwareInventory) -> String {
+        format::format_sanitized_summary(inventory)
     }
 }
