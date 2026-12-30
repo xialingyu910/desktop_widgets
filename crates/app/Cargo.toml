@@ -1,0 +1,10 @@
+[package]
+name = "app"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "desktop_widgets"
+path = "src/main.rs"
+
+[dependencies]

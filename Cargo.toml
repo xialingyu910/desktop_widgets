@@ -1,6 +1,19 @@
-[package]
-name = "desktop_widgets"
+[workspace]
+resolver = "2"
+members = [
+    "crates/contracts",
+    "crates/metrics",
+    "crates/inventory",
+    "crates/config",
+    "crates/desktop_ui",
+    "crates/app",
+]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
 
-[dependencies]
+[workspace.dependencies]
+contracts = { path = "crates/contracts" }
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
