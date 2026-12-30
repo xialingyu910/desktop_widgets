@@ -1,0 +1,201 @@
+//! Internal OS probe traits and bundle used by [`crate::MetricsSampler`].
+//!
+//! Exposed publicly only when the `test-support` Cargo feature is enabled so
+//! black-box integration tests can inject deterministic OS doubles while
+//! production builds expose only the `C-01@v1` surface.
+
+/// Error returned by an OS probe operation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProbeError {
+    /// Explicit OS access-denied error (`ERROR_ACCESS_DENIED`,
+    /// `STATUS_ACCESS_DENIED`, `PDH_ACCESS_DENIED`, etc.).
+    PermissionRestricted,
+    /// Temporary or unrecoverable probe failure (missing counter, invalid
+    /// handle, OS API failure, etc.).
+    Unavailable(String),
+    /// Differential counter requires another sample to establish a valid
+    /// baseline (e.g., first `PdhCollectQueryData` after opening a query).
+    NeedsBaseline,
+}
+
+/// Raw physical memory reading from `GlobalMemoryStatusEx`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemoryRawSample {
+    pub total_bytes: u64,
+    pub avail_bytes: u64,
+}
+
+/// Raw CPU PDH counter values collected in a single query tick.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CpuPdhSample {
+    /// `\Processor Information(_Total)\% Processor Utility` (may exceed 100% under turbo).
+    pub utility_percent: f64,
+    /// `\Processor Information(_Total)\% Processor Performance`.
+    pub performance_percent: Option<f64>,
+    /// `\Processor Information(_Total)\Processor Frequency` (in MHz).
+    pub base_frequency_mhz: Option<f64>,
+}
+
+/// Raw cumulative CPU ticks from `GetSystemTimes` (100-ns intervals).
+///
+/// Note: on Windows, `kernel` includes `idle`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SystemTimesSample {
+    pub idle: u64,
+    pub kernel: u64,
+    pub user: u64,
+}
+
+/// OS probe for physical memory metrics (`GlobalMemoryStatusEx`).
+pub trait MemoryProbe: Send {
+    /// Verifies that the memory probe can initialize on this host.
+    fn check_setup(&mut self) -> Result<(), ProbeError> {
+        Ok(())
+    }
+
+    /// Reads current total and available physical memory in bytes.
+    fn read_memory(&mut self) -> Result<MemoryRawSample, ProbeError>;
+}
+
+/// OS probe for CPU PDH counters (`% Processor Utility`, `% Processor Performance`, `Processor Frequency`).
+pub trait CpuPdhProbe: Send {
+    /// Opens the independent CPU PDH query and adds required counters.
+    fn open(&mut self) -> Result<(), ProbeError>;
+
+    /// Closes the CPU PDH query handle if open.
+    fn close(&mut self);
+
+    /// Collects and formats CPU PDH counter values.
+    fn collect(&mut self) -> Result<CpuPdhSample, ProbeError>;
+}
+
+/// OS fallback probe for CPU utilization (`GetSystemTimes`) and clock frequency
+/// (`CallNtPowerInformation`) used while CPU PDH is in backoff.
+pub trait CpuFallbackProbe: Send {
+    /// Verifies that the CPU fallback probe can initialize on this host.
+    fn check_setup(&mut self) -> Result<(), ProbeError> {
+        Ok(())
+    }
+
+    /// Reads cumulative idle, kernel (including idle), and user CPU times.
+    fn read_system_times(&mut self) -> Result<SystemTimesSample, ProbeError>;
+
+    /// Reads current CPU clock frequency in MHz.
+    fn read_frequency_mhz(&mut self) -> Result<f64, ProbeError>;
+}
+
+/// Sanitize a percentage value into `0.0..=100.0`, rejecting `NaN` and `Inf`.
+pub(crate) fn sanitize_percent(value: f64) -> Option<f32> {
+    if !value.is_finite() {
+        return None;
+    }
+    Some(value.clamp(0.0, 100.0) as f32)
+}
+
+/// Sanitize a positive frequency in GHz, rejecting `NaN`, `Inf`, and `<= 0.0`.
+pub(crate) fn sanitize_frequency_ghz(value: f64) -> Option<f32> {
+    if !value.is_finite() || value <= 0.0 {
+        return None;
+    }
+    Some(value as f32)
+}
+
+struct UnavailableMemoryProbe;
+
+impl MemoryProbe for UnavailableMemoryProbe {
+    fn check_setup(&mut self) -> Result<(), ProbeError> {
+        Err(ProbeError::Unavailable("memory probe unavailable".into()))
+    }
+
+    fn read_memory(&mut self) -> Result<MemoryRawSample, ProbeError> {
+        Err(ProbeError::Unavailable("memory probe unavailable".into()))
+    }
+}
+
+struct UnavailableCpuPdhProbe;
+
+impl CpuPdhProbe for UnavailableCpuPdhProbe {
+    fn open(&mut self) -> Result<(), ProbeError> {
+        Err(ProbeError::Unavailable("cpu pdh probe unavailable".into()))
+    }
+
+    fn close(&mut self) {}
+
+    fn collect(&mut self) -> Result<CpuPdhSample, ProbeError> {
+        Err(ProbeError::Unavailable("cpu pdh probe unavailable".into()))
+    }
+}
+
+struct UnavailableCpuFallbackProbe;
+
+impl CpuFallbackProbe for UnavailableCpuFallbackProbe {
+    fn check_setup(&mut self) -> Result<(), ProbeError> {
+        Err(ProbeError::Unavailable(
+            "cpu fallback probe unavailable".into(),
+        ))
+    }
+
+    fn read_system_times(&mut self) -> Result<SystemTimesSample, ProbeError> {
+        Err(ProbeError::Unavailable(
+            "cpu fallback probe unavailable".into(),
+        ))
+    }
+
+    fn read_frequency_mhz(&mut self) -> Result<f64, ProbeError> {
+        Err(ProbeError::Unavailable(
+            "cpu fallback probe unavailable".into(),
+        ))
+    }
+}
+
+/// Collection of OS probes injected into [`crate::MetricsSampler`].
+///
+/// `ProbeBundle::default()` initializes all probes as unavailable stubs so tests
+/// only need to attach the channels they want to exercise.
+pub struct ProbeBundle {
+    pub(crate) memory: Box<dyn MemoryProbe>,
+    pub(crate) cpu_pdh: Box<dyn CpuPdhProbe>,
+    pub(crate) cpu_fallback: Box<dyn CpuFallbackProbe>,
+}
+
+impl Default for ProbeBundle {
+    fn default() -> Self {
+        Self {
+            memory: Box::new(UnavailableMemoryProbe),
+            cpu_pdh: Box::new(UnavailableCpuPdhProbe),
+            cpu_fallback: Box::new(UnavailableCpuFallbackProbe),
+        }
+    }
+}
+
+impl ProbeBundle {
+    /// Creates a bundle backed by real platform OS probes.
+    pub(crate) fn native() -> Self {
+        Self {
+            memory: crate::memory::native_memory_probe(),
+            cpu_pdh: crate::cpu::native_cpu_pdh_probe(),
+            cpu_fallback: crate::cpu::native_cpu_fallback_probe(),
+        }
+    }
+
+    /// Replaces the memory probe.
+    #[cfg(feature = "test-support")]
+    pub fn with_memory<P: MemoryProbe + 'static>(mut self, probe: P) -> Self {
+        self.memory = Box::new(probe);
+        self
+    }
+
+    /// Replaces the CPU PDH probe.
+    #[cfg(feature = "test-support")]
+    pub fn with_cpu_pdh<P: CpuPdhProbe + 'static>(mut self, probe: P) -> Self {
+        self.cpu_pdh = Box::new(probe);
+        self
+    }
+
+    /// Replaces the CPU fallback probe (`GetSystemTimes` / `CallNtPowerInformation`).
+    #[cfg(feature = "test-support")]
+    pub fn with_cpu_fallback<P: CpuFallbackProbe + 'static>(mut self, probe: P) -> Self {
+        self.cpu_fallback = Box::new(probe);
+        self
+    }
+}
