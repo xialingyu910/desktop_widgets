@@ -1038,4 +1038,311 @@ mod acceptance {
         assert_eq!(g2.active_gpu_id.as_deref(), Some(r"PCI\VEN_8086\0"));
         assert_eq!(g2.vram_total_bytes, MetricValue::Available(512 * MIB));
     }
+
+    #[derive(Default)]
+    struct ScriptedCpuPdhState {
+        open_calls: usize,
+        close_calls: usize,
+        open_results: VecDeque<Result<(), ProbeError>>,
+        collect_results: VecDeque<Result<CpuPdhSample, ProbeError>>,
+        default_open: Option<Result<(), ProbeError>>,
+        default_collect: Option<Result<CpuPdhSample, ProbeError>>,
+    }
+
+    #[derive(Clone)]
+    struct ScriptedCpuPdh {
+        state: Arc<Mutex<ScriptedCpuPdhState>>,
+    }
+
+    impl ScriptedCpuPdh {
+        fn new(
+            default_open: Result<(), ProbeError>,
+            default_collect: Result<CpuPdhSample, ProbeError>,
+        ) -> (Self, Arc<Mutex<ScriptedCpuPdhState>>) {
+            let state = Arc::new(Mutex::new(ScriptedCpuPdhState {
+                default_open: Some(default_open),
+                default_collect: Some(default_collect),
+                ..Default::default()
+            }));
+            (
+                Self {
+                    state: Arc::clone(&state),
+                },
+                state,
+            )
+        }
+    }
+
+    impl CpuPdhProbe for ScriptedCpuPdh {
+        fn open(&mut self) -> Result<(), ProbeError> {
+            let mut s = self.state.lock().unwrap();
+            s.open_calls += 1;
+            s.open_results
+                .pop_front()
+                .unwrap_or_else(|| s.default_open.clone().unwrap())
+        }
+
+        fn close(&mut self) {
+            self.state.lock().unwrap().close_calls += 1;
+        }
+
+        fn collect(&mut self) -> Result<CpuPdhSample, ProbeError> {
+            let mut s = self.state.lock().unwrap();
+            s.collect_results
+                .pop_front()
+                .unwrap_or_else(|| s.default_collect.clone().unwrap())
+        }
+    }
+
+    struct SteppingCpuFallback {
+        step: u64,
+    }
+
+    impl CpuFallbackProbe for SteppingCpuFallback {
+        fn check_setup(&mut self) -> Result<(), ProbeError> {
+            Ok(())
+        }
+
+        fn read_system_times(&mut self) -> Result<SystemTimesSample, ProbeError> {
+            self.step += 1;
+            // Each step advances total by 1000 and idle by 600 -> 40% busy.
+            Ok(SystemTimesSample {
+                idle: self.step * 600,
+                kernel: self.step * 800,
+                user: self.step * 200,
+            })
+        }
+
+        fn read_frequency_mhz(&mut self) -> Result<f64, ProbeError> {
+            Ok(3400.0)
+        }
+    }
+
+    #[derive(Default)]
+    struct ScriptedGpuPdhState {
+        open_calls: usize,
+        close_calls: usize,
+        open_results: VecDeque<Result<(), ProbeError>>,
+        collect_results: VecDeque<Result<GpuPdhSample, ProbeError>>,
+        default_open: Option<Result<(), ProbeError>>,
+        default_collect: Option<Result<GpuPdhSample, ProbeError>>,
+    }
+
+    #[derive(Clone)]
+    struct ScriptedGpuPdh {
+        state: Arc<Mutex<ScriptedGpuPdhState>>,
+    }
+
+    impl ScriptedGpuPdh {
+        fn new(
+            default_open: Result<(), ProbeError>,
+            default_collect: Result<GpuPdhSample, ProbeError>,
+        ) -> (Self, Arc<Mutex<ScriptedGpuPdhState>>) {
+            let state = Arc::new(Mutex::new(ScriptedGpuPdhState {
+                default_open: Some(default_open),
+                default_collect: Some(default_collect),
+                ..Default::default()
+            }));
+            (
+                Self {
+                    state: Arc::clone(&state),
+                },
+                state,
+            )
+        }
+    }
+
+    impl GpuPdhProbe for ScriptedGpuPdh {
+        fn open(&mut self) -> Result<(), ProbeError> {
+            let mut s = self.state.lock().unwrap();
+            s.open_calls += 1;
+            s.open_results
+                .pop_front()
+                .unwrap_or_else(|| s.default_open.clone().unwrap())
+        }
+
+        fn close(&mut self) {
+            self.state.lock().unwrap().close_calls += 1;
+        }
+
+        fn collect(&mut self) -> Result<GpuPdhSample, ProbeError> {
+            let mut s = self.state.lock().unwrap();
+            s.collect_results
+                .pop_front()
+                .unwrap_or_else(|| s.default_collect.clone().unwrap())
+        }
+    }
+
+    #[test]
+    fn repeated_needs_baseline_triggers_retry_backoff_cpu_fallback_and_disk_gpu_recovery() {
+        // CPU PDH opens successfully every time, but collect() always returns NeedsBaseline
+        // (simulating broken/disabled PDH counters). Fallback must become active once backoff starts.
+        let (cpu_pdh, cpu_state) = ScriptedCpuPdh::new(Ok(()), Err(ProbeError::NeedsBaseline));
+
+        // Disk PDH: single NeedsBaseline on priming tick works normally, then repeated
+        // NeedsBaseline triggers retry + 2s backoff, and recovers on reopen.
+        let (disk_pdh, disk_state) = ScriptedDiskPdh::new(
+            Ok(()),
+            Ok(DiskPdhSample {
+                read_bytes_per_sec: 12_000.0,
+                write_bytes_per_sec: 8_000.0,
+            }),
+        );
+        {
+            let mut d = disk_state.lock().unwrap();
+            // t0: single NeedsBaseline primes baseline normally.
+            d.collect_results.push_back(Err(ProbeError::NeedsBaseline));
+            // t1: healthy sample proves single NeedsBaseline worked.
+            d.collect_results.push_back(Ok(DiskPdhSample {
+                read_bytes_per_sec: 1000.0,
+                write_bytes_per_sec: 2000.0,
+            }));
+            // t2: 1st transient NeedsBaseline -> tolerated without closing query.
+            d.collect_results.push_back(Err(ProbeError::NeedsBaseline));
+            // t3: 2nd consecutive NeedsBaseline -> immediate retry (open #2) + prime (NeedsBaseline).
+            d.collect_results.push_back(Err(ProbeError::NeedsBaseline));
+            d.collect_results.push_back(Err(ProbeError::NeedsBaseline));
+            // t4: NeedsBaseline persists after retry -> enters 2s backoff (no open #3).
+            d.collect_results.push_back(Err(ProbeError::NeedsBaseline));
+            // t6 (t4 + 2s): backoff elapses -> open #3 + prime (NeedsBaseline), then t7 recovers with default Ok!
+            d.collect_results.push_back(Err(ProbeError::NeedsBaseline));
+        }
+
+        // GPU PDH: single NeedsBaseline on priming tick works normally, then repeated
+        // NeedsBaseline triggers retry + 2s backoff, and recovers on reopen.
+        let healthy_gpu_sample = GpuPdhSample {
+            engine_entries: vec![GpuEngineEntry {
+                luid: GpuLuid { high: 0, low: 0x10 },
+                engine_type: "3D".into(),
+                utilization_percent: 55.0,
+            }],
+            memory_entries: vec![GpuMemoryEntry {
+                luid: GpuLuid { high: 0, low: 0x10 },
+                dedicated_used_bytes: 3 * GIB,
+            }],
+            ..Default::default()
+        };
+        let (gpu_pdh, gpu_pdh_state) = ScriptedGpuPdh::new(Ok(()), Ok(healthy_gpu_sample.clone()));
+        {
+            let mut g = gpu_pdh_state.lock().unwrap();
+            // t0: single NeedsBaseline primes baseline normally.
+            g.collect_results.push_back(Err(ProbeError::NeedsBaseline));
+            // t1: healthy sample.
+            g.collect_results.push_back(Ok(healthy_gpu_sample));
+            // t2: 1st transient NeedsBaseline -> tolerated without closing query.
+            g.collect_results.push_back(Err(ProbeError::NeedsBaseline));
+            // t3: 2nd consecutive NeedsBaseline -> immediate retry (open #2) + prime (NeedsBaseline).
+            g.collect_results.push_back(Err(ProbeError::NeedsBaseline));
+            g.collect_results.push_back(Err(ProbeError::NeedsBaseline));
+            // t4: NeedsBaseline persists after retry -> enters 2s backoff.
+            g.collect_results.push_back(Err(ProbeError::NeedsBaseline));
+            // t6 (t4 + 2s): backoff elapses -> open #3 + prime (NeedsBaseline), then t7 recovers!
+            g.collect_results.push_back(Err(ProbeError::NeedsBaseline));
+        }
+
+        let (gpu_disc, _) = DynamicGpuDiscovery::new(Ok(vec![healthy_gpu_adapter()]));
+        let probes = ProbeBundle::default()
+            .with_memory(FixedMemory::healthy())
+            .with_cpu_pdh(cpu_pdh)
+            .with_cpu_fallback(SteppingCpuFallback { step: 0 })
+            .with_disk_pdh(disk_pdh)
+            .with_gpu_discovery(gpu_disc)
+            .with_gpu_pdh(gpu_pdh)
+            .with_gpu_power_state(FixedPowerState(Ok(GpuPowerState::D0)))
+            .with_nvml_backend(FixedNvml { result: Ok(60.0) })
+            .with_network(AdvancingNetwork::healthy("nic-1"));
+
+        let mut sampler = MetricsSampler::with_probes(MetricsSelection::default(), probes)
+            .expect("sampler setup should succeed");
+
+        let t0 = Instant::now();
+        // t0: single NeedsBaseline primes CPU, Disk, GPU normally.
+        let s0 = sampler.sample(t0);
+        assert_eq!(s0.cpu, MetricValue::Unsupported);
+        assert_eq!(s0.disk, MetricValue::Unsupported);
+        assert_eq!(cpu_state.lock().unwrap().open_calls, 1);
+        assert_eq!(disk_state.lock().unwrap().open_calls, 1);
+        assert_eq!(gpu_pdh_state.lock().unwrap().open_calls, 1);
+
+        // t1: Disk & GPU emit Available (proving single NeedsBaseline worked);
+        // CPU gets 2nd consecutive NeedsBaseline -> performs 1 immediate retry (open #2) + prime -> Unsupported.
+        let t1 = t0 + Duration::from_secs(1);
+        let s1 = sampler.sample(t1);
+        assert_eq!(
+            s1.disk,
+            MetricValue::Available(DiskMetrics {
+                read_bytes_per_sec: 1000,
+                write_bytes_per_sec: 2000,
+            })
+        );
+        let MetricValue::Available(g1) = &s1.gpu else {
+            panic!("expected Available GPU on t1");
+        };
+        assert_eq!(g1.usage_percent, MetricValue::Available(55.0));
+        assert_eq!(s1.cpu, MetricValue::Unsupported);
+        assert_eq!(cpu_state.lock().unwrap().open_calls, 2);
+
+        // t2: CPU gets NeedsBaseline again after immediate retry -> enters 2s backoff (no open #3),
+        // unblocking CPU fallback (primes GetSystemTimes baseline -> Unsupported on this tick).
+        // Disk & GPU get 1st transient NeedsBaseline -> tolerated without closing query.
+        let t2 = t1 + Duration::from_secs(1);
+        let s2 = sampler.sample(t2);
+        assert_eq!(s2.cpu, MetricValue::Unsupported);
+        assert_eq!(cpu_state.lock().unwrap().open_calls, 2);
+        assert_eq!(s2.disk, MetricValue::Unsupported);
+        assert_eq!(disk_state.lock().unwrap().open_calls, 1);
+        assert_eq!(gpu_pdh_state.lock().unwrap().open_calls, 1);
+
+        // t3 (t2 + 1s): CPU is still in 2s backoff -> fallback produces Available(40%, 3.4 GHz)!
+        // Disk & GPU get 2nd consecutive NeedsBaseline -> immediate retry (open #2) + prime.
+        let t3 = t2 + Duration::from_secs(1);
+        let s3 = sampler.sample(t3);
+        assert_eq!(cpu_state.lock().unwrap().open_calls, 2);
+        assert_eq!(
+            s3.cpu,
+            MetricValue::Available(CpuMetrics {
+                usage_percent: 40.0,
+                frequency_ghz: MetricValue::Available(3.4),
+            })
+        );
+        assert_eq!(s3.disk, MetricValue::Unsupported);
+        assert_eq!(disk_state.lock().unwrap().open_calls, 2);
+        assert_eq!(gpu_pdh_state.lock().unwrap().open_calls, 2);
+
+        // t4 (t3 + 1s): Disk & GPU get NeedsBaseline again after retry -> enter 2s backoff (open_calls stay 2).
+        let t4 = t3 + Duration::from_secs(1);
+        let s4 = sampler.sample(t4);
+        assert_eq!(s4.disk, MetricValue::Unsupported);
+        assert_eq!(disk_state.lock().unwrap().open_calls, 2);
+        assert_eq!(gpu_pdh_state.lock().unwrap().open_calls, 2);
+
+        // t5 (t4 + 1s): Disk & GPU still in 2s backoff -> no reopen yet.
+        let t5 = t4 + Duration::from_secs(1);
+        let _ = sampler.sample(t5);
+        assert_eq!(disk_state.lock().unwrap().open_calls, 2);
+        assert_eq!(gpu_pdh_state.lock().unwrap().open_calls, 2);
+
+        // t6 (t4 + 2s): Disk & GPU 2s backoff elapses -> reopen (open #3) + prime.
+        let t6 = t4 + Duration::from_secs(2);
+        let s6 = sampler.sample(t6);
+        assert_eq!(s6.disk, MetricValue::Unsupported);
+        assert_eq!(disk_state.lock().unwrap().open_calls, 3);
+        assert_eq!(gpu_pdh_state.lock().unwrap().open_calls, 3);
+
+        // t7 (t6 + 1s): Disk & GPU recover cleanly with fresh values!
+        let t7 = t6 + Duration::from_secs(1);
+        let s7 = sampler.sample(t7);
+        assert_eq!(
+            s7.disk,
+            MetricValue::Available(DiskMetrics {
+                read_bytes_per_sec: 12_000,
+                write_bytes_per_sec: 8_000,
+            })
+        );
+        let MetricValue::Available(g7) = &s7.gpu else {
+            panic!("expected Available GPU after recovery");
+        };
+        assert_eq!(g7.usage_percent, MetricValue::Available(55.0));
+        assert_eq!(g7.vram_used_bytes, MetricValue::Available(3 * GIB));
+    }
 }

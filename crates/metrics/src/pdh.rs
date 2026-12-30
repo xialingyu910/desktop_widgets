@@ -43,6 +43,8 @@ pub(crate) trait PdhPollTarget {
 pub(crate) struct PdhChannelState {
     is_open: bool,
     has_baseline: bool,
+    awaiting_value_after_retry: bool,
+    consecutive_needs_baseline: u8,
     backoff_index: usize,
     next_retry_at: Option<Instant>,
     last_permission_restricted: bool,
@@ -53,6 +55,8 @@ impl PdhChannelState {
         Self {
             is_open: opened_successfully,
             has_baseline: false,
+            awaiting_value_after_retry: false,
+            consecutive_needs_baseline: 0,
             backoff_index: 0,
             next_retry_at: None,
             last_permission_restricted: matches!(
@@ -67,6 +71,8 @@ impl PdhChannelState {
     /// fresh baseline before emitting differential values.
     pub(crate) fn reset_baseline_and_backoff(&mut self) {
         self.has_baseline = false;
+        self.awaiting_value_after_retry = false;
+        self.consecutive_needs_baseline = 0;
         self.backoff_index = 0;
         self.next_retry_at = None;
     }
@@ -74,6 +80,8 @@ impl PdhChannelState {
     /// Clears only backoff timers so device hotplug (`refresh_devices`) retries
     /// broken queries immediately without discarding a healthy channel's baseline.
     pub(crate) fn clear_backoff(&mut self) {
+        self.awaiting_value_after_retry = false;
+        self.consecutive_needs_baseline = 0;
         self.backoff_index = 0;
         self.next_retry_at = None;
     }
@@ -81,9 +89,10 @@ impl PdhChannelState {
     /// Drives one sampling tick for a PDH channel:
     /// - If currently in backoff and `now < next_retry_at`, skips PDH calls.
     /// - If not open (initial failure or backoff elapsed), attempts `open()` once.
-    /// - If open, calls `collect()`; on handle/query failure, performs 1
-    ///   immediate `close() + open()` retry, then enters `2s -> 5s -> 15s -> 60s`
-    ///   backoff if recovery fails.
+    /// - If open, calls `collect()`; on handle/query failure (or consecutive
+    ///   `NeedsBaseline` persisting beyond a single baseline-priming tick),
+    ///   performs 1 immediate `close() + open()` retry, then enters
+    ///   `2s -> 5s -> 15s -> 60s` backoff if recovery fails.
     pub(crate) fn poll<P: PdhPollTarget + ?Sized>(
         &mut self,
         now: Instant,
@@ -98,57 +107,66 @@ impl PdhChannelState {
                 };
             }
 
-            return match target.open() {
-                Ok(()) => {
-                    self.is_open = true;
-                    self.backoff_index = 0;
-                    self.next_retry_at = None;
-                    self.last_permission_restricted = false;
-                    self.prime_baseline(now, target)
-                }
-                Err(err) => {
-                    self.enter_backoff(now, &err);
-                    PdhPollOutcome::InBackoff {
-                        permission_restricted: self.last_permission_restricted,
-                    }
-                }
-            };
+            return self.attempt_open_and_prime(now, target);
         }
 
         // Handle is open: collect current sample.
         match target.collect() {
             Ok(value) => {
+                self.consecutive_needs_baseline = 0;
                 if !self.has_baseline {
                     self.has_baseline = true;
                     PdhPollOutcome::BaselineEstablished
                 } else {
+                    self.awaiting_value_after_retry = false;
+                    self.backoff_index = 0;
                     PdhPollOutcome::Value(value)
                 }
             }
-            Err(ProbeError::NeedsBaseline) => {
+            Err(ProbeError::NeedsBaseline) if self.consecutive_needs_baseline == 0 => {
+                self.consecutive_needs_baseline = 1;
                 self.has_baseline = true;
                 PdhPollOutcome::BaselineEstablished
             }
-            Err(_err) => {
-                // Handle/query failed: perform exactly 1 immediate retry.
+            Err(err) => {
+                // Handle/query failed (or `NeedsBaseline` persisted consecutively).
                 target.close();
                 self.is_open = false;
                 self.has_baseline = false;
+                self.consecutive_needs_baseline = 0;
 
-                match target.open() {
-                    Ok(()) => {
-                        self.is_open = true;
-                        self.backoff_index = 0;
-                        self.next_retry_at = None;
-                        self.last_permission_restricted = false;
-                        self.prime_baseline(now, target)
-                    }
-                    Err(retry_err) => {
-                        self.enter_backoff(now, &retry_err);
-                        PdhPollOutcome::InBackoff {
-                            permission_restricted: self.last_permission_restricted,
-                        }
-                    }
+                if self.awaiting_value_after_retry {
+                    // The previous immediate retry or backoff reopen still failed
+                    // to produce a valid sample; enter backoff instead of looping.
+                    self.awaiting_value_after_retry = false;
+                    self.enter_backoff(now, &err);
+                    return PdhPollOutcome::InBackoff {
+                        permission_restricted: self.last_permission_restricted,
+                    };
+                }
+
+                // Perform exactly 1 immediate retry.
+                self.attempt_open_and_prime(now, target)
+            }
+        }
+    }
+
+    fn attempt_open_and_prime<P: PdhPollTarget + ?Sized>(
+        &mut self,
+        now: Instant,
+        target: &mut P,
+    ) -> PdhPollOutcome<P::Output> {
+        match target.open() {
+            Ok(()) => {
+                self.is_open = true;
+                self.next_retry_at = None;
+                self.last_permission_restricted = false;
+                self.prime_baseline(now, target)
+            }
+            Err(err) => {
+                self.enter_backoff(now, &err);
+                PdhPollOutcome::InBackoff {
+                    permission_restricted: self.last_permission_restricted,
                 }
             }
         }
@@ -160,14 +178,24 @@ impl PdhChannelState {
         target: &mut P,
     ) -> PdhPollOutcome<P::Output> {
         match target.collect() {
-            Ok(_) | Err(ProbeError::NeedsBaseline) => {
+            Ok(_) => {
                 self.has_baseline = true;
+                self.awaiting_value_after_retry = true;
+                self.consecutive_needs_baseline = 0;
+                PdhPollOutcome::BaselineEstablished
+            }
+            Err(ProbeError::NeedsBaseline) => {
+                self.has_baseline = true;
+                self.awaiting_value_after_retry = true;
+                self.consecutive_needs_baseline = 1;
                 PdhPollOutcome::BaselineEstablished
             }
             Err(err) => {
                 target.close();
                 self.is_open = false;
                 self.has_baseline = false;
+                self.awaiting_value_after_retry = false;
+                self.consecutive_needs_baseline = 0;
                 self.enter_backoff(now, &err);
                 PdhPollOutcome::InBackoff {
                     permission_restricted: self.last_permission_restricted,
@@ -226,6 +254,22 @@ pub(crate) mod win32 {
         }
     }
 
+    /// Maps a `PdhCollectQueryData` error status into [`ProbeError`].
+    ///
+    /// Unlike formatted counter reads, `PDH_NO_DATA` from `PdhCollectQueryData`
+    /// indicates a stale or empty query handle (e.g. after GPU TDR or disk
+    /// removal) rather than a normal differential warmup tick, so it must
+    /// trigger `close() + open()` recovery / backoff.
+    pub(crate) fn map_collect_query_status(status: u32) -> ProbeError {
+        if status == PDH_NO_DATA {
+            ProbeError::Unavailable(format!(
+                "PdhCollectQueryData failed with PDH_NO_DATA (0x{status:08X})"
+            ))
+        } else {
+            map_pdh_status(status, "PdhCollectQueryData")
+        }
+    }
+
     /// RAII wrapper around an independent `PDH_HQUERY`.
     pub(crate) struct PdhQuery {
         handle: isize,
@@ -260,7 +304,7 @@ pub(crate) mod win32 {
             // SAFETY: `self.handle` is a valid open query.
             let status = unsafe { PdhCollectQueryData(self.handle) };
             if status != ERROR_SUCCESS {
-                return Err(map_pdh_status(status, "PdhCollectQueryData"));
+                return Err(map_collect_query_status(status));
             }
             Ok(())
         }
@@ -399,6 +443,23 @@ pub(crate) mod win32 {
                 }
                 self.handle = 0;
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn collect_query_pdh_no_data_maps_to_unavailable() {
+            assert!(matches!(
+                map_collect_query_status(PDH_NO_DATA),
+                ProbeError::Unavailable(_)
+            ));
+            assert_eq!(
+                map_collect_query_status(PDH_ACCESS_DENIED),
+                ProbeError::PermissionRestricted
+            );
         }
     }
 }

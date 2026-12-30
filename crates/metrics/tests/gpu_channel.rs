@@ -744,3 +744,66 @@ fn reset_baseline_and_zero_dt_suppress_differential_gpu_usage() {
     };
     assert_eq!(g3.usage_percent, MetricValue::Available(48.0));
 }
+
+#[test]
+fn gpu_discovery_permission_restricted_propagates_and_refresh_clears_stale_gpus() {
+    // 1. Initial discovery returns PermissionRestricted -> MetricValue::PermissionRestricted
+    //    and empty available_gpus (not collapsed to Unsupported).
+    let (disc_denied, disc_denied_state) = ScriptedGpuDiscoveryProbe::new(vec![]);
+    *disc_denied_state.lock().unwrap() = Err(ProbeError::PermissionRestricted);
+    let (pdh_denied, _) = ScriptedGpuPdhProbe::new(Ok(()), Ok(GpuPdhSample::default()));
+
+    let probes = ProbeBundle::default()
+        .with_memory(OkMemoryProbe)
+        .with_gpu_discovery(disc_denied)
+        .with_gpu_pdh(pdh_denied);
+    let mut sampler = MetricsSampler::with_probes(MetricsSelection::default(), probes)
+        .expect("memory channel alone should allow sampler setup");
+
+    let t0 = Instant::now();
+    let s0 = sampler.sample(t0);
+    assert!(s0.available_gpus.is_empty());
+    assert_eq!(s0.gpu, MetricValue::PermissionRestricted);
+
+    // 2. Recovery via refresh_devices() populates GPU and clears PermissionRestricted.
+    let dgpu = GpuAdapterInfo {
+        name: "NVIDIA RTX 4070".into(),
+        luid: GpuLuid { high: 0, low: 0xAA },
+        vendor_id: 0x10DE,
+        device_id: 0x2704,
+        subsys_id: 0,
+        revision: 1,
+        dedicated_vram_bytes: 12 * GIB,
+        is_software: false,
+        pnp_instance_id: Some(r"PCI\VEN_10DE&DEV_2704\1".into()),
+        pci_bus: Some(1),
+        pci_bdf: Some("0000:01:00.0".into()),
+    };
+    *disc_denied_state.lock().unwrap() = Ok(vec![dgpu.clone()]);
+    sampler.refresh_devices();
+
+    let s1 = sampler.sample(t0 + Duration::from_secs(1));
+    assert_eq!(s1.available_gpus.len(), 1);
+    assert!(s1.gpu.is_available());
+
+    // 3. refresh_devices() encountering Unavailable clears stale GPU entries instead of keeping them.
+    *disc_denied_state.lock().unwrap() = Err(ProbeError::Unavailable("DXGI device lost".into()));
+    sampler.refresh_devices();
+
+    let s2 = sampler.sample(t0 + Duration::from_secs(2));
+    assert!(s2.available_gpus.is_empty());
+    assert_eq!(s2.gpu, MetricValue::Unsupported);
+
+    // 4. Restore GPU, then refresh_devices() encountering PermissionRestricted clears stale GPUs
+    //    and reports PermissionRestricted.
+    *disc_denied_state.lock().unwrap() = Ok(vec![dgpu]);
+    sampler.refresh_devices();
+    assert!(sampler.sample(t0 + Duration::from_secs(3)).gpu.is_available());
+
+    *disc_denied_state.lock().unwrap() = Err(ProbeError::PermissionRestricted);
+    sampler.refresh_devices();
+
+    let s4 = sampler.sample(t0 + Duration::from_secs(4));
+    assert!(s4.available_gpus.is_empty());
+    assert_eq!(s4.gpu, MetricValue::PermissionRestricted);
+}

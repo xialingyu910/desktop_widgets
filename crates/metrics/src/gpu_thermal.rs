@@ -219,7 +219,9 @@ mod win32_nvml {
     use std::ptr;
 
     use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
-    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+    };
 
     use crate::gpu_thermal::NVML_ERROR_NO_PERMISSION;
     use crate::pdh::win32::to_wide_null;
@@ -268,11 +270,20 @@ mod win32_nvml {
             }
 
             let dll_name = to_wide_null("nvml.dll");
-            // SAFETY: `dll_name` is a valid NUL-terminated UTF-16 string.
-            let module = unsafe { LoadLibraryW(dll_name.as_ptr()) };
+            // SAFETY: `dll_name` is a valid NUL-terminated UTF-16 string. Restricting the
+            // search order to System32 prevents untrusted `nvml.dll` hijacking from the
+            // application directory, CWD, or `PATH` (CWE-427).
+            let module = unsafe {
+                LoadLibraryExW(
+                    dll_name.as_ptr(),
+                    ptr::null_mut(),
+                    LOAD_LIBRARY_SEARCH_SYSTEM32,
+                )
+            };
             if module.is_null() {
                 return Err(NvmlLoadError::LibraryMissing(
-                    "LoadLibraryW(\"nvml.dll\") returned null".into(),
+                    "LoadLibraryExW(\"nvml.dll\", LOAD_LIBRARY_SEARCH_SYSTEM32) returned null"
+                        .into(),
                 ));
             }
 
@@ -298,7 +309,7 @@ mod win32_nvml {
             let (init_fn, loaded) = match resolve_result {
                 Ok(pair) => pair,
                 Err(err) => {
-                    // SAFETY: `module` was returned by `LoadLibraryW` and not yet wrapped in `LoadedNvml`.
+                    // SAFETY: `module` was returned by `LoadLibraryExW` and not yet wrapped in `LoadedNvml`.
                     unsafe {
                         FreeLibrary(module);
                     }
@@ -312,7 +323,7 @@ mod win32_nvml {
                 // `loaded` is not initialized, so avoid calling `nvmlShutdown` on drop.
                 let module_to_free = loaded.module;
                 std::mem::forget(loaded);
-                // SAFETY: `module_to_free` was returned by `LoadLibraryW`.
+                // SAFETY: `module_to_free` was returned by `LoadLibraryExW`.
                 unsafe {
                     FreeLibrary(module_to_free);
                 }

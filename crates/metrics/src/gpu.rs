@@ -66,6 +66,7 @@ pub(crate) struct GpuChannel {
     thermal_probes: Vec<Box<dyn GpuThermalProbe>>,
     pdh_state: PdhChannelState,
     gpus: Vec<ResolvedGpu>,
+    discovery_permission_restricted: bool,
     setup_ok: bool,
 }
 
@@ -77,10 +78,12 @@ impl GpuChannel {
         power_state_probe: Box<dyn GpuPowerStateProbe>,
         thermal_probes: Vec<Box<dyn GpuThermalProbe>>,
     ) -> Self {
-        let (gpus, discovery_ok) = match discovery_probe.enumerate_adapters() {
-            Ok(raw) => (resolve_hardware_gpus(raw), true),
-            Err(_) => (Vec::new(), false),
-        };
+        let (gpus, discovery_ok, discovery_permission_restricted) =
+            match discovery_probe.enumerate_adapters() {
+                Ok(raw) => (resolve_hardware_gpus(raw), true, false),
+                Err(ProbeError::PermissionRestricted) => (Vec::new(), false, true),
+                Err(_) => (Vec::new(), false, false),
+            };
 
         let pdh_open = if gpus.is_empty() {
             Err(ProbeError::Unavailable("no hardware GPU present".into()))
@@ -98,6 +101,7 @@ impl GpuChannel {
             thermal_probes,
             pdh_state,
             gpus,
+            discovery_permission_restricted,
             setup_ok: discovery_ok,
         }
     }
@@ -134,7 +138,12 @@ impl GpuChannel {
             self.gpus.iter().map(ResolvedGpu::to_descriptor).collect();
 
         let Some(active) = self.active_gpu().cloned() else {
-            return (MetricValue::Unsupported, descriptors);
+            let value = if self.discovery_permission_restricted {
+                MetricValue::PermissionRestricted
+            } else {
+                MetricValue::Unsupported
+            };
+            return (value, descriptors);
         };
 
         let vram_total_bytes = if active.dedicated_vram_bytes > 0 {
@@ -234,8 +243,19 @@ impl GpuChannel {
     }
 
     pub(crate) fn refresh_devices(&mut self) {
-        if let Ok(raw) = self.discovery_probe.enumerate_adapters() {
-            self.gpus = resolve_hardware_gpus(raw);
+        match self.discovery_probe.enumerate_adapters() {
+            Ok(raw) => {
+                self.gpus = resolve_hardware_gpus(raw);
+                self.discovery_permission_restricted = false;
+            }
+            Err(ProbeError::PermissionRestricted) => {
+                self.gpus.clear();
+                self.discovery_permission_restricted = true;
+            }
+            Err(_) => {
+                self.gpus.clear();
+                self.discovery_permission_restricted = false;
+            }
         }
         self.pdh_state.clear_backoff();
     }
@@ -878,6 +898,7 @@ impl GpuPdhProbe for Win32GpuPdhProbe {
         };
 
         let mut needs_baseline = false;
+        let mut unavailable_err: Option<String> = None;
 
         if self.engine_counter != 0 {
             match PdhQuery::get_double_array(self.engine_counter) {
@@ -898,7 +919,9 @@ impl GpuPdhProbe for Win32GpuPdhProbe {
                 Err(ProbeError::PermissionRestricted) => {
                     sample.engine_permission_restricted = true;
                 }
-                Err(_) => {}
+                Err(ProbeError::Unavailable(msg)) => {
+                    unavailable_err.get_or_insert(msg);
+                }
             }
         }
 
@@ -916,19 +939,42 @@ impl GpuPdhProbe for Win32GpuPdhProbe {
                         }
                     }
                 }
+                Err(ProbeError::NeedsBaseline) => {
+                    needs_baseline = true;
+                }
                 Err(ProbeError::PermissionRestricted) => {
                     sample.memory_permission_restricted = true;
                 }
-                Err(_) => {}
+                Err(ProbeError::Unavailable(msg)) => {
+                    unavailable_err.get_or_insert(msg);
+                }
             }
         }
 
-        if needs_baseline && sample.engine_entries.is_empty() && sample.memory_entries.is_empty() {
+        finalize_gpu_pdh_sample(sample, needs_baseline, unavailable_err)
+    }
+}
+
+#[cfg(any(windows, test))]
+fn finalize_gpu_pdh_sample(
+    sample: GpuPdhSample,
+    needs_baseline: bool,
+    unavailable_err: Option<String>,
+) -> Result<GpuPdhSample, ProbeError> {
+    let has_any_entries = !sample.engine_entries.is_empty() || !sample.memory_entries.is_empty();
+    let has_any_permission_restricted =
+        sample.engine_permission_restricted || sample.memory_permission_restricted;
+
+    if !has_any_entries && !has_any_permission_restricted {
+        if let Some(err) = unavailable_err {
+            return Err(ProbeError::Unavailable(err));
+        }
+        if needs_baseline {
             return Err(ProbeError::NeedsBaseline);
         }
-
-        Ok(sample)
     }
+
+    Ok(sample)
 }
 
 #[cfg(test)]
@@ -991,5 +1037,76 @@ mod tests {
             })
         );
         assert_eq!(parse_pnp_pci_ids(r"ROOT\BASICDISPLAY\0000"), None);
+    }
+
+    #[test]
+    fn finalize_gpu_pdh_sample_propagates_unavailable_and_preserves_partial_availability() {
+        use crate::probes::{GpuEngineEntry, GpuMemoryEntry};
+
+        // All counters failed with Unavailable -> propagates Unavailable (triggers recovery/backoff).
+        let err = finalize_gpu_pdh_sample(
+            GpuPdhSample::default(),
+            false,
+            Some("PDH_INVALID_HANDLE".into()),
+        );
+        assert_eq!(err, Err(ProbeError::Unavailable("PDH_INVALID_HANDLE".into())));
+
+        // One NeedsBaseline + one Unavailable -> propagates Unavailable rather than masking as NeedsBaseline.
+        let err = finalize_gpu_pdh_sample(
+            GpuPdhSample::default(),
+            true,
+            Some("PDH_INVALID_HANDLE".into()),
+        );
+        assert_eq!(err, Err(ProbeError::Unavailable("PDH_INVALID_HANDLE".into())));
+
+        // Only NeedsBaseline -> returns NeedsBaseline.
+        let err = finalize_gpu_pdh_sample(GpuPdhSample::default(), true, None);
+        assert_eq!(err, Err(ProbeError::NeedsBaseline));
+
+        // Partial availability: memory entries present while engine returned NeedsBaseline -> Ok(sample).
+        let partial_mem = GpuPdhSample {
+            memory_entries: vec![GpuMemoryEntry {
+                luid: GpuLuid { high: 0, low: 1 },
+                dedicated_used_bytes: 1024,
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            finalize_gpu_pdh_sample(partial_mem.clone(), true, None),
+            Ok(partial_mem)
+        );
+
+        // Partial availability: engine PermissionRestricted + memory entries present -> Ok(sample).
+        let partial_denied = GpuPdhSample {
+            engine_permission_restricted: true,
+            engine_entries: vec![],
+            memory_entries: vec![GpuMemoryEntry {
+                luid: GpuLuid { high: 0, low: 1 },
+                dedicated_used_bytes: 2048,
+            }],
+            memory_permission_restricted: false,
+        };
+        assert_eq!(
+            finalize_gpu_pdh_sample(partial_denied.clone(), false, None),
+            Ok(partial_denied)
+        );
+
+        // Engine entries present while memory counter returned Unavailable -> preserves partial availability.
+        let partial_eng = GpuPdhSample {
+            engine_entries: vec![GpuEngineEntry {
+                luid: GpuLuid { high: 0, low: 1 },
+                engine_type: "3D".into(),
+                utilization_percent: 42.0,
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            finalize_gpu_pdh_sample(
+                partial_eng.clone(),
+                false,
+                Some("memory counter unavailable".into())
+            ),
+            Ok(partial_eng)
+        );
     }
 }
