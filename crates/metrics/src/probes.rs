@@ -174,6 +174,31 @@ pub trait GpuDiscoveryProbe: Send {
     fn enumerate_adapters(&mut self) -> Result<Vec<GpuAdapterInfo>, ProbeError>;
 }
 
+/// Device power state queried via user-mode `CfgMgr32` (`DEVPKEY_Device_PowerData`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GpuPowerState {
+    /// Device is confirmed in full-power `D0` state (`PowerDeviceD0`).
+    D0,
+    /// Device is in a low-power / sleep state (`D1`-`D3`) or unspecified.
+    LowPower,
+}
+
+/// Target GPU identity passed to a [`GpuThermalProbe`] after the `D0` gate passes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GpuThermalTarget {
+    pub vendor_id: u32,
+    pub pnp_instance_id: Option<String>,
+    pub pci_bdf: Option<String>,
+}
+
+/// Failure modes when loading `nvml.dll`, resolving symbols, or initializing NVML.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NvmlLoadError {
+    LibraryMissing(String),
+    SymbolMissing(String),
+    InitFailed(u32),
+}
+
 /// OS probe for GPU PDH counters (`GPU Engine` and `GPU Adapter Memory`).
 pub trait GpuPdhProbe: Send {
     /// Opens the independent GPU PDH query and adds wildcard counters.
@@ -184,6 +209,36 @@ pub trait GpuPdhProbe: Send {
 
     /// Collects and formats GPU PDH counter arrays.
     fn collect(&mut self) -> Result<GpuPdhSample, ProbeError>;
+}
+
+/// OS probe for querying a GPU's current device power state via `CfgMgr32`
+/// (`DEVPKEY_Device_PowerData`).
+pub trait GpuPowerStateProbe: Send {
+    /// Queries the current power state of `pnp_instance_id`.
+    /// Any error is treated conservatively as non-`D0`.
+    fn query_power_state(&mut self, pnp_instance_id: &str) -> Result<GpuPowerState, ProbeError>;
+}
+
+/// Vendor-extensible GPU temperature probe seam (v1: NVIDIA NVML; future: AMD ADLX / Intel IGCL).
+pub trait GpuThermalProbe: Send {
+    /// Returns `true` when this thermal provider handles `target`.
+    fn supports(&self, target: &GpuThermalTarget) -> bool;
+
+    /// Reads the GPU core temperature in degrees Celsius for `target`.
+    ///
+    /// Called only after the conservative `CfgMgr32` `D0` power-state gate confirms
+    /// the device is in `D0`.
+    fn read_temperature_celsius(&mut self, target: &GpuThermalTarget) -> Result<f32, ProbeError>;
+}
+
+/// Thin low-level backend for NVIDIA NVML dynamic loading (`LoadLibraryW` + `GetProcAddress`)
+/// and PCI BDF temperature queries.
+pub trait NvmlBackend: Send {
+    /// Loads `nvml.dll`, resolves required symbols, and calls `nvmlInit_v2`.
+    fn load_and_init(&mut self) -> Result<(), NvmlLoadError>;
+
+    /// Queries GPU core temperature in degrees Celsius by PCI BDF (`0000:BB:DD.F`).
+    fn read_temperature_by_pci_bdf(&mut self, pci_bdf: &str) -> Result<f32, ProbeError>;
 }
 
 /// OS probe for physical disk PDH counters (`Disk Read Bytes/sec`, `Disk Write Bytes/sec`).
@@ -231,6 +286,14 @@ pub(crate) fn sanitize_bytes_per_sec(value: f64) -> Option<u64> {
         return None;
     }
     Some(value.round() as u64)
+}
+
+/// Sanitize a temperature reading in degrees Celsius, rejecting `NaN` and `Inf`.
+pub(crate) fn sanitize_temperature_celsius(value: f32) -> Option<f32> {
+    if !value.is_finite() {
+        return None;
+    }
+    Some(value)
 }
 
 struct UnavailableMemoryProbe;
@@ -305,6 +368,16 @@ impl GpuPdhProbe for UnavailableGpuPdhProbe {
     }
 }
 
+struct UnavailableGpuPowerStateProbe;
+
+impl GpuPowerStateProbe for UnavailableGpuPowerStateProbe {
+    fn query_power_state(&mut self, _pnp_instance_id: &str) -> Result<GpuPowerState, ProbeError> {
+        Err(ProbeError::Unavailable(
+            "gpu power state probe unavailable".into(),
+        ))
+    }
+}
+
 struct UnavailableDiskPdhProbe;
 
 impl DiskPdhProbe for UnavailableDiskPdhProbe {
@@ -341,6 +414,8 @@ pub struct ProbeBundle {
     pub(crate) cpu_fallback: Box<dyn CpuFallbackProbe>,
     pub(crate) gpu_discovery: Box<dyn GpuDiscoveryProbe>,
     pub(crate) gpu_pdh: Box<dyn GpuPdhProbe>,
+    pub(crate) gpu_power_state: Box<dyn GpuPowerStateProbe>,
+    pub(crate) gpu_thermal: Vec<Box<dyn GpuThermalProbe>>,
     pub(crate) disk_pdh: Box<dyn DiskPdhProbe>,
     pub(crate) network: Box<dyn NetworkProbe>,
 }
@@ -353,6 +428,8 @@ impl Default for ProbeBundle {
             cpu_fallback: Box::new(UnavailableCpuFallbackProbe),
             gpu_discovery: Box::new(UnavailableGpuDiscoveryProbe),
             gpu_pdh: Box::new(UnavailableGpuPdhProbe),
+            gpu_power_state: Box::new(UnavailableGpuPowerStateProbe),
+            gpu_thermal: Vec::new(),
             disk_pdh: Box::new(UnavailableDiskPdhProbe),
             network: Box::new(UnavailableNetworkProbe),
         }
@@ -368,6 +445,8 @@ impl ProbeBundle {
             cpu_fallback: crate::cpu::native_cpu_fallback_probe(),
             gpu_discovery: crate::gpu::native_gpu_discovery_probe(),
             gpu_pdh: crate::gpu::native_gpu_pdh_probe(),
+            gpu_power_state: crate::gpu_thermal::native_gpu_power_state_probe(),
+            gpu_thermal: crate::gpu_thermal::native_thermal_probes(),
             disk_pdh: crate::disk::native_disk_pdh_probe(),
             network: crate::network::native_network_probe(),
         }
@@ -405,6 +484,30 @@ impl ProbeBundle {
     #[cfg(feature = "test-support")]
     pub fn with_gpu_pdh<P: GpuPdhProbe + 'static>(mut self, probe: P) -> Self {
         self.gpu_pdh = Box::new(probe);
+        self
+    }
+
+    /// Replaces the GPU `CfgMgr32` power-state probe (`DEVPKEY_Device_PowerData`).
+    #[cfg(feature = "test-support")]
+    pub fn with_gpu_power_state<P: GpuPowerStateProbe + 'static>(mut self, probe: P) -> Self {
+        self.gpu_power_state = Box::new(probe);
+        self
+    }
+
+    /// Appends a vendor [`GpuThermalProbe`] to the GPU thermal probe chain.
+    #[cfg(feature = "test-support")]
+    pub fn with_gpu_thermal<P: GpuThermalProbe + 'static>(mut self, probe: P) -> Self {
+        self.gpu_thermal.push(Box::new(probe));
+        self
+    }
+
+    /// Appends a real NVIDIA NVML thermal probe backed by a custom [`NvmlBackend`].
+    #[cfg(feature = "test-support")]
+    pub fn with_nvml_backend<B: NvmlBackend + 'static>(mut self, backend: B) -> Self {
+        self.gpu_thermal
+            .push(Box::new(crate::gpu_thermal::NvidiaNvmlThermalProbe::new(
+                Box::new(backend),
+            )));
         self
     }
 

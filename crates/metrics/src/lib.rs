@@ -1,6 +1,7 @@
 mod cpu;
 mod disk;
 mod gpu;
+mod gpu_thermal;
 mod memory;
 mod network;
 mod pdh;
@@ -25,8 +26,9 @@ pub mod test_support {
     pub use crate::probes::{
         CpuFallbackProbe, CpuPdhProbe, CpuPdhSample, DiskPdhProbe, DiskPdhSample, GpuAdapterInfo,
         GpuDiscoveryProbe, GpuEngineEntry, GpuLuid, GpuMemoryEntry, GpuPdhProbe, GpuPdhSample,
-        MemoryProbe, MemoryRawSample, NetworkProbe, ProbeBundle, ProbeError, RawNetworkInterface,
-        SystemTimesSample,
+        GpuPowerState, GpuPowerStateProbe, GpuThermalProbe, GpuThermalTarget, MemoryProbe,
+        MemoryRawSample, NetworkProbe, NvmlBackend, NvmlLoadError, ProbeBundle, ProbeError,
+        RawNetworkInterface, SystemTimesSample,
     };
 }
 
@@ -77,7 +79,13 @@ impl MetricsSampler {
         let cpu = CpuChannel::new(probes.cpu_pdh, probes.cpu_fallback);
         let disk = DiskChannel::new(probes.disk_pdh);
         let network = NetworkChannel::new(selection.nic_id, probes.network);
-        let gpu = GpuChannel::new(selection.gpu_id, probes.gpu_discovery, probes.gpu_pdh);
+        let gpu = GpuChannel::new(
+            selection.gpu_id,
+            probes.gpu_discovery,
+            probes.gpu_pdh,
+            probes.gpu_power_state,
+            probes.gpu_thermal,
+        );
 
         let any_ok = memory.is_setup_ok()
             || cpu.is_setup_ok()

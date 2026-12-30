@@ -5,13 +5,14 @@ use std::time::Instant;
 
 use contracts::{GpuDescriptor, GpuMetrics, MetricValue};
 
+use crate::gpu_thermal::NVIDIA_VENDOR_ID;
 use crate::pdh::{PdhChannelState, PdhPollOutcome, PdhPollTarget};
 use crate::probes::{
-    GpuAdapterInfo, GpuDiscoveryProbe, GpuLuid, GpuPdhProbe, GpuPdhSample, ProbeError,
-    sanitize_percent,
+    GpuAdapterInfo, GpuDiscoveryProbe, GpuLuid, GpuPdhProbe, GpuPdhSample, GpuPowerState,
+    GpuPowerStateProbe, GpuThermalProbe, GpuThermalTarget, ProbeError, sanitize_percent,
+    sanitize_temperature_celsius,
 };
 
-const NVIDIA_VENDOR_ID: u32 = 0x10DE;
 const DISCRETE_VRAM_FALLBACK_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB
 
 impl PdhPollTarget for dyn GpuPdhProbe {
@@ -32,10 +33,9 @@ impl PdhPollTarget for dyn GpuPdhProbe {
 
 /// Normalized hardware GPU metadata retained by [`GpuChannel`].
 ///
-/// Carries `luid`, `vendor_id`, `pnp_instance_id`, and `pci_bdf` so downstream
-/// thermal probes (e.g., `CfgMgr32` `D0`-gated NVML in #24) can bind directly
-/// to the active GPU without re-querying DXGI.
-#[allow(dead_code)]
+/// Carries `luid`, `vendor_id`, `pnp_instance_id`, and `pci_bdf` so thermal
+/// probes (`CfgMgr32` `D0`-gated NVML and future vendor providers) can bind
+/// directly to the active GPU without re-querying DXGI.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ResolvedGpu {
     pub(crate) id: String,
@@ -62,6 +62,8 @@ pub(crate) struct GpuChannel {
     selected_gpu_id: Option<String>,
     discovery_probe: Box<dyn GpuDiscoveryProbe>,
     pdh_probe: Box<dyn GpuPdhProbe>,
+    power_state_probe: Box<dyn GpuPowerStateProbe>,
+    thermal_probes: Vec<Box<dyn GpuThermalProbe>>,
     pdh_state: PdhChannelState,
     gpus: Vec<ResolvedGpu>,
     setup_ok: bool,
@@ -72,6 +74,8 @@ impl GpuChannel {
         selected_gpu_id: Option<String>,
         mut discovery_probe: Box<dyn GpuDiscoveryProbe>,
         mut pdh_probe: Box<dyn GpuPdhProbe>,
+        power_state_probe: Box<dyn GpuPowerStateProbe>,
+        thermal_probes: Vec<Box<dyn GpuThermalProbe>>,
     ) -> Self {
         let (gpus, discovery_ok) = match discovery_probe.enumerate_adapters() {
             Ok(raw) => (resolve_hardware_gpus(raw), true),
@@ -90,6 +94,8 @@ impl GpuChannel {
             selected_gpu_id,
             discovery_probe,
             pdh_probe,
+            power_state_probe,
+            thermal_probes,
             pdh_state,
             gpus,
             setup_ok: discovery_ok,
@@ -170,17 +176,53 @@ impl GpuChannel {
                 } => (MetricValue::Unsupported, MetricValue::Unsupported),
             };
 
+        let temperature_celsius = self.sample_temperature(&active);
+
         let metrics = GpuMetrics {
             active_gpu_id: Some(active.id),
             active_gpu_name: Some(active.name),
             usage_percent,
             vram_used_bytes,
             vram_total_bytes,
-            // Thermal probe (`CfgMgr32` `D0`-gated NVML) lands in ticket #24.
-            temperature_celsius: MetricValue::Unsupported,
+            temperature_celsius,
         };
 
         (MetricValue::Available(metrics), descriptors)
+    }
+
+    fn sample_temperature(&mut self, active: &ResolvedGpu) -> MetricValue<f32> {
+        let target = GpuThermalTarget {
+            vendor_id: active.vendor_id,
+            pnp_instance_id: active.pnp_instance_id.clone(),
+            pci_bdf: active.pci_bdf.clone(),
+        };
+
+        let Some(probe) = self
+            .thermal_probes
+            .iter_mut()
+            .find(|probe| probe.supports(&target))
+        else {
+            return MetricValue::Unsupported;
+        };
+
+        // Conservative `CfgMgr32` `D0` gate: any missing PnP ID, non-`D0` state,
+        // or query error skips thermal polling so a sleeping dGPU is never woken.
+        let Some(pnp_id) = active.pnp_instance_id.as_deref() else {
+            return MetricValue::Unsupported;
+        };
+        match self.power_state_probe.query_power_state(pnp_id) {
+            Ok(GpuPowerState::D0) => {}
+            Ok(GpuPowerState::LowPower) | Err(_) => return MetricValue::Unsupported,
+        }
+
+        match probe.read_temperature_celsius(&target) {
+            Ok(temp) => match sanitize_temperature_celsius(temp) {
+                Some(clean) => MetricValue::Available(clean),
+                None => MetricValue::Unsupported,
+            },
+            Err(ProbeError::PermissionRestricted) => MetricValue::PermissionRestricted,
+            Err(ProbeError::Unavailable(_) | ProbeError::NeedsBaseline) => MetricValue::Unsupported,
+        }
     }
 
     pub(crate) fn reset_baseline(&mut self) {
