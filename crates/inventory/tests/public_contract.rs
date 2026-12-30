@@ -16,9 +16,12 @@ fn public_contract_types_and_traits_match_c02_v1() {
 
     let scanner = InventoryScanner::default();
     let empty = HardwareInventory::default();
-    // Before channels #28-#31 are implemented, scan() must cleanly return SourceFailed (no todo! panic).
+    // scan() must cleanly return Ok or SourceFailed (never panic), depending on available channels/hardware.
     let scan_result = scanner.scan();
-    assert!(matches!(scan_result, Err(InventoryError::SourceFailed(_))));
+    assert!(matches!(
+        scan_result,
+        Ok(_) | Err(InventoryError::SourceFailed(_))
+    ));
 
     // refresh_volumes() must preserve current volumes unchanged when volume enumeration fails.
     let existing = HardwareInventory {
