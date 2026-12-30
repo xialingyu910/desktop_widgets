@@ -72,13 +72,7 @@ impl OpacityPreset {
     }
 
     pub const fn alpha_f32(self) -> f32 {
-        match self {
-            Self::Opaque100 => 1.0,
-            Self::Alpha85 => 0.85,
-            Self::Alpha70 => 0.70,
-            Self::Alpha50 => 0.50,
-            Self::Alpha30 => 0.30,
-        }
+        self.alpha_percent() as f32 / 100.0
     }
 }
 
