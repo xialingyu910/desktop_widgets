@@ -46,6 +46,27 @@ pub struct SystemTimesSample {
     pub user: u64,
 }
 
+/// Raw network interface row read from `GetIfTable2` (`MIB_IF_ROW2`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawNetworkInterface {
+    /// Reboot-stable `InterfaceGuid` string.
+    pub interface_guid: String,
+    /// Human-readable adapter name (`Alias`, falling back to `Description`).
+    pub name: String,
+    /// `true` when `MIB_IF_ROW2.Type == IF_TYPE_SOFTWARE_LOOPBACK`.
+    pub is_loopback: bool,
+    /// `MIB_IF_ROW2.InterfaceAndOperStatusFlags.HardwareInterface`.
+    pub is_hardware: bool,
+    /// `MIB_IF_ROW2.InterfaceAndOperStatusFlags.FilterInterface`.
+    pub is_filter: bool,
+    /// `true` when `MIB_IF_ROW2.OperStatus == IfOperStatusUp`.
+    pub is_oper_up: bool,
+    /// Cumulative received octets (`InOctets`).
+    pub in_octets: u64,
+    /// Cumulative transmitted octets (`OutOctets`).
+    pub out_octets: u64,
+}
+
 /// OS probe for physical memory metrics (`GlobalMemoryStatusEx`).
 pub trait MemoryProbe: Send {
     /// Verifies that the memory probe can initialize on this host.
@@ -82,6 +103,17 @@ pub trait CpuFallbackProbe: Send {
 
     /// Reads current CPU clock frequency in MHz.
     fn read_frequency_mhz(&mut self) -> Result<f64, ProbeError>;
+}
+
+/// OS probe for network interface table snapshots (`GetIfTable2`).
+pub trait NetworkProbe: Send {
+    /// Verifies that the network probe can initialize on this host.
+    fn check_setup(&mut self) -> Result<(), ProbeError> {
+        Ok(())
+    }
+
+    /// Reads the current snapshot of OS network interfaces.
+    fn read_interfaces(&mut self) -> Result<Vec<RawNetworkInterface>, ProbeError>;
 }
 
 /// Sanitize a percentage value into `0.0..=100.0`, rejecting `NaN` and `Inf`.
@@ -148,6 +180,18 @@ impl CpuFallbackProbe for UnavailableCpuFallbackProbe {
     }
 }
 
+struct UnavailableNetworkProbe;
+
+impl NetworkProbe for UnavailableNetworkProbe {
+    fn check_setup(&mut self) -> Result<(), ProbeError> {
+        Err(ProbeError::Unavailable("network probe unavailable".into()))
+    }
+
+    fn read_interfaces(&mut self) -> Result<Vec<RawNetworkInterface>, ProbeError> {
+        Err(ProbeError::Unavailable("network probe unavailable".into()))
+    }
+}
+
 /// Collection of OS probes injected into [`crate::MetricsSampler`].
 ///
 /// `ProbeBundle::default()` initializes all probes as unavailable stubs so tests
@@ -156,6 +200,7 @@ pub struct ProbeBundle {
     pub(crate) memory: Box<dyn MemoryProbe>,
     pub(crate) cpu_pdh: Box<dyn CpuPdhProbe>,
     pub(crate) cpu_fallback: Box<dyn CpuFallbackProbe>,
+    pub(crate) network: Box<dyn NetworkProbe>,
 }
 
 impl Default for ProbeBundle {
@@ -164,6 +209,7 @@ impl Default for ProbeBundle {
             memory: Box::new(UnavailableMemoryProbe),
             cpu_pdh: Box::new(UnavailableCpuPdhProbe),
             cpu_fallback: Box::new(UnavailableCpuFallbackProbe),
+            network: Box::new(UnavailableNetworkProbe),
         }
     }
 }
@@ -175,6 +221,7 @@ impl ProbeBundle {
             memory: crate::memory::native_memory_probe(),
             cpu_pdh: crate::cpu::native_cpu_pdh_probe(),
             cpu_fallback: crate::cpu::native_cpu_fallback_probe(),
+            network: crate::network::native_network_probe(),
         }
     }
 
@@ -196,6 +243,13 @@ impl ProbeBundle {
     #[cfg(feature = "test-support")]
     pub fn with_cpu_fallback<P: CpuFallbackProbe + 'static>(mut self, probe: P) -> Self {
         self.cpu_fallback = Box::new(probe);
+        self
+    }
+
+    /// Replaces the network interface probe (`GetIfTable2`).
+    #[cfg(feature = "test-support")]
+    pub fn with_network<P: NetworkProbe + 'static>(mut self, probe: P) -> Self {
+        self.network = Box::new(probe);
         self
     }
 }
