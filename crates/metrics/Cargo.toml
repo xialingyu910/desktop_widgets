@@ -3,5 +3,18 @@ name = "metrics"
 version.workspace = true
 edition.workspace = true
 
+[features]
+default = []
+test-support = []
+
 [dependencies]
 contracts.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_Performance",
+    "Win32_System_Power",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
