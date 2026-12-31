@@ -1,13 +1,16 @@
+use std::fmt;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
 use std::time::{Duration, Instant};
 
 use config::{ConfigError, LogHandle};
 use contracts::{
-    AppConfig, AutostartStatus, ConfigLoadOutcome, InventoryState, LogLevel, MetricSnapshot,
-    MetricsSelection, UiEvent,
+    AppConfig, AutostartStatus, ConfigLoadOutcome, HardwareInventory, InventoryState, LogLevel,
+    MetricSnapshot, MetricsSelection, UiEvent,
 };
 use desktop_ui::{DesktopUiHost, StateReadSlot, UiError, UiWakeupHandle};
+use inventory::{InventoryError, InventoryScanner};
 use metrics::{MetricsInitError, MetricsSampler};
 
 /// Monotonic clock seam for deterministic timing tests.
@@ -221,6 +224,7 @@ pub trait ConfigPort: SettingsPort {
         config: &AppConfig,
     ) -> Result<Self::LogGuard, ConfigError>;
     fn reconcile_autostart_on_startup(&self) -> Result<AutostartStatus, ConfigError>;
+    fn logs_dir(&self) -> PathBuf;
 }
 
 /// Production config port backed by the `config` crate's public functions.
@@ -258,5 +262,215 @@ impl ConfigPort for RealConfigPort {
 
     fn reconcile_autostart_on_startup(&self) -> Result<AutostartStatus, ConfigError> {
         config::reconcile_autostart_on_startup()
+    }
+
+    fn logs_dir(&self) -> PathBuf {
+        config::logs_dir()
+    }
+}
+
+/// Static **Hardware Inventory** scanning and volume-refresh seam (`C-02@v1`).
+pub trait InventoryScanning: Send + 'static {
+    fn scan(&self) -> Result<HardwareInventory, InventoryError>;
+    fn refresh_volumes(&self, current: &HardwareInventory) -> HardwareInventory;
+}
+
+impl InventoryScanning for InventoryScanner {
+    fn scan(&self) -> Result<HardwareInventory, InventoryError> {
+        InventoryScanner::scan(self)
+    }
+
+    fn refresh_volumes(&self, current: &HardwareInventory) -> HardwareInventory {
+        InventoryScanner::refresh_volumes(self, current)
+    }
+}
+
+/// Failure modes for a single Unicode clipboard write attempt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClipboardError {
+    /// Clipboard is currently opened by another window (`OpenClipboard` failed); caller may retry.
+    Busy(String),
+    /// Non-retryable OS clipboard failure (`EmptyClipboard`, `GlobalAlloc`, `SetClipboardData`, etc.).
+    System(String),
+}
+
+impl fmt::Display for ClipboardError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Busy(msg) => write!(f, "clipboard is busy: {msg}"),
+            Self::System(msg) => write!(f, "clipboard operation failed: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for ClipboardError {}
+
+/// UI-thread Unicode (`CF_UNICODETEXT`) clipboard writer seam.
+pub trait ClipboardPort: 'static {
+    fn try_write_unicode_text(&self, text: &str) -> Result<(), ClipboardError>;
+}
+
+/// Production Win32 `CF_UNICODETEXT` clipboard writer.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RealClipboardPort;
+
+#[cfg(windows)]
+impl ClipboardPort for RealClipboardPort {
+    fn try_write_unicode_text(&self, text: &str) -> Result<(), ClipboardError> {
+        use std::ptr;
+
+        use windows_sys::Win32::Foundation::{GetLastError, GlobalFree, HANDLE};
+        use windows_sys::Win32::System::DataExchange::{
+            CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+        };
+        use windows_sys::Win32::System::Memory::{
+            GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock,
+        };
+        use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
+
+        struct ClipboardGuard;
+
+        impl Drop for ClipboardGuard {
+            fn drop(&mut self) {
+                // SAFETY: Constructed only immediately after `OpenClipboard` succeeded.
+                unsafe {
+                    CloseClipboard();
+                }
+            }
+        }
+
+        // SAFETY: Passing null associates the open clipboard with the current task.
+        let opened = unsafe { OpenClipboard(ptr::null_mut()) };
+        if opened == 0 {
+            let err = unsafe { GetLastError() };
+            return Err(ClipboardError::Busy(format!(
+                "OpenClipboard failed (Win32 error {err})"
+            )));
+        }
+        let _guard = ClipboardGuard;
+
+        // SAFETY: Clipboard is currently open by this thread.
+        if unsafe { EmptyClipboard() } == 0 {
+            let err = unsafe { GetLastError() };
+            return Err(ClipboardError::System(format!(
+                "EmptyClipboard failed (Win32 error {err})"
+            )));
+        }
+
+        let utf16: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        let byte_len = utf16
+            .len()
+            .checked_mul(std::mem::size_of::<u16>())
+            .ok_or_else(|| {
+                ClipboardError::System("UTF-16 clipboard payload overflow".to_owned())
+            })?;
+
+        // SAFETY: `GlobalAlloc(GMEM_MOVEABLE, byte_len)` returns a handle owned by us until
+        // `SetClipboardData` succeeds (at which point the OS takes ownership).
+        let hmem = unsafe { GlobalAlloc(GMEM_MOVEABLE, byte_len) };
+        if hmem.is_null() {
+            let err = unsafe { GetLastError() };
+            return Err(ClipboardError::System(format!(
+                "GlobalAlloc failed (Win32 error {err})"
+            )));
+        }
+
+        // SAFETY: `hmem` is a valid non-null moveable global memory handle of `byte_len` bytes.
+        let locked = unsafe { GlobalLock(hmem) } as *mut u16;
+        if locked.is_null() {
+            let err = unsafe { GetLastError() };
+            // SAFETY: `SetClipboardData` has not been called; we still own `hmem`.
+            unsafe {
+                GlobalFree(hmem);
+            }
+            return Err(ClipboardError::System(format!(
+                "GlobalLock failed (Win32 error {err})"
+            )));
+        }
+
+        // SAFETY: `locked` points to `byte_len` writable bytes matching `utf16.len()` `u16` elements.
+        unsafe {
+            ptr::copy_nonoverlapping(utf16.as_ptr(), locked, utf16.len());
+            GlobalUnlock(hmem);
+        }
+
+        // SAFETY: `hmem` is unlocked and contains a NUL-terminated UTF-16 string.
+        let set_handle = unsafe { SetClipboardData(u32::from(CF_UNICODETEXT), hmem as HANDLE) };
+        if set_handle.is_null() {
+            let err = unsafe { GetLastError() };
+            // SAFETY: `SetClipboardData` failed, so ownership of `hmem` remains with us.
+            unsafe {
+                GlobalFree(hmem);
+            }
+            return Err(ClipboardError::System(format!(
+                "SetClipboardData failed (Win32 error {err})"
+            )));
+        }
+
+        // `hmem` is now owned by the OS; `_guard` closes the clipboard on drop.
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+impl ClipboardPort for RealClipboardPort {
+    fn try_write_unicode_text(&self, _text: &str) -> Result<(), ClipboardError> {
+        Err(ClipboardError::System(
+            "clipboard is only supported on Windows".to_owned(),
+        ))
+    }
+}
+
+/// UI-thread OS shell launcher seam (e.g. opening the logs directory in Explorer).
+pub trait ShellPort: 'static {
+    fn open_directory(&self, path: &Path) -> Result<(), String>;
+}
+
+/// Production Win32 `ShellExecuteW("open", ...)` directory launcher.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RealShellPort;
+
+#[cfg(windows)]
+impl ShellPort for RealShellPort {
+    fn open_directory(&self, path: &Path) -> Result<(), String> {
+        use std::os::windows::ffi::OsStrExt;
+        use std::ptr;
+
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        let operation: Vec<u16> = "open\0".encode_utf16().collect();
+        let file: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+
+        // SAFETY: Both `operation` and `file` are valid NUL-terminated UTF-16 buffers
+        // alive for the duration of the synchronous `ShellExecuteW` call.
+        let result = unsafe {
+            ShellExecuteW(
+                ptr::null_mut(),
+                operation.as_ptr(),
+                file.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+
+        let code = result as isize;
+        if code > 32 {
+            Ok(())
+        } else {
+            Err(format!("ShellExecuteW failed with code {code}"))
+        }
+    }
+}
+
+#[cfg(not(windows))]
+impl ShellPort for RealShellPort {
+    fn open_directory(&self, _path: &Path) -> Result<(), String> {
+        Err("opening directories is only supported on Windows".to_owned())
     }
 }

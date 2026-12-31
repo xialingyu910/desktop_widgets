@@ -1,12 +1,16 @@
 use std::sync::{Arc, Mutex};
 
 use contracts::{AppConfig, AutostartStatus, ConfigWarning, InventoryState, UiEvent};
+use inventory::InventoryScanner;
 
+use crate::actions::{copy_inventory_summary, open_logs_dir, reset_position_to_primary};
 use crate::cli::{CliOptions, parse_cli_args};
+use crate::inventory_worker::InventoryWorkerHandle;
 use crate::metrics_worker::MetricsWorkerHandle;
 use crate::ports::{
-    Clock, ConfigPort, MetricsSamplerFactory, RealConfigPort, RealDesktopUiHost,
-    RealMetricsSamplerFactory, SystemClock, UiHost, UiNotifier,
+    ClipboardPort, Clock, ConfigPort, InventoryScanning, MetricsSamplerFactory, RealClipboardPort,
+    RealConfigPort, RealDesktopUiHost, RealMetricsSamplerFactory, RealShellPort, ShellPort,
+    SystemClock, UiHost, UiNotifier,
 };
 use crate::settings_worker::{SETTINGS_SHUTDOWN_TIMEOUT, SettingsWorkerHandle};
 use crate::slot::OverwriteSlot;
@@ -17,6 +21,17 @@ pub const ON_READY_LOG_MARKER: &str = "desktop UI ready (first frame presented)"
 
 const CONFIG_LOAD_FAILED_TITLE: &str = "配置加载失败";
 const CONFIG_LOAD_FAILED_BODY: &str = "无法加载配置文件，已使用默认配置继续运行。";
+
+/// Injectable runtime dependencies for [`run_app`].
+pub struct RuntimePorts<P, F, I, H, C, B, S> {
+    pub config: P,
+    pub sampler_factory: F,
+    pub inventory_scanner: I,
+    pub ui_host: H,
+    pub clock: C,
+    pub clipboard: B,
+    pub shell: S,
+}
 
 /// Deferred tray notice queued during startup before the UI host is ready.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -120,6 +135,7 @@ struct RuntimeShared<U> {
     config: AppConfig,
     wakeup: Option<U>,
     metrics_worker: Option<MetricsWorkerHandle>,
+    inventory_worker: Option<InventoryWorkerHandle>,
     settings_worker: Option<SettingsWorkerHandle>,
 }
 
@@ -129,16 +145,25 @@ impl<U> RuntimeShared<U> {
             config,
             wakeup: None,
             metrics_worker: None,
+            inventory_worker: None,
             settings_worker: None,
         }
     }
 }
 
 fn stop_workers<U>(shared: &Mutex<RuntimeShared<U>>) {
-    let (metrics_worker, settings_worker) = {
+    let (metrics_worker, inventory_worker, settings_worker) = {
         let mut guard = shared.lock().unwrap_or_else(|err| err.into_inner());
-        (guard.metrics_worker.take(), guard.settings_worker.take())
+        (
+            guard.metrics_worker.take(),
+            guard.inventory_worker.take(),
+            guard.settings_worker.take(),
+        )
     };
+    if let Some(mut inventory) = inventory_worker {
+        // Signals stop without joining (ADR-0001: a hung WMI call cannot be cancelled).
+        inventory.stop();
+    }
     if let Some(mut worker) = metrics_worker {
         worker.stop();
     }
@@ -178,24 +203,60 @@ fn handle_toggle_autostart<U>(shared: &Mutex<RuntimeShared<U>>, enabled: bool) {
     }
 }
 
+fn handle_request_inventory_refresh<U>(shared: &Mutex<RuntimeShared<U>>) {
+    let guard = shared.lock().unwrap_or_else(|err| err.into_inner());
+    if let Some(inventory_worker) = guard.inventory_worker.as_ref() {
+        inventory_worker.request_full_scan();
+    } else {
+        log::warn!("received RequestInventoryRefresh before inventory worker was ready; ignoring");
+    }
+}
+
+fn handle_request_volume_refresh<U>(shared: &Mutex<RuntimeShared<U>>) {
+    let guard = shared.lock().unwrap_or_else(|err| err.into_inner());
+    if let Some(inventory_worker) = guard.inventory_worker.as_ref() {
+        inventory_worker.request_volume_refresh();
+    } else {
+        log::warn!("received RequestVolumeRefresh before inventory worker was ready; ignoring");
+    }
+}
+
+fn current_wakeup<U: Clone>(shared: &Mutex<RuntimeShared<U>>) -> Option<U> {
+    shared
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .wakeup
+        .clone()
+}
+
 /// Runs the full application lifecycle with injected seams and returns the
 /// process exit code (`0` on normal exit, `1` on fatal `UiError`).
 ///
 /// The logging guard is dropped explicitly before returning so buffered log
 /// lines are flushed and the file sink is closed before `std::process::exit`.
-pub fn run_app<P, F, H, C>(
+pub fn run_app<P, F, I, H, C, B, S>(
     args: impl IntoIterator<Item = impl AsRef<str>>,
-    config_port: P,
-    sampler_factory: F,
-    ui_host: H,
-    clock: C,
+    ports: RuntimePorts<P, F, I, H, C, B, S>,
 ) -> i32
 where
     P: ConfigPort,
     F: MetricsSamplerFactory,
+    I: InventoryScanning,
     H: UiHost,
     C: Clock,
+    B: ClipboardPort,
+    S: ShellPort,
 {
+    let RuntimePorts {
+        config: config_port,
+        sampler_factory,
+        inventory_scanner,
+        ui_host,
+        clock,
+        clipboard,
+        shell,
+    } = ports;
+
     let cli = parse_cli_args(args);
     let BootstrapState {
         config,
@@ -203,6 +264,7 @@ where
         log_guard,
         startup_notices,
     } = bootstrap(&cli, &config_port);
+    let logs_dir = config_port.logs_dir();
 
     let snapshot_slot = Arc::new(OverwriteSlot::new(None));
     let inventory_slot = Arc::new(OverwriteSlot::new(InventoryState::Loading));
@@ -210,11 +272,13 @@ where
         Arc::new(Mutex::new(RuntimeShared::new(config.clone())));
 
     let on_ready_shared = Arc::clone(&shared);
-    let on_ready_slot = Arc::clone(&snapshot_slot);
+    let on_ready_snapshot_slot = Arc::clone(&snapshot_slot);
+    let on_ready_inventory_slot = Arc::clone(&inventory_slot);
     let selection = config.selection.clone();
     let refresh_interval = config.refresh_interval;
 
     let on_event_shared = Arc::clone(&shared);
+    let on_event_inventory_slot = Arc::clone(&inventory_slot);
 
     let ui_result = ui_host.run_message_loop(
         config,
@@ -233,7 +297,12 @@ where
                 selection,
                 refresh_interval,
                 clock,
-                on_ready_slot,
+                on_ready_snapshot_slot,
+                wakeup.clone(),
+            );
+            let inventory_worker = InventoryWorkerHandle::spawn(
+                inventory_scanner,
+                on_ready_inventory_slot,
                 wakeup.clone(),
             );
             let settings_worker =
@@ -244,19 +313,33 @@ where
                 .unwrap_or_else(|err| err.into_inner());
             guard.wakeup = Some(wakeup);
             guard.metrics_worker = Some(metrics_worker);
+            guard.inventory_worker = Some(inventory_worker);
             guard.settings_worker = Some(settings_worker);
         },
         move |event| match event {
             UiEvent::ConfigChanged(new_cfg) => handle_config_changed(&on_event_shared, new_cfg),
             UiEvent::ToggleAutostart(enabled) => handle_toggle_autostart(&on_event_shared, enabled),
+            UiEvent::RequestInventoryRefresh => handle_request_inventory_refresh(&on_event_shared),
+            UiEvent::RequestVolumeRefresh => handle_request_volume_refresh(&on_event_shared),
+            UiEvent::CopyInventorySummary => {
+                if let Some(wakeup) = current_wakeup(&on_event_shared) {
+                    let state = on_event_inventory_slot.peek();
+                    copy_inventory_summary(&state, &clipboard, &wakeup);
+                } else {
+                    log::warn!("received CopyInventorySummary before UI wakeup was ready");
+                }
+            }
+            UiEvent::OpenLogsDir => {
+                if let Some(wakeup) = current_wakeup(&on_event_shared) {
+                    open_logs_dir(&logs_dir, &shell, &wakeup);
+                } else {
+                    log::warn!("received OpenLogsDir before UI wakeup was ready");
+                }
+            }
+            UiEvent::ResetPositionToPrimary => reset_position_to_primary(),
             UiEvent::ExitRequested => {
                 stop_workers(&on_event_shared);
-                let wakeup = on_event_shared
-                    .lock()
-                    .unwrap_or_else(|err| err.into_inner())
-                    .wakeup
-                    .clone();
-                if let Some(wakeup) = wakeup {
+                if let Some(wakeup) = current_wakeup(&on_event_shared) {
                     wakeup.request_exit();
                 }
             }
@@ -284,13 +367,18 @@ where
 }
 
 /// Production entrypoint wiring only real providers (`config`, `metrics`,
-/// `desktop_ui`, `SystemClock`).
+/// `inventory`, `desktop_ui`, Win32 clipboard/shell, `SystemClock`).
 pub fn run_production(args: impl IntoIterator<Item = impl AsRef<str>>) -> i32 {
     run_app(
         args,
-        RealConfigPort,
-        RealMetricsSamplerFactory,
-        RealDesktopUiHost,
-        SystemClock,
+        RuntimePorts {
+            config: RealConfigPort,
+            sampler_factory: RealMetricsSamplerFactory,
+            inventory_scanner: InventoryScanner::new(),
+            ui_host: RealDesktopUiHost,
+            clock: SystemClock,
+            clipboard: RealClipboardPort,
+            shell: RealShellPort,
+        },
     )
 }

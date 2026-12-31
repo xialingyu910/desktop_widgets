@@ -46,6 +46,13 @@ impl<T: Clone + Send + Sync> OverwriteSlot<T> {
             notify();
         }
     }
+
+    /// Reads a clone of the stored value without clearing the pending wakeup
+    /// notification flag.
+    pub fn peek(&self) -> T {
+        let guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        guard.value.clone()
+    }
 }
 
 impl<T: Clone + Send + Sync> StateReadSlot<T> for OverwriteSlot<T> {

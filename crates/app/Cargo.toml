@@ -11,8 +11,19 @@ path = "src/main.rs"
 config = { path = "../config" }
 contracts.workspace = true
 desktop_ui = { path = "../desktop_ui" }
+inventory = { path = "../inventory" }
 log = "0.4"
 metrics = { path = "../metrics" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [build-dependencies]
 embed-resource = "3"

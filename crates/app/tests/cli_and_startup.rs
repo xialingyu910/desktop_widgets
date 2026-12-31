@@ -1,19 +1,21 @@
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use app::cli::parse_cli_args;
 use app::ports::{
-    ConfigPort, MetricsSamplerFactory, MetricsSampling, SettingsPort, SystemClock, UiHost,
-    UiNotifier,
+    ClipboardError, ClipboardPort, ConfigPort, InventoryScanning, MetricsSamplerFactory,
+    MetricsSampling, SettingsPort, ShellPort, SystemClock, UiHost, UiNotifier,
 };
-use app::runtime::run_app;
+use app::runtime::{RuntimePorts, run_app};
 use config::ConfigError;
 use contracts::{
-    AppConfig, AutostartStatus, ConfigLoadOutcome, CpuMetrics, InventoryState, LogLevel,
-    MetricSnapshot, MetricValue, MetricsSelection, RefreshInterval, StorageMode, UiEvent,
+    AppConfig, AutostartStatus, ConfigLoadOutcome, CpuMetrics, HardwareInventory, InventoryState,
+    LogLevel, MetricSnapshot, MetricValue, MetricsSelection, RefreshInterval, StorageMode, UiEvent,
 };
 use desktop_ui::{StateReadSlot, UiError};
+use inventory::InventoryError;
 use metrics::MetricsInitError;
 
 #[test]
@@ -147,6 +149,58 @@ impl ConfigPort for FakeConfigPort {
     fn reconcile_autostart_on_startup(&self) -> Result<AutostartStatus, ConfigError> {
         self.reconcile_result.lock().unwrap().take().unwrap()
     }
+
+    fn logs_dir(&self) -> PathBuf {
+        PathBuf::from("test-logs")
+    }
+}
+
+struct StubInventoryScanner;
+
+impl InventoryScanning for StubInventoryScanner {
+    fn scan(&self) -> Result<HardwareInventory, InventoryError> {
+        Ok(HardwareInventory::default())
+    }
+
+    fn refresh_volumes(&self, current: &HardwareInventory) -> HardwareInventory {
+        current.clone()
+    }
+}
+
+struct StubClipboard;
+
+impl ClipboardPort for StubClipboard {
+    fn try_write_unicode_text(&self, _text: &str) -> Result<(), ClipboardError> {
+        Ok(())
+    }
+}
+
+struct StubShell;
+
+impl ShellPort for StubShell {
+    fn open_directory(&self, _path: &Path) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+fn run_test_app<H: UiHost>(
+    args: impl IntoIterator<Item = impl AsRef<str>>,
+    config_port: FakeConfigPort,
+    sampler_factory: TestSamplerFactory,
+    ui_host: H,
+) -> i32 {
+    run_app(
+        args,
+        RuntimePorts {
+            config: config_port,
+            sampler_factory,
+            inventory_scanner: StubInventoryScanner,
+            ui_host,
+            clock: SystemClock,
+            clipboard: StubClipboard,
+            shell: StubShell,
+        },
+    )
 }
 
 #[derive(Clone, Default)]
@@ -379,13 +433,7 @@ fn startup_happy_path_wires_config_autostart_metrics_and_clean_exit() {
         Ok(())
     });
 
-    let code = run_app(
-        ["--log-level", "DEBUG"],
-        config_port,
-        factory,
-        host,
-        SystemClock,
-    );
+    let code = run_test_app(["--log-level", "DEBUG"], config_port, factory, host);
 
     assert_eq!(code, 0);
     assert_eq!(*seen_cli.lock().unwrap(), Some(Some(LogLevel::Debug)));
@@ -432,12 +480,11 @@ fn startup_load_or_init_error_falls_back_to_default_config_and_notifies_after_on
         Ok(())
     });
 
-    let code = run_app(
+    let code = run_test_app(
         std::iter::empty::<&str>(),
         config_port,
         TestSamplerFactory::succeeding(),
         host,
-        SystemClock,
     );
     assert_eq!(code, 0);
     assert!(log_dropped.load(Ordering::SeqCst));
@@ -455,12 +502,11 @@ fn startup_init_logging_error_continues_without_file_log() {
         Ok(())
     });
 
-    let code = run_app(
+    let code = run_test_app(
         std::iter::empty::<&str>(),
         config_port,
         TestSamplerFactory::succeeding(),
         host,
-        SystemClock,
     );
     assert_eq!(code, 0);
     assert!(notifier.notices().is_empty());
@@ -484,12 +530,11 @@ fn startup_autostart_reconcile_failure_falls_back_to_query_then_disabled() {
     });
 
     assert_eq!(
-        run_app(
+        run_test_app(
             std::iter::empty::<&str>(),
             port_a,
             TestSamplerFactory::succeeding(),
             host_a,
-            SystemClock
         ),
         0
     );
@@ -510,12 +555,11 @@ fn startup_autostart_reconcile_failure_falls_back_to_query_then_disabled() {
     });
 
     assert_eq!(
-        run_app(
+        run_test_app(
             std::iter::empty::<&str>(),
             port_b,
             TestSamplerFactory::succeeding(),
             host_b,
-            SystemClock
         ),
         0
     );
@@ -544,13 +588,7 @@ fn startup_metrics_sampler_failure_notifies_once_and_keeps_snapshot_slot_none() 
         Ok(())
     });
 
-    let code = run_app(
-        std::iter::empty::<&str>(),
-        config_port,
-        factory,
-        host,
-        SystemClock,
-    );
+    let code = run_test_app(std::iter::empty::<&str>(), config_port, factory, host);
 
     assert_eq!(code, 0);
     assert_eq!(attempts.load(Ordering::SeqCst), 1);
@@ -567,12 +605,11 @@ fn ui_errors_including_device_lost_exhausted_exit_with_code_1_and_cleanup() {
     });
 
     assert_eq!(
-        run_app(
+        run_test_app(
             std::iter::empty::<&str>(),
             port_early,
             TestSamplerFactory::succeeding(),
             host_early,
-            SystemClock
         ),
         1
     );
@@ -598,13 +635,7 @@ fn ui_errors_including_device_lost_exhausted_exit_with_code_1_and_cleanup() {
     });
 
     assert_eq!(
-        run_app(
-            std::iter::empty::<&str>(),
-            port_lost,
-            factory,
-            host_lost,
-            SystemClock
-        ),
+        run_test_app(std::iter::empty::<&str>(), port_lost, factory, host_lost),
         1
     );
     assert!(

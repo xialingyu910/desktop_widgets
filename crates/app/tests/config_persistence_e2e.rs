@@ -1,21 +1,23 @@
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use app::ports::{
-    ConfigPort, MetricsSamplerFactory, MetricsSampling, SettingsPort, SystemClock, UiHost,
-    UiNotifier,
+    ClipboardError, ClipboardPort, ConfigPort, InventoryScanning, MetricsSamplerFactory,
+    MetricsSampling, SettingsPort, ShellPort, SystemClock, UiHost, UiNotifier,
 };
-use app::runtime::run_app;
+use app::runtime::{RuntimePorts, run_app};
 use config::{ConfigError, LogHandle};
 use contracts::{
     AppConfig, AutostartStatus, ConfigLoadOutcome, CpuMetrics, DisplayAnchor, EdgeAnchor,
-    InventoryState, LogLevel, MetricSnapshot, MetricValue, MetricsSelection, OpacityPreset,
-    RefreshInterval, ThemeMode, UiEvent,
+    HardwareInventory, InventoryState, LogLevel, MetricSnapshot, MetricValue, MetricsSelection,
+    OpacityPreset, RefreshInterval, ThemeMode, UiEvent,
 };
 use desktop_ui::{StateReadSlot, UiError};
+use inventory::InventoryError;
 use metrics::MetricsInitError;
 use tempfile::TempDir;
 
@@ -64,6 +66,53 @@ impl ConfigPort for RealPortableConfigPort {
     fn reconcile_autostart_on_startup(&self) -> Result<AutostartStatus, ConfigError> {
         Ok(AutostartStatus::Disabled)
     }
+
+    fn logs_dir(&self) -> PathBuf {
+        config::logs_dir()
+    }
+}
+
+struct StubInventoryScanner;
+
+impl InventoryScanning for StubInventoryScanner {
+    fn scan(&self) -> Result<HardwareInventory, InventoryError> {
+        Ok(HardwareInventory::default())
+    }
+
+    fn refresh_volumes(&self, current: &HardwareInventory) -> HardwareInventory {
+        current.clone()
+    }
+}
+
+struct StubClipboard;
+
+impl ClipboardPort for StubClipboard {
+    fn try_write_unicode_text(&self, _text: &str) -> Result<(), ClipboardError> {
+        Ok(())
+    }
+}
+
+struct StubShell;
+
+impl ShellPort for StubShell {
+    fn open_directory(&self, _path: &Path) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+fn run_portable_app<H: UiHost>(args: impl IntoIterator<Item = impl AsRef<str>>, host: H) -> i32 {
+    run_app(
+        args,
+        RuntimePorts {
+            config: RealPortableConfigPort,
+            sampler_factory: StubSamplerFactory,
+            inventory_scanner: StubInventoryScanner,
+            ui_host: host,
+            clock: SystemClock,
+            clipboard: StubClipboard,
+            shell: StubShell,
+        },
+    )
 }
 
 #[derive(Clone, Default)]
@@ -276,13 +325,7 @@ fn child_portable_write_and_exit() {
         Ok(())
     });
 
-    let code = run_app(
-        ["--log-level", "info"],
-        RealPortableConfigPort,
-        StubSamplerFactory,
-        host,
-        SystemClock,
-    );
+    let code = run_portable_app(["--log-level", "info"], host);
     assert_eq!(code, 0);
     assert!(notifier.notices().is_empty());
 }
@@ -303,13 +346,7 @@ fn child_portable_reload_and_verify() {
         Ok(())
     });
 
-    let code = run_app(
-        ["--log-level", "info"],
-        RealPortableConfigPort,
-        StubSamplerFactory,
-        host,
-        SystemClock,
-    );
+    let code = run_portable_app(["--log-level", "info"], host);
     assert_eq!(code, 0);
     assert!(notifier.notices().is_empty());
 }
@@ -369,13 +406,7 @@ fn child_portable_corrupt_recovery() {
         Ok(())
     });
 
-    let code = run_app(
-        ["--log-level", "warn"],
-        RealPortableConfigPort,
-        StubSamplerFactory,
-        host,
-        SystemClock,
-    );
+    let code = run_portable_app(["--log-level", "warn"], host);
     assert_eq!(code, 0);
 }
 
@@ -446,12 +477,6 @@ fn child_portable_schema_too_new_drag_save() {
         Ok(())
     });
 
-    let code = run_app(
-        ["--log-level", "warn"],
-        RealPortableConfigPort,
-        StubSamplerFactory,
-        host,
-        SystemClock,
-    );
+    let code = run_portable_app(["--log-level", "warn"], host);
     assert_eq!(code, 0);
 }

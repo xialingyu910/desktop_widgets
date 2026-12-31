@@ -1,4 +1,6 @@
+pub mod actions;
 pub mod cli;
+pub mod inventory_worker;
 pub mod metrics_worker;
 pub mod ports;
 pub mod runtime;

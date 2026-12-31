@@ -10,6 +10,7 @@ dependencies = [
  "contracts",
  "desktop_ui",
  "embed-resource",
+ "inventory",
  "log",
  "metrics",
  "tempfile",

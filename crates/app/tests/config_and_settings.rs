@@ -1,21 +1,23 @@
 use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
 use app::ports::{
-    Clock, ConfigPort, MetricsSamplerFactory, MetricsSampling, SettingsPort, SystemClock, UiHost,
-    UiNotifier,
+    ClipboardError, ClipboardPort, Clock, ConfigPort, InventoryScanning, MetricsSamplerFactory,
+    MetricsSampling, SettingsPort, ShellPort, SystemClock, UiHost, UiNotifier,
 };
-use app::runtime::run_app;
+use app::runtime::{RuntimePorts, run_app};
 use config::ConfigError;
 use contracts::{
-    AppConfig, AutostartStatus, ConfigLoadOutcome, ConfigWarning, CpuMetrics, InventoryState,
-    LogLevel, MetricSnapshot, MetricValue, MetricsSelection, OpacityPreset, RefreshInterval,
-    StorageMode, ThemeMode, UiEvent,
+    AppConfig, AutostartStatus, ConfigLoadOutcome, ConfigWarning, CpuMetrics, HardwareInventory,
+    InventoryState, LogLevel, MetricSnapshot, MetricValue, MetricsSelection, OpacityPreset,
+    RefreshInterval, StorageMode, ThemeMode, UiEvent,
 };
 use desktop_ui::{StateReadSlot, UiError};
+use inventory::InventoryError;
 use metrics::MetricsInitError;
 
 struct NoopLogGuard;
@@ -109,6 +111,58 @@ impl ConfigPort for FakeAppConfigPort {
     fn reconcile_autostart_on_startup(&self) -> Result<AutostartStatus, ConfigError> {
         self.reconcile_result.lock().unwrap().take().unwrap()
     }
+
+    fn logs_dir(&self) -> PathBuf {
+        PathBuf::from("test-logs")
+    }
+}
+
+struct StubInventoryScanner;
+
+impl InventoryScanning for StubInventoryScanner {
+    fn scan(&self) -> Result<HardwareInventory, InventoryError> {
+        Ok(HardwareInventory::default())
+    }
+
+    fn refresh_volumes(&self, current: &HardwareInventory) -> HardwareInventory {
+        current.clone()
+    }
+}
+
+struct StubClipboard;
+
+impl ClipboardPort for StubClipboard {
+    fn try_write_unicode_text(&self, _text: &str) -> Result<(), ClipboardError> {
+        Ok(())
+    }
+}
+
+struct StubShell;
+
+impl ShellPort for StubShell {
+    fn open_directory(&self, _path: &Path) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+fn run_test_app<H: UiHost, C: Clock>(
+    port: FakeAppConfigPort,
+    factory: SpySamplerFactory,
+    host: H,
+    clock: C,
+) -> i32 {
+    run_app(
+        std::iter::empty::<&str>(),
+        RuntimePorts {
+            config: port,
+            sampler_factory: factory,
+            inventory_scanner: StubInventoryScanner,
+            ui_host: host,
+            clock,
+            clipboard: StubClipboard,
+            shell: StubShell,
+        },
+    )
 }
 
 type SavedConfigLog = Arc<Mutex<Vec<AppConfig>>>;
@@ -346,13 +400,7 @@ fn startup_config_warnings_each_emit_one_tray_notice_after_on_ready() {
             Ok(())
         });
 
-        let code = run_app(
-            std::iter::empty::<&str>(),
-            port,
-            SpySamplerFactory::new(None),
-            host,
-            SystemClock,
-        );
+        let code = run_test_app(port, SpySamplerFactory::new(None), host, SystemClock);
         assert_eq!(code, 0);
     }
 }
@@ -471,7 +519,7 @@ fn config_changed_diffs_authoritative_config_dispatches_metrics_and_flushes_befo
         Ok(())
     });
 
-    let code = run_app(std::iter::empty::<&str>(), port, factory, host, clock);
+    let code = run_test_app(port, factory, host, clock);
     assert_eq!(code, 0);
     assert_eq!(
         recorded_selections.lock().unwrap().len(),
@@ -537,13 +585,7 @@ fn toggle_autostart_event_executes_off_ui_thread_with_fallback_on_failure() {
         Ok(())
     });
 
-    let code = run_app(
-        std::iter::empty::<&str>(),
-        port,
-        SpySamplerFactory::new(None),
-        host,
-        SystemClock,
-    );
+    let code = run_test_app(port, SpySamplerFactory::new(None), host, SystemClock);
     assert_eq!(code, 0);
     let threads = sync_thread_ids.lock().unwrap();
     assert_eq!(threads.len(), 3);
@@ -594,13 +636,7 @@ fn runtime_save_failures_deduplicate_tray_notices_per_error_kind() {
         Ok(())
     });
 
-    let code = run_app(
-        std::iter::empty::<&str>(),
-        port,
-        SpySamplerFactory::new(None),
-        host,
-        SystemClock,
-    );
+    let code = run_test_app(port, SpySamplerFactory::new(None), host, SystemClock);
     assert_eq!(code, 0);
     assert_eq!(
         notifier.notices().len(),
