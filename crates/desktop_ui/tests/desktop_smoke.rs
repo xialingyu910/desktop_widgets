@@ -10,7 +10,10 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use contracts::{AppConfig, AutostartStatus, InventoryState, MetricSnapshot, MetricValue};
+use contracts::{
+    AppConfig, AutostartStatus, CpuMetrics, DiskMetrics, GpuMetrics, InventoryState, MemoryMetrics,
+    MetricSnapshot, MetricValue, NetworkMetrics,
+};
 use desktop_ui::{DesktopUiHost, StateReadSlot, UiWakeupHandle};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -216,4 +219,67 @@ fn smoke_sync_request_exit_inside_on_ready() {
         start.elapsed() < Duration::from_secs(5),
         "sync request_exit inside on_ready took too long"
     );
+}
+
+#[test]
+#[ignore = "requires interactive Windows desktop session"]
+fn smoke_renders_live_metrics_and_resizes_swap_chain() {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    const MIB: u64 = 1024 * 1024;
+
+    let snap_slot = CountingSlot::new(None);
+    let inv_slot = CountingSlot::new(InventoryState::Loading);
+    let snap_bg = Arc::clone(&snap_slot);
+    let mut worker: Option<thread::JoinHandle<()>> = None;
+
+    let result = DesktopUiHost::run_message_loop(
+        AppConfig::default(),
+        AutostartStatus::Disabled,
+        Arc::clone(&snap_slot) as Arc<dyn StateReadSlot<Option<MetricSnapshot>>>,
+        inv_slot,
+        |handle| {
+            let h = handle.clone();
+            worker = Some(thread::spawn(move || {
+                // Full live metrics (triggers resize from skeleton height + arcs + DWrite tnum).
+                snap_bg.set(Some(MetricSnapshot {
+                    cpu: MetricValue::Available(CpuMetrics {
+                        usage_percent: 42.0,
+                        frequency_ghz: MetricValue::Available(4.2),
+                    }),
+                    memory: MetricValue::Available(MemoryMetrics {
+                        usage_percent: 100.0,
+                        used_bytes: 16 * GIB,
+                        total_bytes: 32 * GIB,
+                    }),
+                    gpu: MetricValue::Available(GpuMetrics {
+                        active_gpu_id: Some("gpu-0".into()),
+                        active_gpu_name: Some("RTX".into()),
+                        usage_percent: MetricValue::Available(0.0),
+                        vram_used_bytes: MetricValue::Available(4 * GIB),
+                        vram_total_bytes: MetricValue::Available(12 * GIB),
+                        temperature_celsius: MetricValue::Available(62.0),
+                    }),
+                    disk: MetricValue::Available(DiskMetrics {
+                        read_bytes_per_sec: 18 * MIB,
+                        write_bytes_per_sec: 3_565_158,
+                    }),
+                    network: MetricValue::Available(NetworkMetrics {
+                        download_bytes_per_sec: 1250 * MIB,
+                        upload_bytes_per_sec: 512 * 1024,
+                    }),
+                    available_gpus: Vec::new(),
+                    available_nics: Vec::new(),
+                }));
+                h.notify_snapshot();
+                thread::sleep(Duration::from_millis(80));
+                h.request_exit();
+            }));
+        },
+        |_| {},
+    );
+
+    if let Some(join) = worker {
+        join.join().expect("worker panicked");
+    }
+    assert!(result.is_ok(), "live metric render smoke failed: {result:?}");
 }

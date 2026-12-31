@@ -1,7 +1,8 @@
 /// Fixed logical width of the **Compact View** card in DIPs.
 pub const COMPACT_CARD_WIDTH_DIP: f32 = 288.0;
 
-/// Initial empty-card height in DIPs used before dynamic section layout (#42) computes height.
+/// Initial empty-card height in DIPs used by placement helpers when no layout is computed yet.
+#[allow(dead_code)]
 pub const COMPACT_CARD_DEFAULT_HEIGHT_DIP: f32 = 160.0;
 
 /// Outer rounded corner radius of the **Compact View** card in DIPs.
@@ -101,23 +102,24 @@ pub(crate) mod win32 {
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW,
         IDC_ARROW, IsWindow, LoadCursorW, MA_NOACTIVATE, RegisterClassExW, SW_SHOWNOACTIVATE,
-        SWP_NOACTIVATE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_ERASEBKGND,
-        WM_MOUSEACTIVATE, WM_PAINT, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-        WS_EX_TOOLWINDOW, WS_POPUP,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+        WM_ERASEBKGND, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_PAINT, WNDCLASSEXW, WS_EX_NOACTIVATE,
+        WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP,
     };
     use windows::core::{PCWSTR, w};
 
-    use super::{PixelRect, WorkAreaRect, fallback_placement_rect, msg};
+    use super::{PixelRect, WorkAreaRect, dip_to_px, fallback_placement_rect, msg};
     use crate::UiError;
     use crate::host::WakeupMessage;
 
     pub(crate) const HOST_WINDOW_CLASS: PCWSTR = w!("DesktopWidgetsHostWindow");
     pub(crate) const COMPACT_WINDOW_CLASS: PCWSTR = w!("DesktopWidgetsCompactWindow");
 
-    /// Type-erased callback trampoline stored in `host_hwnd`'s `GWLP_USERDATA` for the duration
-    /// of the Win32 message loop.
+    /// Type-erased callback trampoline stored in `host_hwnd` and `compact_hwnd`'s `GWLP_USERDATA`
+    /// for the duration of the Win32 message loop.
     pub(crate) struct HostDispatchTrampoline {
         pub(crate) on_wakeup: unsafe fn(*const (), WakeupMessage),
+        pub(crate) on_compact_click: unsafe fn(*const (), f32, f32),
         pub(crate) ctx: *const (),
     }
 
@@ -250,7 +252,33 @@ pub(crate) mod win32 {
             }
         }
 
-        /// Attaches a scoped wakeup trampoline pointer to `host_hwnd`'s `GWLP_USERDATA`.
+        /// Resizes the **Compact View** window to match updated logical DIP dimensions, keeping
+        /// the current top-left anchor intact. Returns the resulting `(width_px, height_px, dpi)`.
+        pub(crate) fn resize_compact(&mut self, width_dip: f32, height_dip: f32) -> (u32, u32, u32) {
+            let new_w = dip_to_px(width_dip, self.dpi).max(1);
+            let new_h = dip_to_px(height_dip, self.dpi).max(1);
+            if new_w != self.placement.width || new_h != self.placement.height {
+                self.placement.width = new_w;
+                self.placement.height = new_h;
+                if !self.compact_hwnd.0.is_null() {
+                    // SAFETY: `compact_hwnd` belongs to this UI thread.
+                    let _ = unsafe {
+                        SetWindowPos(
+                            self.compact_hwnd,
+                            None,
+                            0,
+                            0,
+                            new_w,
+                            new_h,
+                            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                        )
+                    };
+                }
+            }
+            (self.placement.width as u32, self.placement.height as u32, self.dpi)
+        }
+
+        /// Attaches a scoped dispatch trampoline pointer to `host_hwnd` and `compact_hwnd`.
         ///
         /// # Safety
         /// `trampoline` must remain valid until the returned guard is dropped.
@@ -258,12 +286,14 @@ pub(crate) mod win32 {
             &self,
             trampoline: *const HostDispatchTrampoline,
         ) -> DispatchTrampolineGuard {
-            // SAFETY: `self.host_hwnd` is valid on this UI thread.
+            // SAFETY: Both HWNDs are valid on this UI thread.
             unsafe {
                 SetWindowLongPtrW(self.host_hwnd, GWLP_USERDATA, trampoline as isize);
+                SetWindowLongPtrW(self.compact_hwnd, GWLP_USERDATA, trampoline as isize);
             }
             DispatchTrampolineGuard {
-                hwnd: self.host_hwnd,
+                host_hwnd: self.host_hwnd,
+                compact_hwnd: self.compact_hwnd,
             }
         }
 
@@ -280,16 +310,19 @@ pub(crate) mod win32 {
     }
 
     pub(crate) struct DispatchTrampolineGuard {
-        hwnd: HWND,
+        host_hwnd: HWND,
+        compact_hwnd: HWND,
     }
 
     impl Drop for DispatchTrampolineGuard {
         fn drop(&mut self) {
-            if !self.hwnd.0.is_null() {
-                // SAFETY: Clears `GWLP_USERDATA` before the stack trampoline goes out of scope.
-                unsafe {
-                    if IsWindow(self.hwnd).as_bool() {
-                        SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
+            for hwnd in [self.compact_hwnd, self.host_hwnd] {
+                if !hwnd.0.is_null() {
+                    // SAFETY: Clears `GWLP_USERDATA` before the stack trampoline goes out of scope.
+                    unsafe {
+                        if IsWindow(hwnd).as_bool() {
+                            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                        }
                     }
                 }
             }
@@ -447,6 +480,24 @@ pub(crate) mod win32 {
         match message {
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
             WM_ERASEBKGND => LRESULT(1),
+            WM_LBUTTONUP => {
+                // SAFETY: `GWLP_USERDATA` is either 0 or points to a live `HostDispatchTrampoline`
+                // on the UI thread stack guarded by `DispatchTrampolineGuard`.
+                let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) }
+                    as *const HostDispatchTrampoline;
+                if !ptr.is_null() {
+                    let x_px = (lparam.0 & 0xFFFF) as i16 as f32;
+                    let y_px = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+                    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32;
+                    let x_dip = x_px * 96.0 / dpi;
+                    let y_dip = y_px * 96.0 / dpi;
+                    unsafe {
+                        let trampoline = &*ptr;
+                        (trampoline.on_compact_click)(trampoline.ctx, x_dip, y_dip);
+                    }
+                }
+                LRESULT(0)
+            }
             WM_PAINT => {
                 // DirectComposition owns visual output; validate the update rect so Windows
                 // does not continuously re-post WM_PAINT.

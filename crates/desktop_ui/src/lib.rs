@@ -1,3 +1,5 @@
+mod compact_layout;
+mod format;
 mod host;
 mod renderer;
 mod theme;
@@ -13,6 +15,16 @@ use crate::host::WakeupShared;
 /// Opt-in test seam exposing internal pure-logic helpers and fault-injection hooks.
 #[cfg(feature = "test-support")]
 pub mod test_support {
+    pub use crate::compact_layout::{
+        CompactHitZone, CompactLayout, DetailButtonLayout, DipRect, FooterLayout, IoPillContent,
+        IoPillKind, IoPillLayout, RingKind, RingTileLayout, StatusBadgeLayout,
+        compute_compact_layout,
+    };
+    pub use crate::format::{
+        UNAVAILABLE_DASH, format_frequency_ghz, format_memory_gb, format_percent,
+        format_temperature_celsius, format_throughput_bytes_per_sec, format_vram_gb,
+        sanitize_percent_fraction, unavailable_reason,
+    };
     pub use crate::host::{
         HostBackend, HostController, WakeupAction, WakeupMessage, WakeupPoster, WindowInfo,
         dispatch_wakeup, run_host_with_backend,

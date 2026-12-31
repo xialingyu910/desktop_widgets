@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use contracts::{AppConfig, AutostartStatus, InventoryState, MetricSnapshot, UiEvent};
 
+use crate::compact_layout::CompactHitZone;
 use crate::renderer::CompactScene;
 use crate::theme::resolve_theme;
 use crate::window::PixelRect;
@@ -154,6 +155,8 @@ pub struct HostController {
     config: AppConfig,
     autostart: AutostartStatus,
     system_is_light: bool,
+    effective_click_through: bool,
+    highlight_alpha: f32,
     latest_snapshot: Option<MetricSnapshot>,
     latest_inventory: InventoryState,
     pending_notices: Vec<(String, String)>,
@@ -178,13 +181,22 @@ impl HostController {
     ) -> Self {
         let latest_snapshot = snapshot_slot.read_latest();
         let latest_inventory = inventory_slot.read_latest();
+        let effective_click_through = config.click_through;
         let resolved_theme = resolve_theme(config.theme, system_is_light);
-        let scene = CompactScene::empty_card(resolved_theme, config.opacity);
+        let scene = CompactScene::from_state(
+            &config,
+            latest_snapshot.as_ref(),
+            resolved_theme,
+            effective_click_through,
+            0.0,
+        );
 
         Self {
             config,
             autostart,
             system_is_light,
+            effective_click_through,
+            highlight_alpha: 0.0,
             latest_snapshot,
             latest_inventory,
             pending_notices: Vec::new(),
@@ -209,23 +221,69 @@ impl HostController {
         self.fatal_error.take()
     }
 
-    fn rebuild_scene(&mut self) {
+    /// Rebuilds the rendered scene from current controller state.
+    ///
+    /// Returns `true` only when the visible scene actually changed.
+    fn rebuild_scene(&mut self) -> bool {
         let resolved_theme = resolve_theme(self.config.theme, self.system_is_light);
-        self.scene = CompactScene::empty_card(resolved_theme, self.config.opacity);
+        let next_scene = CompactScene::from_state(
+            &self.config,
+            self.latest_snapshot.as_ref(),
+            resolved_theme,
+            self.effective_click_through,
+            self.highlight_alpha,
+        );
+        if next_scene == self.scene {
+            return false;
+        }
+        self.scene = next_scene;
+        true
+    }
+
+    /// Applies an updated [`AppConfig`] and rebuilds the scene. Returns `true` if redraw is needed.
+    #[allow(dead_code)]
+    pub fn apply_config(&mut self, config: AppConfig) -> bool {
+        self.effective_click_through = config.click_through;
+        self.config = config;
+        self.rebuild_scene()
+    }
+
+    /// Handles a left-click inside the **Compact View** client area (in logical DIPs).
+    ///
+    /// Returns `true` when the click hit the `详细 ↗` button and invoked the Part 1 internal
+    /// no-op detail hook (replaced with Detail View toggle in Part 2 #17).
+    pub fn handle_compact_click(&mut self, x_dip: f32, y_dip: f32) -> bool {
+        match self.scene.layout.hit_test(x_dip, y_dip) {
+            CompactHitZone::DetailButton => {
+                self.on_detail_button_clicked();
+                true
+            }
+            CompactHitZone::CardBody | CompactHitZone::Outside => false,
+        }
+    }
+
+    /// Part 1 internal hook for the `详细 ↗` button (no-op until Part 2 #17 wires Detail View).
+    fn on_detail_button_clicked(&mut self) {
+        log::debug!("Compact View '详细 ↗' clicked (Part 1 internal no-op hook)");
     }
 
     /// Processes a single coalesced wakeup on the UI thread.
     ///
     /// Dirty flags are cleared *before* polling slots so concurrent updates from
-    /// background threads can never be lost.
+    /// background threads can never be lost. Identical snapshots (or snapshots whose
+    /// changes affect only hidden categories) skip redraw cleanly.
     pub fn handle_wakeup(&mut self, msg: WakeupMessage) -> WakeupAction {
         match msg {
             WakeupMessage::Snapshot => {
                 self.shared.snapshot_dirty.swap(false, Ordering::AcqRel);
-                self.latest_snapshot = self.snapshot_slot.read_latest();
-                self.rebuild_scene();
+                let next_snapshot = self.snapshot_slot.read_latest();
+                if next_snapshot == self.latest_snapshot {
+                    return WakeupAction::default();
+                }
+                self.latest_snapshot = next_snapshot;
+                let redraw = self.rebuild_scene();
                 WakeupAction {
-                    redraw: true,
+                    redraw,
                     reveal: false,
                     exit: false,
                 }
@@ -269,6 +327,9 @@ impl HostController {
 pub trait HostBackend {
     fn init_windows(&mut self, config: &AppConfig) -> Result<WindowInfo, UiError>;
     fn init_renderer(&mut self, window: &WindowInfo) -> Result<(), UiError>;
+    fn sync_window_size(&mut self, _width_dip: f32, _height_dip: f32) -> Result<(), UiError> {
+        Ok(())
+    }
     fn render_frame(&mut self, scene: &CompactScene) -> Result<(), UiError>;
     fn show_compact_no_activate(&mut self);
     fn system_is_light_theme(&self) -> bool;
@@ -291,11 +352,15 @@ pub fn dispatch_wakeup<B: HostBackend + ?Sized>(
     if action.reveal {
         backend.show_compact_no_activate();
     }
-    if action.redraw
-        && let Err(err) = backend.render_frame(controller.scene())
-    {
-        controller.set_fatal_error(err);
-        return true;
+    if action.redraw {
+        let scene = controller.scene();
+        if let Err(err) = backend
+            .sync_window_size(scene.width_dip, scene.height_dip)
+            .and_then(|()| backend.render_frame(scene))
+        {
+            controller.set_fatal_error(err);
+            return true;
+        }
     }
     action.exit
 }
@@ -336,7 +401,10 @@ pub fn run_host_with_backend<B: HostBackend>(
         Arc::clone(&shared),
     );
 
-    if let Err(err) = backend.render_frame(controller.scene()) {
+    if let Err(err) = backend
+        .sync_window_size(controller.scene().width_dip, controller.scene().height_dip)
+        .and_then(|()| backend.render_frame(controller.scene()))
+    {
         shared.mark_closed();
         backend.destroy_renderer();
         backend.destroy_windows();
@@ -402,11 +470,12 @@ mod win32 {
         HostBackend, HostController, WakeupMessage, WakeupPoster, WindowInfo, dispatch_wakeup,
     };
     use crate::UiError;
+    use crate::compact_layout::compute_compact_layout;
     use crate::renderer::CompactScene;
     use crate::renderer::win32::DCompRenderer;
     use crate::theme::query_system_apps_use_light_theme;
+    use crate::window::COMPACT_CARD_WIDTH_DIP;
     use crate::window::win32::{HostDispatchTrampoline, HostWindows, wakeup_to_win32_msg};
-    use crate::window::{COMPACT_CARD_DEFAULT_HEIGHT_DIP, COMPACT_CARD_WIDTH_DIP};
 
     struct ComGuard {
         should_uninitialize: bool,
@@ -516,6 +585,18 @@ mod win32 {
         }
     }
 
+    unsafe fn on_win32_compact_click(ctx: *const (), x_dip: f32, y_dip: f32) {
+        let cell = unsafe { &*(ctx as *const RefCell<LoopContext<'_>>) };
+        match cell.try_borrow_mut() {
+            Ok(mut guard) => {
+                let _ = guard.controller.handle_compact_click(x_dip, y_dip);
+            }
+            Err(_) => {
+                log::warn!("re-entrant compact click skipped while host context is borrowed");
+            }
+        }
+    }
+
     pub(crate) struct Win32HostBackend {
         _com: ComGuard,
         windows: Option<HostWindows>,
@@ -535,9 +616,10 @@ mod win32 {
     }
 
     impl HostBackend for Win32HostBackend {
-        fn init_windows(&mut self, _config: &AppConfig) -> Result<WindowInfo, UiError> {
-            let windows =
-                HostWindows::create(COMPACT_CARD_WIDTH_DIP, COMPACT_CARD_DEFAULT_HEIGHT_DIP)?;
+        fn init_windows(&mut self, config: &AppConfig) -> Result<WindowInfo, UiError> {
+            let initial_height =
+                compute_compact_layout(config, None, config.click_through).card_height_dip;
+            let windows = HostWindows::create(COMPACT_CARD_WIDTH_DIP, initial_height)?;
             self.poster.set_host_hwnd(windows.host_hwnd());
             let info = WindowInfo {
                 placement: windows.placement(),
@@ -565,6 +647,17 @@ mod win32 {
                 window.dpi,
             )?;
             self.renderer = Some(renderer);
+            Ok(())
+        }
+
+        fn sync_window_size(&mut self, width_dip: f32, height_dip: f32) -> Result<(), UiError> {
+            let Some(windows) = self.windows.as_mut() else {
+                return Ok(());
+            };
+            let (width_px, height_px, dpi) = windows.resize_compact(width_dip, height_dip);
+            if let Some(renderer) = self.renderer.as_mut() {
+                renderer.resize(width_px, height_px, dpi)?;
+            }
             Ok(())
         }
 
@@ -601,6 +694,7 @@ mod win32 {
             });
             let trampoline = HostDispatchTrampoline {
                 on_wakeup: on_win32_wakeup,
+                on_compact_click: on_win32_compact_click,
                 ctx: (&cell as *const RefCell<LoopContext<'_>>).cast::<()>(),
             };
 

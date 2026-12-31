@@ -6,8 +6,8 @@ use std::thread;
 use std::time::Duration;
 
 use contracts::{
-    AppConfig, AutostartStatus, InventoryState, MetricSnapshot, MetricValue, OpacityPreset,
-    ThemeMode,
+    AppConfig, AutostartStatus, CpuMetrics, InventoryState, MetricSnapshot, MetricValue,
+    OpacityPreset, ThemeMode,
 };
 use desktop_ui::test_support::{
     COMPACT_CARD_DEFAULT_HEIGHT_DIP, COMPACT_CARD_WIDTH_DIP, CompactScene, FALLBACK_INSET_DIP,
@@ -562,7 +562,12 @@ impl StateReadSlot<Option<MetricSnapshot>> for ReentrantNotifySlot {
         {
             handle.notify_snapshot();
         }
-        Some(sample_snapshot())
+        let mut snap = sample_snapshot();
+        snap.cpu = MetricValue::Available(CpuMetrics {
+            usage_percent: (count as f32) * 10.0,
+            frequency_ghz: MetricValue::Unsupported,
+        });
+        Some(snap)
     }
 }
 
