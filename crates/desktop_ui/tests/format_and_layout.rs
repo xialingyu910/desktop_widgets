@@ -11,7 +11,8 @@ use contracts::{
 };
 use desktop_ui::test_support::{
     COMPACT_CARD_WIDTH_DIP, CompactHitZone, CompactScene, HostBackend, HostController,
-    IoPillContent, IoPillKind, PixelRect, RingKind, UNAVAILABLE_DASH, WakeupMessage, WakeupPoster,
+    IoPillContent, IoPillKind, PixelRect, RenderError, RingKind, UNAVAILABLE_DASH, WakeupMessage,
+    WakeupPoster,
     WindowInfo, compute_compact_layout, dispatch_wakeup, format_frequency_ghz, format_memory_gb,
     format_percent, format_temperature_celsius, format_throughput_bytes_per_sec, format_vram_gb,
     run_host_with_backend, sanitize_percent_fraction, unavailable_reason,
@@ -585,12 +586,12 @@ impl HostBackend for RecordingBackend {
         Ok(())
     }
 
-    fn sync_window_size(&mut self, width_dip: f32, height_dip: f32) -> Result<(), UiError> {
+    fn sync_window_size(&mut self, width_dip: f32, height_dip: f32) -> Result<(), RenderError> {
         self.log.resizes.lock().unwrap().push((width_dip, height_dip));
         Ok(())
     }
 
-    fn render_frame(&mut self, scene: &CompactScene) -> Result<(), UiError> {
+    fn render_frame(&mut self, scene: &CompactScene) -> Result<(), RenderError> {
         self.log.scenes.lock().unwrap().push(scene.clone());
         Ok(())
     }

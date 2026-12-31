@@ -13,7 +13,7 @@ use contracts::{
 use desktop_ui::test_support::{
     COMPACT_CARD_DEFAULT_HEIGHT_DIP, COMPACT_CARD_WIDTH_DIP, CompactScene, EMBEDDED_ICON_SIZES,
     FALLBACK_INSET_DIP, HostBackend, HostController, MenuCommand, MenuEntry, MetricCategory,
-    MonitorDescriptor, PixelRect, RendererBackendKind, ResolvedTheme, TRAY_RETRY_COUNT,
+    MonitorDescriptor, PixelRect, RenderError, RendererBackendKind, ResolvedTheme, TRAY_RETRY_COUNT,
     TRAY_RETRY_INTERVAL_MS, ThemePalette, TrayNotice, TrayState, TrayTransition, WakeupMessage,
     WakeupPoster, WindowInfo, WorkAreaRect, build_icon_dib_resource, build_menu, dip_to_px,
     dispatch_end_session, dispatch_menu_command, dispatch_setting_change, dispatch_taskbar_created,
@@ -371,7 +371,7 @@ impl HostBackend for FakeBackend {
         self.monitors.clone()
     }
 
-    fn apply_window_placement(&mut self, rect: PixelRect, dpi: u32) -> Result<(), UiError> {
+    fn apply_window_placement(&mut self, rect: PixelRect, dpi: u32) -> Result<(), RenderError> {
         self.log
             .applied_placements
             .lock()
@@ -380,7 +380,7 @@ impl HostBackend for FakeBackend {
         Ok(())
     }
 
-    fn render_frame(&mut self, scene: &CompactScene) -> Result<(), UiError> {
+    fn render_frame(&mut self, scene: &CompactScene) -> Result<(), RenderError> {
         self.log.steps.lock().unwrap().push("render_frame");
         self.log.rendered_scenes.lock().unwrap().push(scene.clone());
         Ok(())

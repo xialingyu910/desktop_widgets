@@ -977,3 +977,192 @@ fn smoke_desktop_layer_controller_live_switch_and_win_d_recovery() {
         let _ = DestroyWindow(host_hwnd);
     }
 }
+
+#[test]
+#[ignore = "requires interactive Windows desktop session"]
+fn smoke_render_pause_wts_power_and_device_change_forwarding() {
+    use windows::Win32::System::SystemServices::GUID_CONSOLE_DISPLAY_STATE;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        PBT_APMRESUMEAUTOMATIC, PBT_APMSUSPEND, PBT_POWERSETTINGCHANGE, WM_DEVICECHANGE,
+        WM_POWERBROADCAST, WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
+    };
+
+    #[repr(C)]
+    struct ConsoleDisplaySetting {
+        power_setting: windows::core::GUID,
+        data_length: u32,
+        state: u32,
+    }
+
+    let snap_slot = CountingSlot::new(None);
+    let inv_slot = CountingSlot::new(InventoryState::Loading);
+    let emitted = Arc::new(Mutex::new(Vec::<UiEvent>::new()));
+
+    let snap_bg = Arc::clone(&snap_slot);
+    let emitted_cb = Arc::clone(&emitted);
+    let mut observed_host = HWND(std::ptr::null_mut());
+    let mut observed_compact = HWND(std::ptr::null_mut());
+    let mut worker: Option<thread::JoinHandle<()>> = None;
+
+    let result = DesktopUiHost::run_message_loop(
+        AppConfig::default(),
+        AutostartStatus::Disabled,
+        Arc::clone(&snap_slot) as Arc<dyn StateReadSlot<Option<MetricSnapshot>>>,
+        inv_slot,
+        |handle| {
+            unsafe {
+                observed_host = FindWindowW(w!("DesktopWidgetsHostWindow"), None)
+                    .expect("host window must exist");
+                observed_compact = FindWindowW(w!("DesktopWidgetsCompactWindow"), None)
+                    .expect("compact window must exist");
+            }
+
+            let host_raw = observed_host.0 as usize;
+            let h = handle.clone();
+            worker = Some(thread::spawn(move || {
+                struct ExitOnDrop(UiWakeupHandle);
+                impl Drop for ExitOnDrop {
+                    fn drop(&mut self) {
+                        self.0.request_exit();
+                    }
+                }
+                let _exit_guard = ExitOnDrop(h.clone());
+
+                let host_hwnd = HWND(host_raw as *mut std::ffi::c_void);
+                // Let any initial OS-delivered PBT_POWERSETTINGCHANGE (display on) settle first.
+                thread::sleep(Duration::from_millis(40));
+                let reads_before_pause = snap_bg.read_count();
+
+                // 1. Initial display-on notification produces zero events.
+                let display_on = ConsoleDisplaySetting {
+                    power_setting: GUID_CONSOLE_DISPLAY_STATE,
+                    data_length: 4,
+                    state: 1,
+                };
+                unsafe {
+                    let _ = SendMessageW(
+                        host_hwnd,
+                        WM_POWERBROADCAST,
+                        WPARAM(PBT_POWERSETTINGCHANGE as usize),
+                        LPARAM((&display_on as *const ConsoleDisplaySetting) as isize),
+                    );
+                }
+
+                // 2. Session lock enters Render Pause -> single PowerPauseChanged { paused: true }.
+                //    Overlapping suspend + display-off + duplicate lock emit zero extra events.
+                let display_off = ConsoleDisplaySetting {
+                    power_setting: GUID_CONSOLE_DISPLAY_STATE,
+                    data_length: 4,
+                    state: 0,
+                };
+                unsafe {
+                    let _ = SendMessageW(
+                        host_hwnd,
+                        WM_WTSSESSION_CHANGE,
+                        WPARAM(WTS_SESSION_LOCK as usize),
+                        LPARAM(0),
+                    );
+                    let _ = SendMessageW(
+                        host_hwnd,
+                        WM_WTSSESSION_CHANGE,
+                        WPARAM(WTS_SESSION_LOCK as usize),
+                        LPARAM(0),
+                    );
+                    let _ = SendMessageW(
+                        host_hwnd,
+                        WM_POWERBROADCAST,
+                        WPARAM(PBT_APMSUSPEND as usize),
+                        LPARAM(0),
+                    );
+                    let _ = SendMessageW(
+                        host_hwnd,
+                        WM_POWERBROADCAST,
+                        WPARAM(PBT_POWERSETTINGCHANGE as usize),
+                        LPARAM((&display_off as *const ConsoleDisplaySetting) as isize),
+                    );
+                }
+
+                // 3. Snapshot wakeup during Render Pause is ignored (slot not polled).
+                let mut updated = sample_snapshot();
+                updated.cpu = MetricValue::Available(CpuMetrics {
+                    usage_percent: 65.0,
+                    frequency_ghz: MetricValue::Unsupported,
+                });
+                snap_bg.set(Some(updated));
+                h.notify_snapshot();
+                thread::sleep(Duration::from_millis(60));
+                assert_eq!(
+                    snap_bg.read_count(),
+                    reads_before_pause,
+                    "snapshot wakeups must be ignored while Render Pause is active"
+                );
+
+                // 4. Three rapid WM_DEVICECHANGE messages forward verbatim with zero debouncing.
+                unsafe {
+                    for _ in 0..3 {
+                        let _ = SendMessageW(host_hwnd, WM_DEVICECHANGE, WPARAM(7), LPARAM(0));
+                    }
+                }
+
+                // 5. Partial unpauses stay paused; final unlock exits Render Pause, polls latest
+                //    snapshot once, and emits PowerPauseChanged { paused: false }.
+                unsafe {
+                    let _ = SendMessageW(
+                        host_hwnd,
+                        WM_POWERBROADCAST,
+                        WPARAM(PBT_APMRESUMEAUTOMATIC as usize),
+                        LPARAM(0),
+                    );
+                    let _ = SendMessageW(
+                        host_hwnd,
+                        WM_POWERBROADCAST,
+                        WPARAM(PBT_POWERSETTINGCHANGE as usize),
+                        LPARAM((&display_on as *const ConsoleDisplaySetting) as isize),
+                    );
+                    assert_eq!(snap_bg.read_count(), reads_before_pause);
+
+                    let _ = SendMessageW(
+                        host_hwnd,
+                        WM_WTSSESSION_CHANGE,
+                        WPARAM(WTS_SESSION_UNLOCK as usize),
+                        LPARAM(0),
+                    );
+                }
+                assert_eq!(
+                    snap_bg.read_count(),
+                    reads_before_pause + 1,
+                    "exiting Render Pause must poll latest snapshot and render once"
+                );
+
+                h.request_exit();
+            }));
+        },
+        move |ev| {
+            emitted_cb.lock().unwrap().push(ev);
+        },
+    );
+
+    if let Some(join) = worker {
+        join.join().expect("worker panicked");
+    }
+    assert!(
+        result.is_ok(),
+        "render pause / WTS / power / device change smoke failed: {result:?}"
+    );
+    assert_eq!(
+        *emitted.lock().unwrap(),
+        vec![
+            UiEvent::PowerPauseChanged { paused: true },
+            UiEvent::DeviceTopologyChanged,
+            UiEvent::DeviceTopologyChanged,
+            UiEvent::DeviceTopologyChanged,
+            UiEvent::PowerPauseChanged { paused: false },
+        ]
+    );
+
+    // Confirm WTS/power registrations and both HWNDs tore down cleanly.
+    unsafe {
+        assert!(!IsWindow(observed_compact).as_bool());
+        assert!(!IsWindow(observed_host).as_bool());
+    }
+}

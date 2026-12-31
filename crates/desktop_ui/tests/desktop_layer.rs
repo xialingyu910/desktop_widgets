@@ -12,7 +12,7 @@ use contracts::{
 use desktop_ui::test_support::{
     CompactScene, DesktopLayerState, DesktopShellTopology, DesktopZOrderCommand,
     ForegroundWindowKind, HostBackend, HostController, MenuCommand, MenuEntry, MenuLocalAction,
-    MenuOutcome, MenuState, PixelRect, REVEAL_HIGHLIGHT_TICK_MS, RevealHighlight,
+    MenuOutcome, MenuState, PixelRect, REVEAL_HIGHLIGHT_TICK_MS, RenderError, RevealHighlight,
     RevealHighlightTransition, ShellWindowSnapshot, WakeupMessage, WakeupPoster, WindowInfo,
     WindowPosChangingAction, apply_menu_command, build_menu, decide_window_pos_changing,
     dispatch_menu_command, dispatch_reveal_highlight_tick, dispatch_taskbar_created,
@@ -511,7 +511,7 @@ impl HostBackend for LayerFakeBackend {
         self.log.reveal_timer_stops.fetch_add(1, Ordering::SeqCst);
     }
 
-    fn render_frame(&mut self, scene: &CompactScene) -> Result<(), UiError> {
+    fn render_frame(&mut self, scene: &CompactScene) -> Result<(), RenderError> {
         self.log.rendered_scenes.lock().unwrap().push(scene.clone());
         Ok(())
     }

@@ -12,6 +12,32 @@ pub enum RendererBackendKind {
     Warp,
 }
 
+/// Failure returned by a single rendering or swap-chain resize operation.
+#[derive(Debug)]
+pub enum RenderError {
+    /// Recoverable Direct2D/DXGI device loss (`D2DERR_RECREATE_TARGET`,
+    /// `DXGI_ERROR_DEVICE_REMOVED`, `DXGI_ERROR_DEVICE_RESET`).
+    DeviceLost(String),
+    /// Non-recoverable rendering failure.
+    Fatal(UiError),
+}
+
+impl RenderError {
+    #[cfg(windows)]
+    pub(crate) fn into_ui_error(self) -> UiError {
+        match self {
+            Self::DeviceLost(msg) => UiError::RendererInitFailed(msg),
+            Self::Fatal(err) => err,
+        }
+    }
+}
+
+impl From<UiError> for RenderError {
+    fn from(err: UiError) -> Self {
+        Self::Fatal(err)
+    }
+}
+
 /// Pure render description for a single **Compact View** frame.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CompactScene {
@@ -126,8 +152,9 @@ pub(crate) mod win32 {
     };
     use windows::core::{Interface, PCWSTR, w};
 
-    use super::{CompactScene, RendererBackendKind, select_d3d_device_with_fallback};
+    use super::{CompactScene, RenderError, RendererBackendKind, select_d3d_device_with_fallback};
     use crate::UiError;
+    use crate::host_state::is_device_lost_hresult;
     use crate::compact_layout::{
         CARD_PAD_X_DIP, DipRect, IO_PILL_CORNER_RADIUS_DIP, IoPillContent, IoPillKind,
         IoPillLayout, RING_BOX_DIP, RING_SUB_LINE_GAP_DIP, RING_SUB_LINE_HEIGHT_DIP,
@@ -439,7 +466,8 @@ pub(crate) mod win32 {
             }
 
             let effective_dpi = dpi.max(96);
-            let target_bitmap = create_target_bitmap(&d2d_context, &swap_chain, effective_dpi)?;
+            let target_bitmap = create_target_bitmap(&d2d_context, &swap_chain, effective_dpi)
+                .map_err(RenderError::into_ui_error)?;
             // SAFETY: `target_bitmap` was just created from `swap_chain` on `d2d_context`.
             unsafe {
                 d2d_context.SetTarget(&target_bitmap);
@@ -481,7 +509,7 @@ pub(crate) mod win32 {
             width_px: u32,
             height_px: u32,
             dpi: u32,
-        ) -> Result<(), UiError> {
+        ) -> Result<(), RenderError> {
             let clamped_w = width_px.max(1);
             let clamped_h = height_px.max(1);
             let effective_dpi = dpi.max(96);
@@ -506,11 +534,7 @@ pub(crate) mod win32 {
                         DXGI_FORMAT_B8G8R8A8_UNORM,
                         DXGI_SWAP_CHAIN_FLAG(0),
                     )
-                    .map_err(|e| {
-                        UiError::RendererInitFailed(format!(
-                            "IDXGISwapChain1::ResizeBuffers failed: {e}"
-                        ))
-                    })?;
+                    .map_err(|e| classify_render_error("IDXGISwapChain1::ResizeBuffers", e))?;
             }
 
             let target_bitmap =
@@ -529,7 +553,7 @@ pub(crate) mod win32 {
             Ok(())
         }
 
-        pub(crate) fn render(&mut self, scene: &CompactScene) -> Result<(), UiError> {
+        pub(crate) fn render(&mut self, scene: &CompactScene) -> Result<(), RenderError> {
             let palette = ThemePalette::for_theme_and_opacity(scene.theme, scene.opacity);
 
             // SAFETY: All D2D1/DWrite/DXGI/DComp resources live on this UI thread and target bitmap is bound.
@@ -554,20 +578,18 @@ pub(crate) mod win32 {
                 }
                 self.draw_footer(scene, &palette);
 
-                self.d2d_context.EndDraw(None, None).map_err(|e| {
-                    UiError::RendererInitFailed(format!("ID2D1DeviceContext::EndDraw failed: {e}"))
-                })?;
+                self.d2d_context
+                    .EndDraw(None, None)
+                    .map_err(|e| classify_render_error("ID2D1DeviceContext::EndDraw", e))?;
 
                 self.swap_chain
                     .Present(0, DXGI_PRESENT(0))
                     .ok()
-                    .map_err(|e| {
-                        UiError::RendererInitFailed(format!("IDXGISwapChain1::Present failed: {e}"))
-                    })?;
+                    .map_err(|e| classify_render_error("IDXGISwapChain1::Present", e))?;
 
-                self.dcomp_device.Commit().map_err(|e| {
-                    UiError::RendererInitFailed(format!("IDCompositionDevice::Commit failed: {e}"))
-                })?;
+                self.dcomp_device
+                    .Commit()
+                    .map_err(|e| classify_render_error("IDCompositionDevice::Commit", e))?;
             }
 
             Ok(())
@@ -1111,15 +1133,23 @@ pub(crate) mod win32 {
         })
     }
 
+    fn classify_render_error(op: &str, err: windows::core::Error) -> RenderError {
+        let msg = format!("{op} failed: {err}");
+        if is_device_lost_hresult(err.code().0) {
+            RenderError::DeviceLost(msg)
+        } else {
+            RenderError::Fatal(UiError::RendererInitFailed(msg))
+        }
+    }
+
     fn create_target_bitmap(
         d2d_context: &ID2D1DeviceContext,
         swap_chain: &IDXGISwapChain1,
         dpi: u32,
-    ) -> Result<ID2D1Bitmap1, UiError> {
+    ) -> Result<ID2D1Bitmap1, RenderError> {
         // SAFETY: Backbuffer 0 is an IDXGISurface on our BGRA premultiplied swap chain.
-        let surface: IDXGISurface = unsafe { swap_chain.GetBuffer(0) }.map_err(|e| {
-            UiError::RendererInitFailed(format!("IDXGISwapChain1::GetBuffer(0) failed: {e}"))
-        })?;
+        let surface: IDXGISurface = unsafe { swap_chain.GetBuffer(0) }
+            .map_err(|e| classify_render_error("IDXGISwapChain1::GetBuffer(0)", e))?;
 
         let props = D2D1_BITMAP_PROPERTIES1 {
             pixelFormat: D2D1_PIXEL_FORMAT {
@@ -1133,8 +1163,7 @@ pub(crate) mod win32 {
         };
 
         // SAFETY: `surface` and `props` match the swap chain format and alpha mode.
-        unsafe { d2d_context.CreateBitmapFromDxgiSurface(&surface, Some(&props)) }.map_err(|e| {
-            UiError::RendererInitFailed(format!("CreateBitmapFromDxgiSurface failed: {e}"))
-        })
+        unsafe { d2d_context.CreateBitmapFromDxgiSurface(&surface, Some(&props)) }
+            .map_err(|e| classify_render_error("CreateBitmapFromDxgiSurface", e))
     }
 }

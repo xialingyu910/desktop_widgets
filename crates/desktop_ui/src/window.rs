@@ -124,26 +124,37 @@ pub(crate) mod win32 {
 
     use contracts::DisplayAnchor;
     use windows::Win32::Foundation::{
-        ERROR_CLASS_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT,
-        WPARAM,
+        ERROR_CLASS_ALREADY_EXISTS, GetLastError, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT,
+        RECT, WPARAM,
     };
     use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT, ScreenToClient};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::Power::{
+        HPOWERNOTIFY, POWERBROADCAST_SETTING, RegisterPowerSettingNotification,
+        UnregisterPowerSettingNotification,
+    };
+    use windows::Win32::System::RemoteDesktop::{
+        NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
+    };
+    use windows::Win32::System::SystemServices::GUID_CONSOLE_DISPLAY_STATE;
     use windows::Win32::UI::HiDpi::{
         DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_MENU};
     use windows::Win32::UI::WindowsAndMessaging::{
-        ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, DestroyWindow,
-        GWLP_USERDATA, GetCursorPos, GetWindowLongPtrW, GetWindowRect, HTCLIENT, IDC_ARROW,
-        IsWindow, KillTimer, LoadCursorW, MA_NOACTIVATE, MSGFLT_ALLOW, RegisterClassExW,
-        RegisterWindowMessageW, SC_KEYMENU, SC_MOUSEMENU, SW_HIDE, SW_SHOWNOACTIVATE,
-        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetTimer, SetWindowLongPtrW, SetWindowPos,
-        ShowWindow, WM_CONTEXTMENU, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION,
-        WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_LBUTTONUP, WM_MOUSEACTIVATE,
-        WM_MOVING, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCRBUTTONDOWN, WM_NCRBUTTONUP, WM_PAINT,
-        WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SYSCOMMAND, WM_TIMER, WM_WINDOWPOSCHANGING, WINDOWPOS,
-        WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP,
+        ChangeWindowMessageFilterEx, CreateWindowExW, DEVICE_NOTIFY_WINDOW_HANDLE, DefWindowProcW,
+        DestroyWindow, GWLP_USERDATA, GetCursorPos, GetWindowLongPtrW, GetWindowRect, HTCLIENT,
+        IDC_ARROW, IsWindow, KillTimer, LoadCursorW, MA_NOACTIVATE, MSGFLT_ALLOW,
+        PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, PBT_POWERSETTINGCHANGE,
+        RegisterClassExW, RegisterWindowMessageW, SC_KEYMENU, SC_MOUSEMENU, SW_HIDE,
+        SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetTimer, SetWindowLongPtrW,
+        SetWindowPos, ShowWindow, WM_CONTEXTMENU, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_DPICHANGED,
+        WM_ENDSESSION, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_LBUTTONUP,
+        WM_MOUSEACTIVATE, WM_MOVING, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCRBUTTONDOWN,
+        WM_NCRBUTTONUP, WM_PAINT, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SYSCOMMAND,
+        WM_TIMER, WM_WINDOWPOSCHANGING, WM_WTSSESSION_CHANGE, WINDOWPOS, WNDCLASSEXW,
+        WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP, WTS_SESSION_LOCK,
+        WTS_SESSION_UNLOCK,
     };
     use windows::core::{PCWSTR, w};
 
@@ -178,6 +189,10 @@ pub(crate) mod win32 {
         TaskbarCreated,
         Timer { timer_id: usize },
         EndSession { ending: bool },
+        SessionLockChanged { locked: bool },
+        PowerSuspendChanged { suspended: bool },
+        DisplayPowerChanged { off: bool },
+        DeviceChange,
     }
 
     /// Type-erased callback trampoline stored in `host_hwnd` and `compact_hwnd`'s `GWLP_USERDATA`
@@ -193,6 +208,8 @@ pub(crate) mod win32 {
         compact_hwnd: HWND,
         placement: PixelRect,
         dpi: u32,
+        wts_registered: bool,
+        power_notify: Option<HPOWERNOTIFY>,
     }
 
     impl HostWindows {
@@ -293,11 +310,39 @@ pub(crate) mod win32 {
                 };
             }
 
+            // Register session lock/unlock and console display power notifications on `host_hwnd`.
+            // SAFETY: `host_hwnd` is a valid top-level window on this UI thread.
+            let wts_registered =
+                match unsafe { WTSRegisterSessionNotification(host_hwnd, NOTIFY_FOR_THIS_SESSION) }
+                {
+                    Ok(()) => true,
+                    Err(e) => {
+                        log::warn!("WTSRegisterSessionNotification failed: {e}");
+                        false
+                    }
+                };
+            // SAFETY: `host_hwnd` is a valid window handle; `GUID_CONSOLE_DISPLAY_STATE` is a static GUID.
+            let power_notify = match unsafe {
+                RegisterPowerSettingNotification(
+                    HANDLE(host_hwnd.0),
+                    &GUID_CONSOLE_DISPLAY_STATE,
+                    DEVICE_NOTIFY_WINDOW_HANDLE,
+                )
+            } {
+                Ok(handle) => Some(handle),
+                Err(e) => {
+                    log::warn!("RegisterPowerSettingNotification(GUID_CONSOLE_DISPLAY_STATE) failed: {e}");
+                    None
+                }
+            };
+
             let windows = Self {
                 host_hwnd,
                 compact_hwnd,
                 placement: resolved.rect_px,
                 dpi: resolved.dpi,
+                wts_registered,
+                power_notify,
             };
             Ok((windows, monitors, resolved))
         }
@@ -431,6 +476,21 @@ pub(crate) mod win32 {
         }
 
         pub(crate) fn destroy(&mut self) {
+            if let Some(handle) = self.power_notify.take() {
+                // SAFETY: `handle` was returned by `RegisterPowerSettingNotification` for `host_hwnd`.
+                let _ = unsafe { UnregisterPowerSettingNotification(handle) };
+            }
+            if self.wts_registered {
+                self.wts_registered = false;
+                if !self.host_hwnd.0.is_null() {
+                    // SAFETY: Unregister WTS notification while `host_hwnd` is still valid.
+                    unsafe {
+                        if IsWindow(self.host_hwnd).as_bool() {
+                            let _ = WTSUnRegisterSessionNotification(self.host_hwnd);
+                        }
+                    }
+                }
+            }
             destroy_hwnd_if_valid(&mut self.compact_hwnd);
             destroy_hwnd_if_valid(&mut self.host_hwnd);
         }
@@ -663,6 +723,76 @@ pub(crate) mod win32 {
                     );
                 }
                 LRESULT(0)
+            }
+            WM_WTSSESSION_CHANGE => {
+                let locked = match wparam.0 as u32 {
+                    WTS_SESSION_LOCK => Some(true),
+                    WTS_SESSION_UNLOCK => Some(false),
+                    _ => None,
+                };
+                if let Some(locked) = locked {
+                    unsafe {
+                        let _ = dispatch_trampoline(
+                            hwnd,
+                            Win32WindowEvent::SessionLockChanged { locked },
+                        );
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_POWERBROADCAST => {
+                match wparam.0 as u32 {
+                    PBT_APMSUSPEND => unsafe {
+                        let _ = dispatch_trampoline(
+                            hwnd,
+                            Win32WindowEvent::PowerSuspendChanged { suspended: true },
+                        );
+                    },
+                    PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => unsafe {
+                        let _ = dispatch_trampoline(
+                            hwnd,
+                            Win32WindowEvent::PowerSuspendChanged { suspended: false },
+                        );
+                    },
+                    PBT_POWERSETTINGCHANGE => {
+                        let setting_ptr = lparam.0 as *const POWERBROADCAST_SETTING;
+                        if !setting_ptr.is_null() {
+                            // SAFETY: Windows passes a valid `POWERBROADCAST_SETTING` buffer in
+                            // `lparam` with `DataLength` trailing bytes starting at `Data`.
+                            let (guid, data_len) = unsafe {
+                                ((*setting_ptr).PowerSetting, (*setting_ptr).DataLength as usize)
+                            };
+                            if guid == GUID_CONSOLE_DISPLAY_STATE
+                                && data_len >= std::mem::size_of::<u32>()
+                            {
+                                // SAFETY: `DataLength >= size_of::<u32>()`; reading unaligned u32
+                                // avoids creating a slice past the `[u8; 1]` trailing array field.
+                                let raw_state = unsafe {
+                                    ptr::read_unaligned(
+                                        ptr::addr_of!((*setting_ptr).Data) as *const u32,
+                                    )
+                                };
+                                if let Some(off) = crate::host_state::display_state_is_off(raw_state)
+                                {
+                                    unsafe {
+                                        let _ = dispatch_trampoline(
+                                            hwnd,
+                                            Win32WindowEvent::DisplayPowerChanged { off },
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                LRESULT(1)
+            }
+            WM_DEVICECHANGE => {
+                unsafe {
+                    let _ = dispatch_trampoline(hwnd, Win32WindowEvent::DeviceChange);
+                }
+                LRESULT(1)
             }
             // SAFETY: Standard Win32 default window procedure fallback.
             _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },

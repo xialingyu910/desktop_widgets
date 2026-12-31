@@ -249,7 +249,9 @@ pub(crate) mod win32 {
         }
 
         pub fn render(&mut self, scene: &crate::renderer::CompactScene) -> Result<(), UiError> {
-            self.renderer.render(scene)
+            self.renderer
+                .render(scene)
+                .map_err(crate::renderer::RenderError::into_ui_error)
         }
 
         pub fn set_click_through(&mut self, enabled: bool) -> Result<bool, UiError> {

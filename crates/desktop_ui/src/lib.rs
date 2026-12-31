@@ -3,6 +3,7 @@ mod compact_layout;
 mod desktop_layer;
 mod format;
 mod host;
+mod host_state;
 mod icon;
 mod menu_model;
 mod placement;
@@ -53,11 +54,17 @@ pub mod test_support {
     };
     pub use crate::host::{
         CompactWindowHitTest, HostBackend, HostController, WakeupAction, WakeupMessage,
-        WakeupPoster, WindowInfo, dispatch_display_change, dispatch_dpi_changed,
-        dispatch_end_session, dispatch_enter_size_move, dispatch_exit_size_move,
-        dispatch_menu_command, dispatch_moving, dispatch_reveal_highlight_tick,
+        WakeupPoster, WindowInfo, dispatch_device_change, dispatch_display_change,
+        dispatch_display_power, dispatch_dpi_changed, dispatch_end_session,
+        dispatch_enter_size_move, dispatch_exit_size_move, dispatch_menu_command, dispatch_moving,
+        dispatch_power_suspend, dispatch_reveal_highlight_tick, dispatch_session_lock,
         dispatch_setting_change, dispatch_taskbar_created, dispatch_tray_left_click,
         dispatch_tray_retry_tick, dispatch_wakeup, run_host_with_backend,
+    };
+    pub use crate::host_state::{
+        D2DERR_RECREATE_TARGET_CODE, DXGI_ERROR_DEVICE_REMOVED_CODE,
+        DXGI_ERROR_DEVICE_RESET_CODE, DeviceRecoveryTracker, RenderPauseState,
+        display_state_is_off, is_device_lost_hresult,
     };
     pub use crate::icon::{
         EMBEDDED_ICON_SIZES, build_icon_dib_resource, select_embedded_icon_size,
@@ -71,7 +78,7 @@ pub mod test_support {
         resize_preserving_anchor, resolve_placement, snap_drag_rect,
     };
     pub use crate::renderer::{
-        CompactScene, RendererBackendKind, select_d3d_device_with_fallback,
+        CompactScene, RenderError, RendererBackendKind, select_d3d_device_with_fallback,
     };
     pub use crate::theme::{ResolvedTheme, Rgba, ThemePalette, resolve_theme};
     pub use crate::tray::{

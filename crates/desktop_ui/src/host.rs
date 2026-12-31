@@ -11,12 +11,13 @@ use crate::compact_layout::CompactHitZone;
 use crate::desktop_layer::{
     REVEAL_HIGHLIGHT_TICK_MS, RevealHighlight, RevealHighlightTransition,
 };
+use crate::host_state::{DeviceRecoveryTracker, RenderPauseState};
 use crate::menu_model::{MenuCommand, MenuLocalAction, MenuState, apply_menu_command};
 use crate::placement::{
     MonitorDescriptor, SnapResult, anchor_from_rect, resize_preserving_anchor, resolve_placement,
     snap_drag_rect,
 };
-use crate::renderer::CompactScene;
+use crate::renderer::{CompactScene, RenderError};
 use crate::theme::resolve_theme;
 use crate::tray::{
     TRAY_RETRY_COUNT, TRAY_RETRY_INTERVAL_MS, TrayNotice, TrayState, TrayTransition,
@@ -193,6 +194,8 @@ pub struct HostController {
     latest_snapshot: Option<MetricSnapshot>,
     latest_inventory: InventoryState,
     tray_state: TrayState,
+    render_pause: RenderPauseState,
+    device_recovery: DeviceRecoveryTracker,
     ready_notices: Vec<TrayNotice>,
     end_session_handled: bool,
     snapshot_slot: Arc<dyn StateReadSlot<Option<MetricSnapshot>>>,
@@ -248,6 +251,8 @@ impl HostController {
             latest_snapshot,
             latest_inventory,
             tray_state,
+            render_pause: RenderPauseState::new(),
+            device_recovery: DeviceRecoveryTracker::new(),
             ready_notices: Vec::new(),
             end_session_handled: false,
             snapshot_slot,
@@ -273,6 +278,10 @@ impl HostController {
     #[allow(dead_code)]
     pub fn compact_visible(&self) -> bool {
         self.compact_visible
+    }
+
+    pub fn is_render_paused(&self) -> bool {
+        self.render_pause.is_paused()
     }
 
     #[allow(dead_code)]
@@ -476,6 +485,9 @@ impl HostController {
             self.dirty_while_hidden = true;
             return false;
         }
+        if self.render_pause.is_paused() {
+            return false;
+        }
         self.rebuild_scene()
     }
 
@@ -486,6 +498,9 @@ impl HostController {
         self.config = config;
         if !self.compact_visible {
             self.dirty_while_hidden = true;
+            return false;
+        }
+        if self.render_pause.is_paused() {
             return false;
         }
         self.rebuild_scene()
@@ -561,6 +576,9 @@ impl HostController {
         match msg {
             WakeupMessage::Snapshot => {
                 self.shared.snapshot_dirty.swap(false, Ordering::AcqRel);
+                if self.render_pause.is_paused() {
+                    return WakeupAction::default();
+                }
                 let next_snapshot = self.snapshot_slot.read_latest();
                 if next_snapshot == self.latest_snapshot {
                     return WakeupAction::default();
@@ -606,7 +624,11 @@ impl HostController {
                     self.dirty_while_hidden = false;
                 }
                 let _ = self.reveal_highlight.start();
-                let redraw = self.rebuild_scene();
+                let redraw = if self.render_pause.is_paused() {
+                    false
+                } else {
+                    self.rebuild_scene()
+                };
                 WakeupAction {
                     redraw,
                     reveal: true,
@@ -626,6 +648,12 @@ impl HostController {
 pub trait HostBackend {
     fn init_windows(&mut self, config: &AppConfig) -> Result<WindowInfo, UiError>;
     fn init_renderer(&mut self, window: &WindowInfo) -> Result<(), UiError>;
+    /// Drops and recreates the Direct2D/DXGI/DirectComposition renderer on the existing window
+    /// after a recoverable device loss (`D2DERR_RECREATE_TARGET`, `DXGI_ERROR_DEVICE_REMOVED`,
+    /// `DXGI_ERROR_DEVICE_RESET`).
+    fn recreate_renderer(&mut self) -> Result<(), UiError> {
+        Ok(())
+    }
     fn init_tray(&mut self) -> Result<(), UiError> {
         Ok(())
     }
@@ -638,7 +666,7 @@ pub trait HostBackend {
     fn apply_window_layer(&mut self, _layer: WindowLayer) {}
     fn start_reveal_highlight_timer(&mut self, _interval_ms: u32) {}
     fn stop_reveal_highlight_timer(&mut self) {}
-    fn sync_window_size(&mut self, _width_dip: f32, _height_dip: f32) -> Result<(), UiError> {
+    fn sync_window_size(&mut self, _width_dip: f32, _height_dip: f32) -> Result<(), RenderError> {
         Ok(())
     }
     /// Refreshes and returns the active monitor topology.
@@ -652,10 +680,10 @@ pub trait HostBackend {
         self.enumerate_monitors()
     }
     /// Moves and resizes the **Compact View** window to `rect` and synchronizes swap-chain `dpi`.
-    fn apply_window_placement(&mut self, _rect: PixelRect, _dpi: u32) -> Result<(), UiError> {
+    fn apply_window_placement(&mut self, _rect: PixelRect, _dpi: u32) -> Result<(), RenderError> {
         Ok(())
     }
-    fn render_frame(&mut self, scene: &CompactScene) -> Result<(), UiError>;
+    fn render_frame(&mut self, scene: &CompactScene) -> Result<(), RenderError>;
     fn show_compact_no_activate(&mut self);
     fn hide_compact(&mut self) {}
     fn system_is_light_theme(&self) -> bool;
@@ -667,13 +695,70 @@ pub trait HostBackend {
     fn on_tray_presence_changed(&mut self, _present: bool) {}
     fn destroy_tray(&mut self) {}
     fn destroy_renderer(&mut self);
+    fn destroy_desktop_layer(&mut self) {}
     fn destroy_windows(&mut self);
+}
+
+fn run_with_device_recovery<B, F>(
+    backend: &mut B,
+    controller: &mut HostController,
+    mut op: F,
+) -> Result<(), UiError>
+where
+    B: HostBackend + ?Sized,
+    F: FnMut(&mut B, &mut HostController, bool) -> Result<(), RenderError>,
+{
+    match op(backend, controller, false) {
+        Ok(()) => {
+            controller.device_recovery.record_success();
+            return Ok(());
+        }
+        Err(RenderError::Fatal(err)) => return Err(err),
+        Err(RenderError::DeviceLost(reason)) => {
+            log::warn!("Direct2D/DXGI device lost ({reason}); starting silent recovery");
+        }
+    }
+
+    loop {
+        match backend.recreate_renderer() {
+            Ok(()) => match op(backend, controller, true) {
+                Ok(()) => {
+                    controller.device_recovery.record_success();
+                    log::info!("Direct2D/DXGI device recovered cleanly");
+                    return Ok(());
+                }
+                Err(RenderError::Fatal(err)) => return Err(err),
+                Err(RenderError::DeviceLost(reason)) => {
+                    let exhausted = controller.device_recovery.record_failure();
+                    log::warn!(
+                        "Direct2D/DXGI retry render lost device again ({reason}); consecutive failures = {}/{}",
+                        controller.device_recovery.consecutive_failures(),
+                        DeviceRecoveryTracker::MAX_CONSECUTIVE_FAILURES
+                    );
+                    if exhausted {
+                        return Err(UiError::DeviceLostExhausted);
+                    }
+                }
+            },
+            Err(recreate_err) => {
+                let exhausted = controller.device_recovery.record_failure();
+                log::warn!(
+                    "Direct2D/DXGI renderer recreate failed ({recreate_err}); consecutive failures = {}/{}",
+                    controller.device_recovery.consecutive_failures(),
+                    DeviceRecoveryTracker::MAX_CONSECUTIVE_FAILURES
+                );
+                if exhausted {
+                    return Err(UiError::DeviceLostExhausted);
+                }
+            }
+        }
+    }
 }
 
 fn sync_placement_for_scene_size<B: HostBackend + ?Sized>(
     backend: &mut B,
     controller: &mut HostController,
-) -> Result<(), UiError> {
+) -> Result<(), RenderError> {
     let width_dip = controller.scene().width_dip;
     let height_dip = controller.scene().height_dip;
     let expected_w = dip_to_px(width_dip, controller.current_dpi).max(1);
@@ -705,9 +790,11 @@ fn render_current_scene<B: HostBackend + ?Sized>(
     backend: &mut B,
     controller: &mut HostController,
 ) -> bool {
-    if let Err(err) = sync_placement_for_scene_size(backend, controller)
-        .and_then(|()| backend.render_frame(controller.scene()))
-    {
+    let result = run_with_device_recovery(backend, controller, |backend, controller, _recovered| {
+        sync_placement_for_scene_size(backend, controller)?;
+        backend.render_frame(controller.scene())
+    });
+    if let Err(err) = result {
         controller.set_fatal_error(err);
         return true;
     }
@@ -726,24 +813,26 @@ fn apply_resolved_placement<B: HostBackend + ?Sized>(
     let prev_dpi = controller.current_dpi;
     controller.set_placement_state(rect_px, dpi, is_fallback);
 
-    if let Err(err) = backend.apply_window_placement(rect_px, dpi) {
-        controller.set_fatal_error(err);
-        return true;
-    }
-
     let needs_redraw = force_redraw
         || prev_rect.width != rect_px.width
         || prev_rect.height != rect_px.height
         || prev_dpi != dpi;
-    if needs_redraw {
-        if controller.compact_visible {
-            if let Err(err) = backend.render_frame(controller.scene()) {
-                controller.set_fatal_error(err);
-                return true;
+
+    let result = run_with_device_recovery(backend, controller, |backend, controller, recovered| {
+        backend.apply_window_placement(rect_px, dpi)?;
+        if needs_redraw || recovered {
+            if !controller.compact_visible {
+                controller.dirty_while_hidden = true;
+            } else if !controller.is_render_paused() {
+                backend.render_frame(controller.scene())?;
             }
-        } else {
-            controller.dirty_while_hidden = true;
         }
+        Ok(())
+    });
+
+    if let Err(err) = result {
+        controller.set_fatal_error(err);
+        return true;
     }
     false
 }
@@ -789,7 +878,10 @@ fn apply_compact_visibility<B: HostBackend + ?Sized>(
         backend.hide_compact();
         return false;
     }
-    if controller.flush_dirty_scene_for_show() && render_current_scene(backend, controller) {
+    if !controller.is_render_paused()
+        && controller.flush_dirty_scene_for_show()
+        && render_current_scene(backend, controller)
+    {
         return true;
     }
     backend.show_compact_no_activate();
@@ -855,7 +947,7 @@ pub fn dispatch_reveal_highlight_tick<B: HostBackend + ?Sized>(
     if transition.stop_timer {
         backend.stop_reveal_highlight_timer();
     }
-    if !transition.alpha_changed || !controller.compact_visible() {
+    if !transition.alpha_changed || !controller.compact_visible() || controller.is_render_paused() {
         return false;
     }
     if controller.rebuild_scene() {
@@ -1091,6 +1183,77 @@ pub fn dispatch_end_session<B: HostBackend + ?Sized>(
     true
 }
 
+fn apply_pause_transition<B: HostBackend + ?Sized>(
+    backend: &mut B,
+    controller: &mut HostController,
+    transition: Option<bool>,
+) -> bool {
+    let Some(paused) = transition else {
+        return false;
+    };
+    controller.emit_event(UiEvent::PowerPauseChanged { paused });
+    if paused {
+        return false;
+    }
+
+    // Exiting Render Pause: clear snapshot dirty flag before reading the latest snapshot so
+    // concurrent updates cannot be missed, rebuild scene, and render once if visible.
+    controller
+        .shared
+        .snapshot_dirty
+        .swap(false, Ordering::AcqRel);
+    controller.latest_snapshot = controller.snapshot_slot.read_latest();
+
+    if controller.compact_visible {
+        let _ = controller.rebuild_scene();
+        controller.dirty_while_hidden = false;
+        render_current_scene(backend, controller)
+    } else {
+        controller.dirty_while_hidden = true;
+        false
+    }
+}
+
+/// Handles `WM_WTSSESSION_CHANGE` (`WTS_SESSION_LOCK` / `WTS_SESSION_UNLOCK`).
+///
+/// Emits `UiEvent::PowerPauseChanged` only when combined **Render Pause** flips; when leaving
+/// **Render Pause**, polls the latest snapshot and renders once (unless user-hidden).
+pub fn dispatch_session_lock<B: HostBackend + ?Sized>(
+    backend: &mut B,
+    controller: &mut HostController,
+    locked: bool,
+) -> bool {
+    let transition = controller.render_pause.set_session_locked(locked);
+    apply_pause_transition(backend, controller, transition)
+}
+
+/// Handles `WM_POWERBROADCAST` system suspend/resume (`PBT_APMSUSPEND` /
+/// `PBT_APMRESUMEAUTOMATIC` / `PBT_APMRESUMESUSPEND`).
+pub fn dispatch_power_suspend<B: HostBackend + ?Sized>(
+    backend: &mut B,
+    controller: &mut HostController,
+    suspended: bool,
+) -> bool {
+    let transition = controller.render_pause.set_system_suspended(suspended);
+    apply_pause_transition(backend, controller, transition)
+}
+
+/// Handles `WM_POWERBROADCAST` (`PBT_POWERSETTINGCHANGE` for `GUID_CONSOLE_DISPLAY_STATE`).
+pub fn dispatch_display_power<B: HostBackend + ?Sized>(
+    backend: &mut B,
+    controller: &mut HostController,
+    off: bool,
+) -> bool {
+    let transition = controller.render_pause.set_display_off(off);
+    apply_pause_transition(backend, controller, transition)
+}
+
+/// Handles `WM_DEVICECHANGE`, forwarding every event verbatim as
+/// `UiEvent::DeviceTopologyChanged` with zero UI-side debouncing.
+pub fn dispatch_device_change(controller: &mut HostController) {
+    controller.emit_event(UiEvent::DeviceTopologyChanged);
+}
+
 /// Runs the full `DesktopUiHost` lifecycle against a [`HostBackend`].
 ///
 /// Guarantees:
@@ -1113,12 +1276,14 @@ pub fn run_host_with_backend<B: HostBackend>(
     let window_info = backend.init_windows(&initial_config)?;
 
     if let Err(err) = backend.init_renderer(&window_info) {
+        backend.destroy_desktop_layer();
         backend.destroy_windows();
         return Err(err);
     }
 
     if let Err(err) = backend.init_tray() {
         backend.destroy_renderer();
+        backend.destroy_desktop_layer();
         backend.destroy_windows();
         return Err(err);
     }
@@ -1143,18 +1308,20 @@ pub fn run_host_with_backend<B: HostBackend>(
             (controller.scene().width_dip, controller.scene().height_dip),
         );
         controller.set_placement_state(resolved.rect_px, resolved.dpi, resolved.is_fallback);
-        backend
-            .apply_window_placement(resolved.rect_px, resolved.dpi)
-            .and_then(|()| backend.render_frame(controller.scene()))
+        run_with_device_recovery(&mut backend, &mut controller, |backend, controller, _| {
+            backend.apply_window_placement(resolved.rect_px, resolved.dpi)?;
+            backend.render_frame(controller.scene())
+        })
     } else {
         controller.set_placement_state(
             window_info.placement,
             window_info.dpi,
             controller.config().display_anchor.is_none(),
         );
-        backend
-            .sync_window_size(controller.scene().width_dip, controller.scene().height_dip)
-            .and_then(|()| backend.render_frame(controller.scene()))
+        run_with_device_recovery(&mut backend, &mut controller, |backend, controller, _| {
+            backend.sync_window_size(controller.scene().width_dip, controller.scene().height_dip)?;
+            backend.render_frame(controller.scene())
+        })
     };
 
     if let Err(err) = initial_render_result {
@@ -1162,6 +1329,7 @@ pub fn run_host_with_backend<B: HostBackend>(
         controller.on_exit();
         backend.destroy_tray();
         backend.destroy_renderer();
+        backend.destroy_desktop_layer();
         backend.destroy_windows();
         return Err(err);
     }
@@ -1178,6 +1346,7 @@ pub fn run_host_with_backend<B: HostBackend>(
     controller.on_exit();
     backend.destroy_tray();
     backend.destroy_renderer();
+    backend.destroy_desktop_layer();
     backend.destroy_windows();
 
     match controller.take_fatal_error() {
@@ -1227,17 +1396,19 @@ mod win32 {
 
     use super::{
         CompactWindowHitTest, HostBackend, HostController, WakeupMessage, WakeupPoster, WindowInfo,
-        dispatch_display_change, dispatch_dpi_changed, dispatch_end_session,
-        dispatch_enter_size_move, dispatch_exit_size_move, dispatch_menu_command, dispatch_moving,
-        dispatch_reveal_highlight_tick, dispatch_setting_change, dispatch_taskbar_created,
-        dispatch_tray_left_click, dispatch_tray_retry_tick, dispatch_wakeup,
+        dispatch_device_change, dispatch_display_change, dispatch_display_power,
+        dispatch_dpi_changed, dispatch_end_session, dispatch_enter_size_move,
+        dispatch_exit_size_move, dispatch_menu_command, dispatch_moving, dispatch_power_suspend,
+        dispatch_reveal_highlight_tick, dispatch_session_lock, dispatch_setting_change,
+        dispatch_taskbar_created, dispatch_tray_left_click, dispatch_tray_retry_tick,
+        dispatch_wakeup,
     };
     use crate::UiError;
     use crate::compact_layout::compute_compact_layout;
     use crate::desktop_layer::win32::DesktopLayerController;
     use crate::menu_model::build_menu;
     use crate::placement::MonitorDescriptor;
-    use crate::renderer::CompactScene;
+    use crate::renderer::{CompactScene, RenderError};
     use crate::renderer::win32::DCompRenderer;
     use crate::theme::query_system_apps_use_light_theme;
     use crate::tray::win32::{Win32Tray, show_popup_menu};
@@ -1630,6 +1801,60 @@ mod win32 {
                 }
                 None
             }
+            Win32WindowEvent::SessionLockChanged { locked } => {
+                let should_quit = match state.ctx.try_borrow_mut() {
+                    Ok(mut guard) => {
+                        let LoopContext {
+                            backend,
+                            controller,
+                        } = &mut *guard;
+                        dispatch_session_lock(*backend, controller, locked)
+                    }
+                    Err(_) => false,
+                };
+                if should_quit {
+                    signal_quit(state.menu_open.get());
+                }
+                None
+            }
+            Win32WindowEvent::PowerSuspendChanged { suspended } => {
+                let should_quit = match state.ctx.try_borrow_mut() {
+                    Ok(mut guard) => {
+                        let LoopContext {
+                            backend,
+                            controller,
+                        } = &mut *guard;
+                        dispatch_power_suspend(*backend, controller, suspended)
+                    }
+                    Err(_) => false,
+                };
+                if should_quit {
+                    signal_quit(state.menu_open.get());
+                }
+                None
+            }
+            Win32WindowEvent::DisplayPowerChanged { off } => {
+                let should_quit = match state.ctx.try_borrow_mut() {
+                    Ok(mut guard) => {
+                        let LoopContext {
+                            backend,
+                            controller,
+                        } = &mut *guard;
+                        dispatch_display_power(*backend, controller, off)
+                    }
+                    Err(_) => false,
+                };
+                if should_quit {
+                    signal_quit(state.menu_open.get());
+                }
+                None
+            }
+            Win32WindowEvent::DeviceChange => {
+                if let Ok(mut guard) = state.ctx.try_borrow_mut() {
+                    dispatch_device_change(guard.controller);
+                }
+                None
+            }
         }
     }
 
@@ -1709,6 +1934,24 @@ mod win32 {
             Ok(())
         }
 
+        fn recreate_renderer(&mut self) -> Result<(), UiError> {
+            // Drop the previous DCompRenderer FIRST so its IDCompositionTarget detaches cleanly
+            // from `compact_hwnd` before creating a fresh target and D3D11/D2D1/DXGI stack.
+            self.renderer = None;
+            let windows = self.windows.as_ref().ok_or_else(|| {
+                UiError::RendererInitFailed("compact window missing during renderer recreate".into())
+            })?;
+            let placement = windows.placement();
+            let renderer = DCompRenderer::new(
+                windows.compact_hwnd(),
+                placement.width.max(1) as u32,
+                placement.height.max(1) as u32,
+                windows.dpi(),
+            )?;
+            self.renderer = Some(renderer);
+            Ok(())
+        }
+
         fn init_tray(&mut self) -> Result<(), UiError> {
             let (host_hwnd, dpi) = self
                 .windows
@@ -1783,7 +2026,7 @@ mod win32 {
             }
         }
 
-        fn sync_window_size(&mut self, width_dip: f32, height_dip: f32) -> Result<(), UiError> {
+        fn sync_window_size(&mut self, width_dip: f32, height_dip: f32) -> Result<(), RenderError> {
             let Some(windows) = self.windows.as_mut() else {
                 return Ok(());
             };
@@ -1807,7 +2050,7 @@ mod win32 {
             }
         }
 
-        fn apply_window_placement(&mut self, rect: PixelRect, dpi: u32) -> Result<(), UiError> {
+        fn apply_window_placement(&mut self, rect: PixelRect, dpi: u32) -> Result<(), RenderError> {
             let Some(windows) = self.windows.as_mut() else {
                 return Ok(());
             };
@@ -1818,9 +2061,11 @@ mod win32 {
             Ok(())
         }
 
-        fn render_frame(&mut self, scene: &CompactScene) -> Result<(), UiError> {
+        fn render_frame(&mut self, scene: &CompactScene) -> Result<(), RenderError> {
             let renderer = self.renderer.as_mut().ok_or_else(|| {
-                UiError::RendererInitFailed("renderer unavailable during render_frame".into())
+                RenderError::Fatal(UiError::RendererInitFailed(
+                    "renderer unavailable during render_frame".into(),
+                ))
             })?;
             renderer.render(scene)
         }
@@ -1899,6 +2144,10 @@ mod win32 {
 
         fn destroy_renderer(&mut self) {
             self.renderer = None;
+        }
+
+        fn destroy_desktop_layer(&mut self) {
+            self.desktop_layer = None;
         }
 
         fn destroy_windows(&mut self) {

@@ -11,7 +11,7 @@ use contracts::{
 use desktop_ui::test_support::{
     COMPACT_CARD_WIDTH_DIP, CompactScene, CompactWindowHitTest, HostBackend, HostController,
     MenuCommand, MenuEntry, MenuLocalAction, MenuOutcome, MenuState, MonitorDescriptor, PixelRect,
-    SNAP_THRESHOLD_DIP, WakeupMessage, WakeupPoster, WindowInfo, anchor_from_rect,
+    RenderError, SNAP_THRESHOLD_DIP, WakeupMessage, WakeupPoster, WindowInfo, anchor_from_rect,
     apply_menu_command, build_menu, dispatch_display_change, dispatch_dpi_changed,
     dispatch_enter_size_move, dispatch_exit_size_move, dispatch_menu_command, dispatch_moving,
     dispatch_wakeup, resize_preserving_anchor, resolve_placement, run_host_with_backend,
@@ -651,12 +651,12 @@ impl HostBackend for PlacementFakeBackend {
         self.monitors.lock().unwrap().clone()
     }
 
-    fn apply_window_placement(&mut self, rect: PixelRect, dpi: u32) -> Result<(), UiError> {
+    fn apply_window_placement(&mut self, rect: PixelRect, dpi: u32) -> Result<(), RenderError> {
         self.applied_placements.lock().unwrap().push((rect, dpi));
         Ok(())
     }
 
-    fn render_frame(&mut self, _scene: &CompactScene) -> Result<(), UiError> {
+    fn render_frame(&mut self, _scene: &CompactScene) -> Result<(), RenderError> {
         *self.render_count.lock().unwrap() += 1;
         Ok(())
     }
