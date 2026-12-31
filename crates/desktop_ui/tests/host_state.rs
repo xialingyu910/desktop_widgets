@@ -143,8 +143,8 @@ use std::thread;
 use std::time::Duration;
 
 use contracts::{
-    AppConfig, AutostartStatus, CpuMetrics, InventoryState, MetricSnapshot, MetricValue,
-    ThemeMode, UiEvent,
+    AppConfig, AutostartStatus, CpuMetrics, InventoryState, MetricSnapshot, MetricValue, ThemeMode,
+    UiEvent,
 };
 use desktop_ui::test_support::{
     CompactScene, HostBackend, HostController, MenuCommand, MonitorDescriptor, PixelRect,
@@ -221,10 +221,7 @@ enum ScriptStep {
     SettingChange,
     RevealHighlightTick,
     MenuCommand(MenuCommand),
-    DpiChanged {
-        new_dpi: u32,
-        suggested: PixelRect,
-    },
+    DpiChanged { new_dpi: u32, suggested: PixelRect },
     DisplayChange,
     Barrier(mpsc::Sender<()>),
 }
@@ -339,7 +336,11 @@ impl HostBackend for FaultBackend {
     }
 
     fn apply_window_placement(&mut self, _rect: PixelRect, _dpi: u32) -> Result<(), RenderError> {
-        self.log.steps.lock().unwrap().push("apply_window_placement");
+        self.log
+            .steps
+            .lock()
+            .unwrap()
+            .push("apply_window_placement");
         match self.placement_outcomes.lock().unwrap().pop_front() {
             Some(res) => res,
             None => Ok(()),
@@ -399,7 +400,9 @@ impl HostBackend for FaultBackend {
                         ScriptStep::RevealHighlightTick => {
                             dispatch_reveal_highlight_tick(self, controller)
                         }
-                        ScriptStep::MenuCommand(cmd) => dispatch_menu_command(self, controller, cmd),
+                        ScriptStep::MenuCommand(cmd) => {
+                            dispatch_menu_command(self, controller, cmd)
+                        }
                         ScriptStep::DpiChanged { new_dpi, suggested } => {
                             dispatch_dpi_changed(self, controller, new_dpi, suggested)
                         }
@@ -582,8 +585,10 @@ fn exiting_render_pause_while_user_hidden_defers_render_until_shown() {
             let h = handle.clone();
             worker = Some(thread::spawn(move || {
                 // User hides Compact View via tray toggle.
-                tx.send(ScriptStep::MenuCommand(MenuCommand::ToggleCompactVisibility))
-                    .unwrap();
+                tx.send(ScriptStep::MenuCommand(
+                    MenuCommand::ToggleCompactVisibility,
+                ))
+                .unwrap();
                 // Enter Render Pause, update snapshot, exit Render Pause while still hidden.
                 tx.send(ScriptStep::DisplayPower(true)).unwrap();
                 snap_bg.set(Some(snapshot_with_cpu(55.0)));
@@ -598,8 +603,10 @@ fn exiting_render_pause_while_user_hidden_defers_render_until_shown() {
                 );
 
                 // User shows Compact View again -> renders the fresh 55% scene once.
-                tx.send(ScriptStep::MenuCommand(MenuCommand::ToggleCompactVisibility))
-                    .unwrap();
+                tx.send(ScriptStep::MenuCommand(
+                    MenuCommand::ToggleCompactVisibility,
+                ))
+                .unwrap();
                 sync_barrier(&tx);
 
                 let scenes = log_bg.rendered_scenes.lock().unwrap();
@@ -714,7 +721,14 @@ fn transient_device_lost_recovers_and_resets_consecutive_failure_counter() {
 
                 assert_eq!(log_bg.recreate_attempts.load(Ordering::SeqCst), 3);
                 assert_eq!(
-                    log_bg.rendered_scenes.lock().unwrap().last().unwrap().layout.rings[0]
+                    log_bg
+                        .rendered_scenes
+                        .lock()
+                        .unwrap()
+                        .last()
+                        .unwrap()
+                        .layout
+                        .rings[0]
                         .primary_text,
                     "31%"
                 );
@@ -740,7 +754,14 @@ fn transient_device_lost_recovers_and_resets_consecutive_failure_counter() {
 
                 assert_eq!(log_bg.recreate_attempts.load(Ordering::SeqCst), 6);
                 assert_eq!(
-                    log_bg.rendered_scenes.lock().unwrap().last().unwrap().layout.rings[0]
+                    log_bg
+                        .rendered_scenes
+                        .lock()
+                        .unwrap()
+                        .last()
+                        .unwrap()
+                        .layout
+                        .rings[0]
                         .primary_text,
                     "64%"
                 );
@@ -974,12 +995,9 @@ fn non_device_lost_fatal_render_error_exits_without_retrying_recreate() {
         |handle| {
             let h = handle.clone();
             worker = Some(thread::spawn(move || {
-                render_q
-                    .lock()
-                    .unwrap()
-                    .push_back(Err(RenderError::Fatal(UiError::RendererInitFailed(
-                        "unexpected fatal error".into(),
-                    ))));
+                render_q.lock().unwrap().push_back(Err(RenderError::Fatal(
+                    UiError::RendererInitFailed("unexpected fatal error".into()),
+                )));
                 snap_bg.set(Some(snapshot_with_cpu(12.0)));
                 h.notify_snapshot();
             }));
@@ -1074,7 +1092,10 @@ fn shared_gpu_stack_creates_shared_before_window_and_drops_window_before_shared(
         .expect("init with WARP fallback should succeed");
 
     assert!(stack.is_initialized());
-    assert_eq!(stack.shared().unwrap().backend_kind, RendererBackendKind::Warp);
+    assert_eq!(
+        stack.shared().unwrap().backend_kind,
+        RendererBackendKind::Warp
+    );
     let (shared, window) = stack.parts_mut().expect("parts_mut should be Some");
     assert_eq!(shared.generation, 1);
     assert_eq!(window.generation, 1);
@@ -1207,7 +1228,10 @@ fn shared_gpu_stack_recreate_tears_down_old_stack_then_rebuilds_shared_before_wi
     };
 
     stack
-        .init(make_shared(1, Arc::clone(&events)), make_window(Arc::clone(&events)))
+        .init(
+            make_shared(1, Arc::clone(&events)),
+            make_window(Arc::clone(&events)),
+        )
         .unwrap();
 
     // Recreate generation 1 -> generation 2: old window must drop, flush runs, old shared drops,
@@ -1459,12 +1483,9 @@ fn host_recovery_with_shared_gpu_stack_rebuilds_shared_before_window_and_exhaust
             let h = handle.clone();
             worker = Some(thread::spawn(move || {
                 // Burst 1: DeviceLost -> 1 shared rebuild failure -> 2nd succeeds & renders gen 3.
-                rf_bg
-                    .lock()
-                    .unwrap()
-                    .push_back(Err(RenderError::DeviceLost(
-                        "D2DERR_RECREATE_TARGET".into(),
-                    )));
+                rf_bg.lock().unwrap().push_back(Err(RenderError::DeviceLost(
+                    "D2DERR_RECREATE_TARGET".into(),
+                )));
                 sf_bg
                     .lock()
                     .unwrap()
@@ -1475,12 +1496,9 @@ fn host_recovery_with_shared_gpu_stack_rebuilds_shared_before_window_and_exhaust
                 sync_barrier(&tx);
 
                 // Burst 2: DeviceLost -> 3 consecutive shared rebuild failures -> DeviceLostExhausted.
-                rf_bg
-                    .lock()
-                    .unwrap()
-                    .push_back(Err(RenderError::DeviceLost(
-                        "DXGI_ERROR_DEVICE_REMOVED".into(),
-                    )));
+                rf_bg.lock().unwrap().push_back(Err(RenderError::DeviceLost(
+                    "DXGI_ERROR_DEVICE_REMOVED".into(),
+                )));
                 {
                     let mut sf = sf_bg.lock().unwrap();
                     sf.push_back(Err(UiError::RendererInitFailed("fail 1".into())));

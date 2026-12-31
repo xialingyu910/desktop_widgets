@@ -171,15 +171,8 @@ mod win_registry {
         let subkey_w = encode_wide(subkey, "registry subkey")?;
         let mut hkey: HKEY = ptr::null_mut();
         // SAFETY: `subkey_w` is NUL-terminated UTF-16 and `hkey` is a valid out-pointer.
-        let status = unsafe {
-            RegOpenKeyExW(
-                HKEY_CURRENT_USER,
-                subkey_w.as_ptr(),
-                0,
-                access,
-                &mut hkey,
-            )
-        };
+        let status =
+            unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey_w.as_ptr(), 0, access, &mut hkey) };
         match status {
             ERROR_SUCCESS => Ok(Some(RegKeyGuard(hkey))),
             ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => Ok(None),
@@ -308,7 +301,10 @@ mod win_registry {
             return Ok(None);
         };
         let (chunks, _) = raw.as_chunks::<2>();
-        let units: Vec<u16> = chunks.iter().map(|&pair| u16::from_ne_bytes(pair)).collect();
+        let units: Vec<u16> = chunks
+            .iter()
+            .map(|&pair| u16::from_ne_bytes(pair))
+            .collect();
         let end = units.iter().position(|&c| c == 0).unwrap_or(units.len());
         Ok(Some(String::from_utf16_lossy(&units[..end])))
     }
@@ -380,7 +376,8 @@ mod win_registry {
             bytes.as_ptr()
         };
         // SAFETY: `name_w` is NUL-terminated UTF-16 and `data_ptr` is valid for `byte_len` bytes.
-        let status = unsafe { RegSetValueExW(key.0, name_w.as_ptr(), 0, REG_BINARY, data_ptr, byte_len) };
+        let status =
+            unsafe { RegSetValueExW(key.0, name_w.as_ptr(), 0, REG_BINARY, data_ptr, byte_len) };
         if status != ERROR_SUCCESS {
             return Err(ConfigError::Registry(format!(
                 "RegSetValueExW(HKCU\\{subkey}\\{value_name}) failed with Win32 error {status}"
@@ -519,12 +516,7 @@ fn resolve_roaming_app_data_dir() -> Result<PathBuf, ConfigError> {
     // SAFETY: `FOLDERID_RoamingAppData` is a valid static KNOWNFOLDERID and `raw_path`
     // is a valid out-pointer; Windows allocates the returned buffer via CoTaskMemAlloc.
     let hr = unsafe {
-        SHGetKnownFolderPath(
-            &FOLDERID_RoamingAppData,
-            0,
-            ptr::null_mut(),
-            &mut raw_path,
-        )
+        SHGetKnownFolderPath(&FOLDERID_RoamingAppData, 0, ptr::null_mut(), &mut raw_path)
     };
     if hr < 0 {
         // SAFETY: `CoTaskMemFree` is safe to call with null or a COM-allocated pointer.
@@ -557,9 +549,11 @@ fn resolve_roaming_app_data_dir() -> Result<PathBuf, ConfigError> {
 
 #[cfg(not(windows))]
 fn resolve_roaming_app_data_dir() -> Result<PathBuf, ConfigError> {
-    std::env::var_os("APPDATA").map(PathBuf::from).ok_or_else(|| {
-        ConfigError::Io("APPDATA environment variable is not set on non-Windows host".into())
-    })
+    std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .ok_or_else(|| {
+            ConfigError::Io("APPDATA environment variable is not set on non-Windows host".into())
+        })
 }
 
 #[cfg(feature = "test-support")]

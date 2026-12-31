@@ -295,7 +295,10 @@ fn smoke_renders_live_metrics_and_resizes_swap_chain() {
     if let Some(join) = worker {
         join.join().expect("worker panicked");
     }
-    assert!(result.is_ok(), "live metric render smoke failed: {result:?}");
+    assert!(
+        result.is_ok(),
+        "live metric render smoke failed: {result:?}"
+    );
 }
 
 #[test]
@@ -493,7 +496,10 @@ fn smoke_nchittest_lock_syscommand_suppression_and_display_change() {
 
                     if locked {
                         assert_eq!(body_ht, HTCLIENT, "locked card body must return HTCLIENT");
-                        assert_eq!(detail_ht, HTCLIENT, "locked detail button must return HTCLIENT");
+                        assert_eq!(
+                            detail_ht, HTCLIENT,
+                            "locked detail button must return HTCLIENT"
+                        );
                     } else {
                         assert_eq!(
                             body_ht, HTCAPTION,
@@ -1252,8 +1258,7 @@ fn smoke_click_through_startup_and_reveal_invariance() {
 
                     let mut rect = RECT::default();
                     unsafe {
-                        GetWindowRect(compact_hwnd, &mut rect)
-                            .expect("GetWindowRect must succeed");
+                        GetWindowRect(compact_hwnd, &mut rect).expect("GetWindowRect must succeed");
                     }
                     let center = POINT {
                         x: (rect.left + rect.right) / 2,
@@ -1348,7 +1353,6 @@ fn smoke_click_through_startup_and_reveal_invariance() {
         }
     }
 }
-
 
 fn pack_lparam_point(x: i32, y: i32) -> LPARAM {
     let lo = (x as i16 as u16) as usize;
@@ -1494,25 +1498,57 @@ fn smoke_detail_view_styles_centering_single_instance_independence_and_exit_clea
                         let ex_style = GetWindowLongPtrW(detail_hwnd, GWL_EXSTYLE) as u32;
 
                         assert_ne!(style & WS_POPUP.0, 0, "Detail View must use WS_POPUP");
-                        assert_eq!(style & WS_THICKFRAME.0, 0, "Detail View must not be resizable");
-                        assert_eq!(style & WS_MINIMIZEBOX.0, 0, "Detail View must not have minimize box");
-                        assert_eq!(style & WS_MAXIMIZEBOX.0, 0, "Detail View must not have maximize box");
-                        assert_eq!(style & WS_CAPTION.0, 0, "Detail View must be self-drawn without WS_CAPTION");
+                        assert_eq!(
+                            style & WS_THICKFRAME.0,
+                            0,
+                            "Detail View must not be resizable"
+                        );
+                        assert_eq!(
+                            style & WS_MINIMIZEBOX.0,
+                            0,
+                            "Detail View must not have minimize box"
+                        );
+                        assert_eq!(
+                            style & WS_MAXIMIZEBOX.0,
+                            0,
+                            "Detail View must not have maximize box"
+                        );
+                        assert_eq!(
+                            style & WS_CAPTION.0,
+                            0,
+                            "Detail View must be self-drawn without WS_CAPTION"
+                        );
 
-                        assert_ne!(ex_style & WS_EX_APPWINDOW.0, 0, "Detail View must have WS_EX_APPWINDOW");
+                        assert_ne!(
+                            ex_style & WS_EX_APPWINDOW.0,
+                            0,
+                            "Detail View must have WS_EX_APPWINDOW"
+                        );
                         assert_ne!(
                             ex_style & WS_EX_NOREDIRECTIONBITMAP.0,
                             0,
                             "Detail View must have WS_EX_NOREDIRECTIONBITMAP"
                         );
-                        assert_eq!(ex_style & WS_EX_TOOLWINDOW.0, 0, "Detail View must not be WS_EX_TOOLWINDOW");
-                        assert_eq!(ex_style & WS_EX_NOACTIVATE.0, 0, "Detail View must be focusable");
+                        assert_eq!(
+                            ex_style & WS_EX_TOOLWINDOW.0,
+                            0,
+                            "Detail View must not be WS_EX_TOOLWINDOW"
+                        );
+                        assert_eq!(
+                            ex_style & WS_EX_NOACTIVATE.0,
+                            0,
+                            "Detail View must be focusable"
+                        );
                         assert_eq!(
                             ex_style & (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0),
                             0,
                             "Compact View Click-Through must never affect Detail View"
                         );
-                        assert_eq!(ex_style & WS_EX_TOPMOST.0, 0, "Detail View must not be topmost");
+                        assert_eq!(
+                            ex_style & WS_EX_TOPMOST.0,
+                            0,
+                            "Detail View must not be topmost"
+                        );
 
                         let owner = GetWindow(detail_hwnd, GW_OWNER).unwrap_or_default();
                         assert!(owner.0.is_null(), "Detail View must have no owner HWND");
@@ -1538,7 +1574,8 @@ fn smoke_detail_view_styles_centering_single_instance_independence_and_exit_clea
                         let expected_y =
                             mi.rcWork.top + ((mi.rcWork.bottom - mi.rcWork.top) - expected_h) / 2;
                         assert!(
-                            (rect.left - expected_x).abs() <= 2 && (rect.top - expected_y).abs() <= 2,
+                            (rect.left - expected_x).abs() <= 2
+                                && (rect.top - expected_y).abs() <= 2,
                             "Detail View should open centered: got ({}, {}), expected ({expected_x}, {expected_y})",
                             rect.left,
                             rect.top
@@ -1549,18 +1586,27 @@ fn smoke_detail_view_styles_centering_single_instance_independence_and_exit_clea
                             detail_hwnd,
                             WM_NCHITTEST,
                             WPARAM(0),
-                            pack_lparam_point(rect.left + dip_px(120.0, dpi), rect.top + dip_px(20.0, dpi)),
+                            pack_lparam_point(
+                                rect.left + dip_px(120.0, dpi),
+                                rect.top + dip_px(20.0, dpi),
+                            ),
                         )
                         .0 as u32;
                         let close_ht = SendMessageW(
                             detail_hwnd,
                             WM_NCHITTEST,
                             WPARAM(0),
-                            pack_lparam_point(rect.left + dip_px(576.0, dpi), rect.top + dip_px(22.0, dpi)),
+                            pack_lparam_point(
+                                rect.left + dip_px(576.0, dpi),
+                                rect.top + dip_px(22.0, dpi),
+                            ),
                         )
                         .0 as u32;
                         assert_eq!(header_ht, HTCAPTION, "Detail View header must be draggable");
-                        assert_eq!(close_ht, HTCLIENT, "Detail View close button must return HTCLIENT");
+                        assert_eq!(
+                            close_ht, HTCLIENT,
+                            "Detail View close button must return HTCLIENT"
+                        );
 
                         // Maximize/minimize/size system commands are suppressed.
                         for cmd in [SC_MAXIMIZE, SC_MINIMIZE, SC_SIZE] {
@@ -1579,7 +1625,10 @@ fn smoke_detail_view_styles_centering_single_instance_independence_and_exit_clea
                     post_compact_detail_button_click(compact_hwnd);
                     thread::sleep(Duration::from_millis(60));
                     let same_hwnd = wait_for_detail_window(Duration::from_secs(1));
-                    assert_eq!(same_hwnd, detail_hwnd, "Detail View must remain single-instance");
+                    assert_eq!(
+                        same_hwnd, detail_hwnd,
+                        "Detail View must remain single-instance"
+                    );
                     assert_eq!(
                         emitted_bg
                             .lock()
@@ -1622,7 +1671,10 @@ fn smoke_detail_view_styles_centering_single_instance_independence_and_exit_clea
         if let Some(join) = worker {
             join.join().expect("worker panicked");
         }
-        assert!(result.is_ok(), "Detail View lifecycle smoke failed: {result:?}");
+        assert!(
+            result.is_ok(),
+            "Detail View lifecycle smoke failed: {result:?}"
+        );
 
         let last_hwnd = HWND(*last_detail_hwnd.lock().unwrap() as *mut std::ffi::c_void);
         assert!(
@@ -1686,7 +1738,10 @@ fn smoke_detail_view_styles_centering_single_instance_independence_and_exit_clea
         if let Some(join) = worker {
             join.join().expect("worker panicked");
         }
-        assert!(result.is_ok(), "WM_ENDSESSION Detail View smoke failed: {result:?}");
+        assert!(
+            result.is_ok(),
+            "WM_ENDSESSION Detail View smoke failed: {result:?}"
+        );
 
         let detail_hwnd = HWND(*open_detail_hwnd.lock().unwrap() as *mut std::ffi::c_void);
         assert!(
@@ -1817,7 +1872,10 @@ fn smoke_detail_view_50x_open_close_cycle_no_gdi_user_or_memory_leak() {
     if let Some(join) = worker {
         join.join().expect("worker panicked");
     }
-    assert!(result.is_ok(), "50x open/close leak smoke failed: {result:?}");
+    assert!(
+        result.is_ok(),
+        "50x open/close leak smoke failed: {result:?}"
+    );
     assert_eq!(
         emitted
             .lock()
@@ -1951,7 +2009,10 @@ fn smoke_detail_view_theme_dpi_and_render_pause() {
     if let Some(join) = worker {
         join.join().expect("worker panicked");
     }
-    assert!(result.is_ok(), "Detail View runtime smoke failed: {result:?}");
+    assert!(
+        result.is_ok(),
+        "Detail View runtime smoke failed: {result:?}"
+    );
 
     let detail_hwnd = HWND(*observed_detail.lock().unwrap() as *mut std::ffi::c_void);
     assert!(

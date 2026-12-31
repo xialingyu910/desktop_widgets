@@ -242,8 +242,11 @@ fn load_or_init_cleans_up_stale_tmp_file_in_storage_location() {
     fs::write(exe_dir.path().join("portable"), "").expect("seed portable marker");
     fs::write(exe_dir.path().join("config.toml.tmp"), "half written...")
         .expect("seed stale tmp file");
-    fs::write(exe_dir.path().join("config.toml.99999.7.tmp"), "half written pid tmp...")
-        .expect("seed stale unique tmp file");
+    fs::write(
+        exe_dir.path().join("config.toml.99999.7.tmp"),
+        "half written pid tmp...",
+    )
+    .expect("seed stale unique tmp file");
 
     let service = ConfigService::with_env(TestEnv::new(
         exe_dir.path().join("desktop-widgets.exe"),
@@ -261,8 +264,11 @@ fn load_or_init_cleans_up_stale_tmp_file_in_storage_location() {
 
     // Also verify stale .tmp files are removed when a valid config.toml already exists.
     fs::write(exe_dir.path().join("config.toml.tmp"), "leftover").expect("seed second stale tmp");
-    fs::write(exe_dir.path().join("config.toml.88888.3.tmp"), "leftover unique")
-        .expect("seed second stale unique tmp");
+    fs::write(
+        exe_dir.path().join("config.toml.88888.3.tmp"),
+        "leftover unique",
+    )
+    .expect("seed second stale unique tmp");
     let reloaded = service
         .load_or_init()
         .expect("load_or_init should clean stale tmp alongside existing config");
@@ -413,7 +419,13 @@ mod windows_atomicity {
             .expect("save should recover after transient sharing violation");
         holder.join().expect("lock holder thread finished");
 
-        assert!(!app_data.path().join("DesktopWidgets").join("config.toml.tmp").exists());
+        assert!(
+            !app_data
+                .path()
+                .join("DesktopWidgets")
+                .join("config.toml.tmp")
+                .exists()
+        );
         let reloaded = service.load_or_init().expect("reload after retry save");
         assert_eq!(reloaded.config.theme, ThemeMode::Dark);
     }
@@ -480,9 +492,8 @@ mod windows_atomicity {
         use contracts::SCHEMA_VERSION;
 
         let future_version = SCHEMA_VERSION + 1;
-        let newer_schema_toml = format!(
-            "schema_version = {future_version}\ntheme = \"v2_hologram\"\nlocked = true\n"
-        );
+        let newer_schema_toml =
+            format!("schema_version = {future_version}\ntheme = \"v2_hologram\"\nlocked = true\n");
 
         // Test both exclusive lock (share_mode = 0) and read-shared lock without
         // FILE_SHARE_DELETE (share_mode = 1, where backup copy runs before rename fails).

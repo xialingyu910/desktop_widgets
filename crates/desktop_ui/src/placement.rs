@@ -90,8 +90,12 @@ fn fallback_for_monitors(
 ) -> ResolvedPlacement {
     if let Some(primary) = select_primary_monitor(monitors) {
         let dpi = primary.dpi.max(1);
-        let rect_px =
-            fallback_placement_rect(primary.work_area_px.to_work_area(), size_dip.0, size_dip.1, dpi);
+        let rect_px = fallback_placement_rect(
+            primary.work_area_px.to_work_area(),
+            size_dip.0,
+            size_dip.1,
+            dpi,
+        );
         ResolvedPlacement {
             rect_px,
             dpi,
@@ -101,7 +105,8 @@ fn fallback_for_monitors(
     } else {
         let default_wa = PixelRect::from_ltrb(0, 0, 1920, 1040);
         let dpi = 96;
-        let rect_px = fallback_placement_rect(default_wa.to_work_area(), size_dip.0, size_dip.1, dpi);
+        let rect_px =
+            fallback_placement_rect(default_wa.to_work_area(), size_dip.0, size_dip.1, dpi);
         ResolvedPlacement {
             rect_px,
             dpi,
@@ -220,10 +225,7 @@ fn find_monitor_for_rect(monitors: &[MonitorDescriptor], rect: PixelRect) -> usi
 
     if let Some(idx) = monitors.iter().position(|m| {
         let wa = m.work_area_px;
-        cx >= wa.x as i64
-            && cx < wa.right() as i64
-            && cy >= wa.y as i64
-            && cy < wa.bottom() as i64
+        cx >= wa.x as i64 && cx < wa.right() as i64 && cy >= wa.y as i64 && cy < wa.bottom() as i64
     }) {
         return idx;
     }
@@ -240,8 +242,7 @@ fn find_monitor_for_rect(monitors: &[MonitorDescriptor], rect: PixelRect) -> usi
         let dy = (cy - clamped_y) as i128;
         let dist_sq = dx * dx + dy * dy;
 
-        if dist_sq < best_dist_sq || (dist_sq == best_dist_sq && m.is_primary && !best_is_primary)
-        {
+        if dist_sq < best_dist_sq || (dist_sq == best_dist_sq && m.is_primary && !best_is_primary) {
             best_dist_sq = dist_sq;
             best_idx = idx;
             best_is_primary = m.is_primary;
@@ -503,11 +504,7 @@ pub(crate) mod win32 {
             let mut mode_count: u32 = 0;
             // SAFETY: Standard Win32 DisplayConfig buffer size query.
             let size_err = unsafe {
-                GetDisplayConfigBufferSizes(
-                    QDC_ONLY_ACTIVE_PATHS,
-                    &mut path_count,
-                    &mut mode_count,
-                )
+                GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count)
             };
             if size_err != ERROR_SUCCESS {
                 log::warn!("GetDisplayConfigBufferSizes failed: {size_err:?}");
@@ -615,7 +612,10 @@ pub(crate) mod win32 {
 
         // SAFETY: `MONITORINFOEXW` begins with `MONITORINFO` and has `cbSize` set to `size_of::<MONITORINFOEXW>()`.
         let ok = unsafe {
-            GetMonitorInfoW(hmon, (&mut info as *mut MONITORINFOEXW).cast::<MONITORINFO>())
+            GetMonitorInfoW(
+                hmon,
+                (&mut info as *mut MONITORINFOEXW).cast::<MONITORINFO>(),
+            )
         };
         if !ok.as_bool() {
             return BOOL(1);

@@ -102,9 +102,8 @@ mod acceptance {
     use metrics::test_support::{
         CpuFallbackProbe, CpuPdhProbe, CpuPdhSample, DiskPdhProbe, DiskPdhSample, GpuAdapterInfo,
         GpuDiscoveryProbe, GpuEngineEntry, GpuLuid, GpuMemoryEntry, GpuPdhProbe, GpuPdhSample,
-        GpuPowerState, GpuPowerStateProbe, MemoryProbe, MemoryRawSample, NetworkProbe,
-        NvmlBackend, NvmlLoadError, ProbeBundle, ProbeError, RawNetworkInterface,
-        SystemTimesSample,
+        GpuPowerState, GpuPowerStateProbe, MemoryProbe, MemoryRawSample, NetworkProbe, NvmlBackend,
+        NvmlLoadError, ProbeBundle, ProbeError, RawNetworkInterface, SystemTimesSample,
     };
     use metrics::{MetricsInitError, MetricsSampler};
 
@@ -301,7 +300,10 @@ mod acceptance {
     struct FixedPowerState(Result<GpuPowerState, ProbeError>);
 
     impl GpuPowerStateProbe for FixedPowerState {
-        fn query_power_state(&mut self, _pnp_instance_id: &str) -> Result<GpuPowerState, ProbeError> {
+        fn query_power_state(
+            &mut self,
+            _pnp_instance_id: &str,
+        ) -> Result<GpuPowerState, ProbeError> {
             self.0.clone()
         }
     }
@@ -1015,7 +1017,10 @@ mod acceptance {
         let MetricValue::Available(g0) = s0.gpu else {
             panic!("expected Available");
         };
-        assert_eq!(g0.active_gpu_id.as_deref(), Some(r"PCI\VEN_10DE&DEV_2704\1"));
+        assert_eq!(
+            g0.active_gpu_id.as_deref(),
+            Some(r"PCI\VEN_10DE&DEV_2704\1")
+        );
 
         // Unknown manual ID falls back to primary dGPU.
         sampler.update_selection(MetricsSelection {
@@ -1025,7 +1030,10 @@ mod acceptance {
         let MetricValue::Available(g1) = sampler.sample(t0 + Duration::from_secs(1)).gpu else {
             panic!("expected Available");
         };
-        assert_eq!(g1.active_gpu_id.as_deref(), Some(r"PCI\VEN_10DE&DEV_2704\1"));
+        assert_eq!(
+            g1.active_gpu_id.as_deref(),
+            Some(r"PCI\VEN_10DE&DEV_2704\1")
+        );
 
         // Valid manual ID switches to iGPU.
         sampler.update_selection(MetricsSelection {

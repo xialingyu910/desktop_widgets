@@ -247,16 +247,9 @@ fn create_unique_tmp_file(dir: &Path, stem: &str) -> Result<(PathBuf, File), Con
     )))
 }
 
-fn write_bytes_to_unique_tmp(
-    dir: &Path,
-    stem: &str,
-    bytes: &[u8],
-) -> Result<PathBuf, ConfigError> {
+fn write_bytes_to_unique_tmp(dir: &Path, stem: &str, bytes: &[u8]) -> Result<PathBuf, ConfigError> {
     let (tmp_path, mut tmp_file) = create_unique_tmp_file(dir, stem)?;
-    if let Err(err) = tmp_file
-        .write_all(bytes)
-        .and_then(|()| tmp_file.sync_all())
-    {
+    if let Err(err) = tmp_file.write_all(bytes).and_then(|()| tmp_file.sync_all()) {
         drop(tmp_file);
         let _ = fs::remove_file(&tmp_path);
         return Err(ConfigError::Io(format!(
@@ -354,7 +347,10 @@ fn write_config_atomically(
     backup_existing: bool,
 ) -> Result<(), ConfigError> {
     fs::create_dir_all(dir).map_err(|err| {
-        ConfigError::Io(format!("failed to create directory {}: {err}", dir.display()))
+        ConfigError::Io(format!(
+            "failed to create directory {}: {err}",
+            dir.display()
+        ))
     })?;
 
     let mut normalized = config.clone();
@@ -384,7 +380,10 @@ fn write_config_atomically(
     Ok(())
 }
 
-pub(crate) fn retry_on_sharing_violation<T, F>(allow_access_denied: bool, mut op: F) -> io::Result<T>
+pub(crate) fn retry_on_sharing_violation<T, F>(
+    allow_access_denied: bool,
+    mut op: F,
+) -> io::Result<T>
 where
     F: FnMut() -> io::Result<T>,
 {

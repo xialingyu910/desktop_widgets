@@ -12,10 +12,9 @@ use contracts::{
 use desktop_ui::test_support::{
     COMPACT_CARD_WIDTH_DIP, CompactHitZone, CompactScene, HostBackend, HostController,
     IoPillContent, IoPillKind, PixelRect, RenderError, RingKind, UNAVAILABLE_DASH, WakeupMessage,
-    WakeupPoster,
-    WindowInfo, compute_compact_layout, dispatch_wakeup, format_frequency_ghz, format_memory_gb,
-    format_percent, format_temperature_celsius, format_throughput_bytes_per_sec, format_vram_gb,
-    run_host_with_backend, sanitize_percent_fraction, unavailable_reason,
+    WakeupPoster, WindowInfo, compute_compact_layout, dispatch_wakeup, format_frequency_ghz,
+    format_memory_gb, format_percent, format_temperature_celsius, format_throughput_bytes_per_sec,
+    format_vram_gb, run_host_with_backend, sanitize_percent_fraction, unavailable_reason,
 };
 use desktop_ui::{StateReadSlot, UiError};
 
@@ -101,7 +100,10 @@ fn secondary_metrics_hide_silently_when_unavailable_and_never_return_na() {
         format_frequency_ghz(&MetricValue::PermissionRestricted),
         None
     );
-    assert_eq!(format_frequency_ghz(&MetricValue::Available(f32::NAN)), None);
+    assert_eq!(
+        format_frequency_ghz(&MetricValue::Available(f32::NAN)),
+        None
+    );
 
     assert_eq!(
         format_temperature_celsius(&MetricValue::Available(62.4)),
@@ -223,9 +225,7 @@ fn ring_columns_divide_content_width_equally_for_1_2_and_3_visible_categories() 
     assert_eq!(layout2.rings[1].kind, RingKind::Memory);
     assert!((layout2.rings[0].tile_rect.width - layout2.rings[1].tile_rect.width).abs() < 1e-3);
     assert!(layout2.rings[0].tile_rect.width > w3);
-    assert!(
-        (layout2.rings[1].tile_rect.right() - layout3.rings[2].tile_rect.right()).abs() < 1e-3
-    );
+    assert!((layout2.rings[1].tile_rect.right() - layout3.rings[2].tile_rect.right()).abs() < 1e-3);
 
     // 1 visible ring category -> 1 full-width column
     let mut cfg1 = AppConfig::default();
@@ -234,9 +234,7 @@ fn ring_columns_divide_content_width_equally_for_1_2_and_3_visible_categories() 
     let layout1 = compute_compact_layout(&cfg1, Some(&snap), false);
     assert_eq!(layout1.rings.len(), 1);
     assert_eq!(layout1.rings[0].kind, RingKind::Cpu);
-    assert!(
-        (layout1.rings[0].tile_rect.right() - layout3.rings[2].tile_rect.right()).abs() < 1e-3
-    );
+    assert!((layout1.rings[0].tile_rect.right() - layout3.rings[2].tile_rect.right()).abs() < 1e-3);
     assert!((layout1.rings[0].tile_rect.x - layout3.rings[0].tile_rect.x).abs() < 1e-3);
 
     // 0 visible ring categories -> ring section omitted and height shrinks
@@ -587,7 +585,11 @@ impl HostBackend for RecordingBackend {
     }
 
     fn sync_window_size(&mut self, width_dip: f32, height_dip: f32) -> Result<(), RenderError> {
-        self.log.resizes.lock().unwrap().push((width_dip, height_dip));
+        self.log
+            .resizes
+            .lock()
+            .unwrap()
+            .push((width_dip, height_dip));
         Ok(())
     }
 

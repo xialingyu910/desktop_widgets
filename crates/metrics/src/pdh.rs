@@ -287,13 +287,15 @@ pub(crate) mod win32 {
             Ok(Self { handle })
         }
 
-        pub(crate) fn add_english_counter(&mut self, path: &str) -> Result<PdhCounterHandle, ProbeError> {
+        pub(crate) fn add_english_counter(
+            &mut self,
+            path: &str,
+        ) -> Result<PdhCounterHandle, ProbeError> {
             let wide = to_wide_null(path);
             let mut counter: PdhCounterHandle = 0;
             // SAFETY: `self.handle` is a valid open query and `wide` is NUL-terminated.
-            let status = unsafe {
-                PdhAddEnglishCounterW(self.handle, wide.as_ptr(), 0, &mut counter)
-            };
+            let status =
+                unsafe { PdhAddEnglishCounterW(self.handle, wide.as_ptr(), 0, &mut counter) };
             if status != ERROR_SUCCESS {
                 return Err(map_pdh_status(status, "PdhAddEnglishCounterW"));
             }
@@ -313,12 +315,7 @@ pub(crate) mod win32 {
             let mut value: PDH_FMT_COUNTERVALUE = unsafe { std::mem::zeroed() };
             // SAFETY: `counter` belongs to a collected query and `value` is valid writable storage.
             let status = unsafe {
-                PdhGetFormattedCounterValue(
-                    counter,
-                    PDH_FMT_DOUBLE,
-                    ptr::null_mut(),
-                    &mut value,
-                )
+                PdhGetFormattedCounterValue(counter, PDH_FMT_DOUBLE, ptr::null_mut(), &mut value)
             };
             if status != ERROR_SUCCESS {
                 return Err(map_pdh_status(status, "PdhGetFormattedCounterValue"));

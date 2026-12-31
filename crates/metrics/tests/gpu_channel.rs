@@ -152,7 +152,9 @@ fn excludes_software_adapters_normalizes_pnp_ids_and_classifies_discrete_gpus() 
             revision: 0x0C,
             dedicated_vram_bytes: 128 * MIB,
             is_software: false,
-            pnp_instance_id: Some(r" pci\ven_8086&dev_4680&subsys_00000000&rev_0c\3&11583659&0&10 ".into()),
+            pnp_instance_id: Some(
+                r" pci\ven_8086&dev_4680&subsys_00000000&rev_0c\3&11583659&0&10 ".into(),
+            ),
             pci_bus: Some(0),
             pci_bdf: Some("0000:00:02.0".into()),
         },
@@ -166,7 +168,9 @@ fn excludes_software_adapters_normalizes_pnp_ids_and_classifies_discrete_gpus() 
             revision: 0xC8,
             dedicated_vram_bytes: 24 * GIB,
             is_software: false,
-            pnp_instance_id: Some(r"PCI\VEN_1002&DEV_744C&SUBSYS_0E3B1002&REV_C8\6&1234&0&0000".into()),
+            pnp_instance_id: Some(
+                r"PCI\VEN_1002&DEV_744C&SUBSYS_0E3B1002&REV_C8\6&1234&0&0000".into(),
+            ),
             pci_bus: Some(3),
             pci_bdf: Some("0000:03:00.0".into()),
         },
@@ -298,8 +302,22 @@ fn auto_selection_prefers_discrete_gpu_with_largest_vram_then_enumeration_order(
     let (discovery, _) = ScriptedGpuDiscoveryProbe::new(vec![
         make_gpu("Intel UHD", 1, 0x8086, 512 * MIB, r"PCI\IGPU\0", Some(0)),
         make_gpu("RTX 4060", 2, 0x10DE, 8 * GIB, r"PCI\DGPU_8G\1", Some(1)),
-        make_gpu("RTX 4080 Primary", 3, 0x10DE, 16 * GIB, r"PCI\DGPU_16G_A\2", Some(2)),
-        make_gpu("RX 7800 XT Tie", 4, 0x1002, 16 * GIB, r"PCI\DGPU_16G_B\3", Some(3)),
+        make_gpu(
+            "RTX 4080 Primary",
+            3,
+            0x10DE,
+            16 * GIB,
+            r"PCI\DGPU_16G_A\2",
+            Some(2),
+        ),
+        make_gpu(
+            "RX 7800 XT Tie",
+            4,
+            0x1002,
+            16 * GIB,
+            r"PCI\DGPU_16G_B\3",
+            Some(3),
+        ),
     ]);
 
     let probes = ProbeBundle::default().with_gpu_discovery(discovery);
@@ -337,7 +355,10 @@ fn auto_selection_falls_back_to_integrated_gpu_when_no_discrete_gpu_exists() {
         gpu.active_gpu_id.as_deref(),
         Some(r"PCI\VEN_1002&DEV_164E\IGPU")
     );
-    assert_eq!(gpu.active_gpu_name.as_deref(), Some("AMD Radeon(TM) Graphics"));
+    assert_eq!(
+        gpu.active_gpu_name.as_deref(),
+        Some("AMD Radeon(TM) Graphics")
+    );
     assert_eq!(gpu.vram_total_bytes, MetricValue::Available(512 * MIB));
 }
 
@@ -418,11 +439,24 @@ fn manual_selection_falls_back_on_disappearance_and_reattaches_after_refresh_dev
 
 #[test]
 fn aggregates_gpu_engine_usage_per_luid_and_engine_type_and_clamps_sanitized_values() {
-    let luid_dgpu = GpuLuid { high: 0, low: 0x200 };
-    let luid_igpu = GpuLuid { high: 0, low: 0x100 };
+    let luid_dgpu = GpuLuid {
+        high: 0,
+        low: 0x200,
+    };
+    let luid_igpu = GpuLuid {
+        high: 0,
+        low: 0x100,
+    };
 
     let (discovery, _) = ScriptedGpuDiscoveryProbe::new(vec![
-        make_gpu("Intel UHD", 0x100, 0x8086, 512 * MIB, r"PCI\IGPU\0", Some(0)),
+        make_gpu(
+            "Intel UHD",
+            0x100,
+            0x8086,
+            512 * MIB,
+            r"PCI\IGPU\0",
+            Some(0),
+        ),
         make_gpu("RTX 4080", 0x200, 0x10DE, 16 * GIB, r"PCI\DGPU\1", Some(1)),
     ]);
 
@@ -678,7 +712,10 @@ fn gpu_pdh_retries_once_then_backs_off_2_5_15_60_and_maps_permission_restricted(
 
 #[test]
 fn reset_baseline_and_zero_dt_suppress_differential_gpu_usage() {
-    let luid = GpuLuid { high: 0, low: 0x400 };
+    let luid = GpuLuid {
+        high: 0,
+        low: 0x400,
+    };
     let (discovery, _) = ScriptedGpuDiscoveryProbe::new(vec![make_gpu(
         "RX 7900 XT",
         0x400,
@@ -798,7 +835,12 @@ fn gpu_discovery_permission_restricted_propagates_and_refresh_clears_stale_gpus(
     //    and reports PermissionRestricted.
     *disc_denied_state.lock().unwrap() = Ok(vec![dgpu]);
     sampler.refresh_devices();
-    assert!(sampler.sample(t0 + Duration::from_secs(3)).gpu.is_available());
+    assert!(
+        sampler
+            .sample(t0 + Duration::from_secs(3))
+            .gpu
+            .is_available()
+    );
 
     *disc_denied_state.lock().unwrap() = Err(ProbeError::PermissionRestricted);
     sampler.refresh_devices();

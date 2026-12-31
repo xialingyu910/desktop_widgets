@@ -118,7 +118,8 @@ fn expand_env_vars(raw: &str) -> String {
     for _ in 0..2 {
         let mut dst = vec![0u16; capacity as usize];
         // SAFETY: `src` is NUL-terminated UTF-16 and `dst` has capacity `capacity` UTF-16 units.
-        let written = unsafe { ExpandEnvironmentStringsW(src.as_ptr(), dst.as_mut_ptr(), capacity) };
+        let written =
+            unsafe { ExpandEnvironmentStringsW(src.as_ptr(), dst.as_mut_ptr(), capacity) };
         if written == 0 {
             return raw.to_string();
         }

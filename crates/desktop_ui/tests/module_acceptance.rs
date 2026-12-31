@@ -50,7 +50,11 @@ fn c04_ui_error_display_and_std_error_contract_all_four_variants() {
     let device_lost_err = UiError::DeviceLostExhausted;
 
     assert!(window_err.to_string().contains("CreateWindowExW=5"));
-    assert!(renderer_err.to_string().contains("D3D11CreateDevice=E_FAIL"));
+    assert!(
+        renderer_err
+            .to_string()
+            .contains("D3D11CreateDevice=E_FAIL")
+    );
     assert!(tray_err.to_string().contains("Shell_NotifyIconW=false"));
     assert!(
         device_lost_err.to_string().contains('3'),
@@ -281,10 +285,10 @@ mod boundary_and_fault_acceptance {
         UNAVAILABLE_DASH, WakeupMessage, WakeupPoster, WindowInfo, anchor_from_rect,
         apply_menu_command, build_menu, compute_compact_layout, dip_to_px, dispatch_compact_click,
         dispatch_menu_command, dispatch_taskbar_created, dispatch_tray_retry_tick, dispatch_wakeup,
-        encode_utf16_fixed,
-        format_frequency_ghz, format_memory_gb, format_percent, format_temperature_celsius,
-        format_throughput_bytes_per_sec, format_vram_gb, px_to_dip, resize_preserving_anchor,
-        resolve_placement, run_host_with_backend, sanitize_percent_fraction, snap_drag_rect,
+        encode_utf16_fixed, format_frequency_ghz, format_memory_gb, format_percent,
+        format_temperature_celsius, format_throughput_bytes_per_sec, format_vram_gb, px_to_dip,
+        resize_preserving_anchor, resolve_placement, run_host_with_backend,
+        sanitize_percent_fraction, snap_drag_rect,
     };
     use desktop_ui::{StateReadSlot, UiError};
 
@@ -493,9 +497,7 @@ mod boundary_and_fault_acceptance {
                             HarnessCmd::TaskbarCreated => {
                                 dispatch_taskbar_created(self, controller)
                             }
-                            HarnessCmd::TrayRetryTick => {
-                                dispatch_tray_retry_tick(self, controller)
-                            }
+                            HarnessCmd::TrayRetryTick => dispatch_tray_retry_tick(self, controller),
                             HarnessCmd::ClickDetail => {
                                 let btn = controller.scene().layout.footer.detail_button.rect;
                                 self.log.detail_clicks.fetch_add(1, Ordering::SeqCst);
@@ -651,12 +653,17 @@ mod boundary_and_fault_acceptance {
             "must never emit UiEvent::ResetPositionToPrimary"
         );
         assert!(
-            !events
-                .iter()
-                .any(|ev| matches!(ev, UiEvent::RequestInventoryRefresh | UiEvent::CopyInventorySummary)),
+            !events.iter().any(|ev| matches!(
+                ev,
+                UiEvent::RequestInventoryRefresh | UiEvent::CopyInventorySummary
+            )),
             "opening Detail View must not emit full refresh or copy events"
         );
-        assert_eq!(events.len(), 2, "expected RequestVolumeRefresh + ConfigChanged, got {events:?}");
+        assert_eq!(
+            events.len(),
+            2,
+            "expected RequestVolumeRefresh + ConfigChanged, got {events:?}"
+        );
         assert_eq!(
             events[0],
             UiEvent::RequestVolumeRefresh,
@@ -1154,7 +1161,12 @@ mod boundary_and_fault_acceptance {
         assert!(max_rate.ends_with("MB/s"), "got {max_rate}");
         assert!(!max_rate.contains("NaN") && !max_rate.contains("inf"));
 
-        for (used, total) in [(0, 0), (32 * GIB, 16 * GIB), (u64::MAX, u64::MAX), (u64::MAX, 0)] {
+        for (used, total) in [
+            (0, 0),
+            (32 * GIB, 16 * GIB),
+            (u64::MAX, u64::MAX),
+            (u64::MAX, 0),
+        ] {
             let mem = format_memory_gb(used, total);
             assert!(mem.ends_with("GB"), "unexpected memory format: {mem}");
             assert!(!mem.contains("NaN") && !mem.contains("inf"));
@@ -1166,7 +1178,10 @@ mod boundary_and_fault_acceptance {
             let frac = sanitize_percent_fraction(bad);
             assert!((0.0..=1.0).contains(&frac) && frac.is_finite());
         }
-        assert_eq!(format_frequency_ghz(&MetricValue::Available(f32::NEG_INFINITY)), None);
+        assert_eq!(
+            format_frequency_ghz(&MetricValue::Available(f32::NEG_INFINITY)),
+            None
+        );
         assert_eq!(format_frequency_ghz(&MetricValue::Available(-3.5)), None);
         if let Some(zero_freq) = format_frequency_ghz(&MetricValue::Available(0.0)) {
             assert!(
@@ -1176,13 +1191,19 @@ mod boundary_and_fault_acceptance {
                 "unexpected zero frequency format: {zero_freq}"
             );
         }
-        assert_eq!(format_temperature_celsius(&MetricValue::Available(f32::NAN)), None);
+        assert_eq!(
+            format_temperature_celsius(&MetricValue::Available(f32::NAN)),
+            None
+        );
         assert_eq!(
             format_temperature_celsius(&MetricValue::Available(f32::NEG_INFINITY)),
             None
         );
         assert_eq!(
-            format_vram_gb(&MetricValue::Available(u64::MAX), &MetricValue::Available(0)),
+            format_vram_gb(
+                &MetricValue::Available(u64::MAX),
+                &MetricValue::Available(0)
+            ),
             None
         );
 
@@ -1268,17 +1289,31 @@ mod boundary_and_fault_acceptance {
         // Switching back to Auto from a stale ID must emit ConfigChanged with None.
         let reset_gpu = apply_menu_command(&stale_state, MenuCommand::SelectGpu(None));
         assert_eq!(reset_gpu.events.len(), 1);
-        assert_eq!(reset_gpu.new_config.as_ref().unwrap().selection.gpu_id, None);
+        assert_eq!(
+            reset_gpu.new_config.as_ref().unwrap().selection.gpu_id,
+            None
+        );
 
         let reset_nic = apply_menu_command(&stale_state, MenuCommand::SelectNic(None));
         assert_eq!(reset_nic.events.len(), 1);
-        assert_eq!(reset_nic.new_config.as_ref().unwrap().selection.nic_id, None);
+        assert_eq!(
+            reset_nic.new_config.as_ref().unwrap().selection.nic_id,
+            None
+        );
 
         // Selecting Unicode-named live GPU succeeds cleanly.
-        let pick_unicode =
-            apply_menu_command(&stale_state, MenuCommand::SelectGpu(Some("gpu-live".into())));
+        let pick_unicode = apply_menu_command(
+            &stale_state,
+            MenuCommand::SelectGpu(Some("gpu-live".into())),
+        );
         assert_eq!(
-            pick_unicode.new_config.as_ref().unwrap().selection.gpu_id.as_deref(),
+            pick_unicode
+                .new_config
+                .as_ref()
+                .unwrap()
+                .selection
+                .gpu_id
+                .as_deref(),
             Some("gpu-live")
         );
         assert_eq!(pick_unicode.local_action, MenuLocalAction::None);
@@ -1351,8 +1386,11 @@ mod boundary_and_fault_acceptance {
             offset_y_dip: 16.0,
             anchor: EdgeAnchor::TopLeft,
         };
-        let resolved_zero =
-            resolve_placement(&monitors, Some(&zero_dpi_anchor), (COMPACT_CARD_WIDTH_DIP, 180.0));
+        let resolved_zero = resolve_placement(
+            &monitors,
+            Some(&zero_dpi_anchor),
+            (COMPACT_CARD_WIDTH_DIP, 180.0),
+        );
         assert!(resolved_zero.dpi >= 1);
         assert!(resolved_zero.rect_px.width > 0);
         assert_eq!(dip_to_px(288.0, 240), 720);
@@ -1543,6 +1581,7 @@ mod detail_view_part2_acceptance {
         MotherboardBiosInventory, NetworkAdapterInventory, OpacityPreset, OsInventory,
         PhysicalDiskInfo, StorageInventory, UiEvent,
     };
+    use desktop_ui::UiError;
     use desktop_ui::test_support::{
         CompactScene, DETAIL_KV_ROW_HEIGHT_DIP, DETAIL_SCROLLBAR_MIN_THUMB_HEIGHT_DIP,
         DETAIL_STATUS_FAILED, DETAIL_STATUS_FAILED_CACHED, DETAIL_WINDOW_HEIGHT_DIP,
@@ -1559,7 +1598,6 @@ mod detail_view_part2_acceptance {
         format_detail_capacity_bytes, format_link_speed_mbps, format_volume_bar,
         resolve_detail_placement, run_host_with_backend,
     };
-    use desktop_ui::UiError;
 
     use super::OverwriteSlot;
 
@@ -1870,7 +1908,7 @@ mod detail_view_part2_acceptance {
 
     #[test]
     fn part2_e01_e02_fatal_window_and_renderer_errors_during_detail_open_render_and_dpi_teardown_cleanly()
-    {
+     {
         // Sub-case A: open_detail_window -> Fatal(WindowInitFailed) before window opens:
         // must keep Compact View alive without ghost open state or RequestVolumeRefresh,
         // and allow a subsequent open attempt to succeed cleanly.
@@ -1955,13 +1993,15 @@ mod detail_view_part2_acceptance {
                 |_handle| {
                     worker = Some(thread::spawn(move || {
                         // First open fails before HWND/surface completes -> host stays alive, closed.
-                        tx.send(Part2Cmd::Menu(MenuCommand::OpenDetailView)).unwrap();
+                        tx.send(Part2Cmd::Menu(MenuCommand::OpenDetailView))
+                            .unwrap();
                         assert!(!inspect(&tx, |c| c.is_detail_open()));
                         assert!(events_bg.lock().unwrap().is_empty());
 
                         // Second open creates window, then initial render_detail returns Fatal ->
                         // closes Detail View and exits host with RendererInitFailed.
-                        tx.send(Part2Cmd::Menu(MenuCommand::OpenDetailView)).unwrap();
+                        tx.send(Part2Cmd::Menu(MenuCommand::OpenDetailView))
+                            .unwrap();
                     }));
                 },
                 move |ev| events_cb.lock().unwrap().push(ev),
@@ -2010,20 +2050,19 @@ mod detail_view_part2_acceptance {
                 inv_slot,
                 |handle| {
                     let h = handle.clone();
-                    worker = Some(thread::spawn(move || {
-                        tx.send(Part2Cmd::ClickCompactDetail).unwrap();
-                        assert!(inspect(&tx, |c| c.is_detail_open()));
+                    worker =
+                        Some(thread::spawn(move || {
+                            tx.send(Part2Cmd::ClickCompactDetail).unwrap();
+                            assert!(inspect(&tx, |c| c.is_detail_open()));
 
-                        faults_bg
-                            .detail_render
-                            .lock()
-                            .unwrap()
-                            .push_back(Err(RenderError::Fatal(UiError::RendererInitFailed(
-                                "detail d2d fatal".into(),
-                            ))));
-                        inv_bg.store(InventoryState::Ready(HardwareInventory::default()));
-                        h.notify_inventory();
-                    }));
+                            faults_bg.detail_render.lock().unwrap().push_back(Err(
+                                RenderError::Fatal(UiError::RendererInitFailed(
+                                    "detail d2d fatal".into(),
+                                )),
+                            ));
+                            inv_bg.store(InventoryState::Ready(HardwareInventory::default()));
+                            h.notify_inventory();
+                        }));
                 },
                 |_| {},
             )
@@ -2067,13 +2106,11 @@ mod detail_view_part2_acceptance {
                         tx.send(Part2Cmd::ClickCompactDetail).unwrap();
                         assert!(inspect(&tx, |c| c.is_detail_open()));
 
-                        faults_bg
-                            .detail_placement
-                            .lock()
-                            .unwrap()
-                            .push_back(Err(RenderError::Fatal(UiError::RendererInitFailed(
+                        faults_bg.detail_placement.lock().unwrap().push_back(Err(
+                            RenderError::Fatal(UiError::RendererInitFailed(
                                 "detail dpi fatal".into(),
-                            ))));
+                            )),
+                        ));
                         tx.send(Part2Cmd::DetailDpiChanged {
                             dpi: 144,
                             rect: PixelRect {
@@ -2130,16 +2167,15 @@ mod detail_view_part2_acceptance {
             |handle| {
                 let h = handle.clone();
                 worker = Some(thread::spawn(move || {
-                    tx.send(Part2Cmd::Menu(MenuCommand::OpenDetailView)).unwrap();
+                    tx.send(Part2Cmd::Menu(MenuCommand::OpenDetailView))
+                        .unwrap();
                     assert!(inspect(&tx, |c| c.is_detail_open()));
 
-                    faults_bg
-                        .detail_render
-                        .lock()
-                        .unwrap()
-                        .push_back(Err(RenderError::DeviceLost(
+                    faults_bg.detail_render.lock().unwrap().push_back(Err(
+                        RenderError::DeviceLost(
                             "DXGI_ERROR_DEVICE_REMOVED on inventory update".into(),
-                        )));
+                        ),
+                    ));
                     {
                         let mut rq = faults_bg.recreate.lock().unwrap();
                         rq.push_back(Err(UiError::RendererInitFailed("attempt 1".into())));
@@ -2181,7 +2217,7 @@ mod detail_view_part2_acceptance {
 
     #[test]
     fn part2_f02_f03_i02_i03_detail_placement_not_persisted_opacity_ignored_stray_closed_events_and_device_display_changes()
-    {
+     {
         let monitors = vec![primary_1080p(), secondary_1440p_144dpi()];
         let (backend, _faults, log) = Part2Backend::new(monitors);
         let tx = backend.sender();
@@ -2281,8 +2317,14 @@ mod detail_view_part2_acceptance {
                     inv_bg.store(InventoryState::Ready(updated));
                     h.notify_inventory();
                     inspect(&tx, |_| ());
-                    assert_eq!(log_bg.compact_renders.load(Ordering::SeqCst), compact_before_inv);
-                    assert_eq!(log_bg.detail_renders.load(Ordering::SeqCst), detail_before_inv + 1);
+                    assert_eq!(
+                        log_bg.compact_renders.load(Ordering::SeqCst),
+                        compact_before_inv
+                    );
+                    assert_eq!(
+                        log_bg.detail_renders.load(Ordering::SeqCst),
+                        detail_before_inv + 1
+                    );
 
                     // 5. WM_DEVICECHANGE & WM_DISPLAYCHANGE (secondary disconnects) & work-area change
                     //    keep open Detail View alive; WM_DEVICECHANGE emits DeviceTopologyChanged.
@@ -2346,7 +2388,8 @@ mod detail_view_part2_acceptance {
 
                     // 7. Reopen after secondary disconnect -> re-centers cleanly on remaining PRIMARY
                     //    (does NOT remember earlier moved_rect).
-                    tx.send(Part2Cmd::Menu(MenuCommand::OpenDetailView)).unwrap();
+                    tx.send(Part2Cmd::Menu(MenuCommand::OpenDetailView))
+                        .unwrap();
                     let reopen_rect = inspect(&tx, |c| c.detail_rect_px().unwrap());
                     assert_eq!(
                         reopen_rect,
@@ -2386,7 +2429,8 @@ mod detail_view_part2_acceptance {
             |handle| {
                 let h = handle.clone();
                 worker = Some(thread::spawn(move || {
-                    tx.send(Part2Cmd::Menu(MenuCommand::OpenDetailView)).unwrap();
+                    tx.send(Part2Cmd::Menu(MenuCommand::OpenDetailView))
+                        .unwrap();
                     assert_eq!(
                         inspect(&tx, |c| c.detail_selected_category()),
                         Some(DetailCategory::Cpu)
@@ -2781,7 +2825,7 @@ mod detail_view_part2_acceptance {
 
     #[test]
     fn part2_c05_adversarial_detail_placement_empty_monitors_zero_dpi_negative_coords_and_zero_work_area()
-    {
+     {
         let compact = PixelRect {
             x: 100,
             y: 100,
@@ -2846,12 +2890,8 @@ mod detail_view_part2_acceptance {
                 bottom: 100,
             },
         ] {
-            let r = center_rect_in_work_area(
-                wa,
-                DETAIL_WINDOW_WIDTH_DIP,
-                DETAIL_WINDOW_HEIGHT_DIP,
-                96,
-            );
+            let r =
+                center_rect_in_work_area(wa, DETAIL_WINDOW_WIDTH_DIP, DETAIL_WINDOW_HEIGHT_DIP, 96);
             assert_eq!(r.x, wa.left);
             assert_eq!(r.y, wa.top);
             assert_eq!(r.width, 600);

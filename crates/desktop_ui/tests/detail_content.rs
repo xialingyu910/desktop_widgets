@@ -324,9 +324,8 @@ fn all_seven_categories_format_fields_in_exact_spec_order() {
 
 #[test]
 fn none_fields_are_omitted_and_empty_categories_show_not_detected_placeholder() {
-    let empty_model = DetailViewModel::from_inventory_state(&InventoryState::Ready(
-        HardwareInventory::default(),
-    ));
+    let empty_model =
+        DetailViewModel::from_inventory_state(&InventoryState::Ready(HardwareInventory::default()));
     for cat in DetailCategory::ALL {
         let content = empty_model.category(cat);
         assert!(content.is_empty(), "{cat:?} must be empty");
@@ -376,7 +375,11 @@ fn none_fields_are_omitted_and_empty_categories_show_not_detected_placeholder() 
     assert_eq!(net.sections[0].title, None);
     assert_eq!(
         kv_rows(&net.sections[0].entries),
-        vec![("名称", "Ethernet"), ("链路速度", "1 Gbps"), ("状态", "已连接")]
+        vec![
+            ("名称", "Ethernet"),
+            ("链路速度", "1 Gbps"),
+            ("状态", "已连接")
+        ]
     );
 }
 
@@ -507,10 +510,7 @@ fn volume_capacity_bar_handles_zero_capacity_clamping_thresholds_and_gib_tb_unit
     });
     assert_eq!(bogus_free.fill_ratio, 0.0);
     assert_eq!(bogus_free.tone, VolumeBarTone::Accent);
-    assert_eq!(
-        bogus_free.usage_label,
-        "已用 0.0 / 100 GB · 剩余 100.0 GB"
-    );
+    assert_eq!(bogus_free.usage_label, "已用 0.0 / 100 GB · 剩余 100.0 GB");
 }
 
 #[test]
@@ -524,18 +524,10 @@ fn detail_layout_positions_nav_rail_kv_rows_volume_bars_and_hit_zones() {
     let cpu_layout: DetailLayout = compute_detail_layout(&model, DetailCategory::Cpu);
     assert!((cpu_layout.header_rect.width - DETAIL_WINDOW_WIDTH_DIP).abs() < 1e-3);
     assert!((cpu_layout.nav_rail_rect.width - DETAIL_NAV_RAIL_WIDTH_DIP).abs() < 1e-3);
-    assert!(
-        (cpu_layout.nav_rail_rect.right() - cpu_layout.content_viewport_rect.x).abs() < 1e-3
-    );
-    assert!(
-        (cpu_layout.content_viewport_rect.right() - DETAIL_WINDOW_WIDTH_DIP).abs() < 1e-3
-    );
-    assert!(
-        (cpu_layout.content_viewport_rect.bottom() - cpu_layout.footer.rect.y).abs() < 1e-3
-    );
-    assert!(
-        (cpu_layout.footer.rect.bottom() - DETAIL_WINDOW_HEIGHT_DIP).abs() < 1e-3
-    );
+    assert!((cpu_layout.nav_rail_rect.right() - cpu_layout.content_viewport_rect.x).abs() < 1e-3);
+    assert!((cpu_layout.content_viewport_rect.right() - DETAIL_WINDOW_WIDTH_DIP).abs() < 1e-3);
+    assert!((cpu_layout.content_viewport_rect.bottom() - cpu_layout.footer.rect.y).abs() < 1e-3);
+    assert!((cpu_layout.footer.rect.bottom() - DETAIL_WINDOW_HEIGHT_DIP).abs() < 1e-3);
     assert_eq!(cpu_layout.empty_placeholder, None);
 
     // 7 nav items in fixed order, non-overlapping, hit-testable.
@@ -553,8 +545,14 @@ fn detail_layout_positions_nav_rail_kv_rows_volume_bars_and_hit_zones() {
         }
         let cx = item.rect.x + item.rect.width * 0.5;
         let cy = item.rect.y + item.rect.height * 0.5;
-        assert_eq!(cpu_layout.hit_test(cx, cy), DetailHitZone::NavItem(item.category));
-        assert_eq!(detail_hit_test(cx, cy), DetailHitZone::NavItem(item.category));
+        assert_eq!(
+            cpu_layout.hit_test(cx, cy),
+            DetailHitZone::NavItem(item.category)
+        );
+        assert_eq!(
+            detail_hit_test(cx, cy),
+            DetailHitZone::NavItem(item.category)
+        );
     }
 
     // KV rows have fixed height and ~120 DIP key column even with an ultra-long value.
@@ -764,9 +762,7 @@ impl HostBackend for ContentFakeBackend {
                 HostCmd::DetailLeftClick { x_dip, y_dip } => {
                     dispatch_detail_left_click(self, controller, x_dip, y_dip)
                 }
-                HostCmd::DetailKeyDown { vkey } => {
-                    dispatch_detail_key_down(self, controller, vkey)
-                }
+                HostCmd::DetailKeyDown { vkey } => dispatch_detail_key_down(self, controller, vkey),
                 HostCmd::SessionLock { locked } => dispatch_session_lock(self, controller, locked),
                 HostCmd::Inspect(f) => {
                     f(controller);
@@ -930,79 +926,75 @@ fn notify_inventory_redraws_only_while_open_and_unpaused_and_silently_updates_wh
     let inv_slot_writer = Arc::clone(&inv_slot);
 
     let mut worker = None;
-    let res = run_host_with_backend(
-        backend,
-        AppConfig::default(),
-        AutostartStatus::Disabled,
-        snapshot_slot,
-        inv_slot,
-        |handle| {
-            let h = handle.clone();
-            worker = Some(thread::spawn(move || {
-                // 1. Closed: notify_inventory updates latest_inventory WITHOUT any detail redraw.
-                let mut inv_v1 = sample_full_inventory();
-                inv_v1.cpu.name = Some("CPU-V1".into());
-                inv_slot_writer.set(InventoryState::Ready(inv_v1.clone()));
-                h.notify_inventory();
+    let res =
+        run_host_with_backend(
+            backend,
+            AppConfig::default(),
+            AutostartStatus::Disabled,
+            snapshot_slot,
+            inv_slot,
+            |handle| {
+                let h = handle.clone();
+                worker =
+                    Some(thread::spawn(move || {
+                        // 1. Closed: notify_inventory updates latest_inventory WITHOUT any detail redraw.
+                        let mut inv_v1 = sample_full_inventory();
+                        inv_v1.cpu.name = Some("CPU-V1".into());
+                        inv_slot_writer.set(InventoryState::Ready(inv_v1.clone()));
+                        h.notify_inventory();
 
-                // Synchronize with UI thread via inspect.
-                assert!(!inspect_host(&tx, |c| c.is_detail_open()));
+                        // Synchronize with UI thread via inspect.
+                        assert!(!inspect_host(&tx, |c| c.is_detail_open()));
 
-                // 2. Open Detail View -> immediately renders CPU-V1 (proving closed wakeup stored it).
-                tx.send(HostCmd::Menu(MenuCommand::OpenDetailView)).unwrap();
-                let open_cpu_val = inspect_host(&tx, |c| {
-                    c.detail_scene()
-                        .unwrap()
-                        .layout
-                        .items
-                        .iter()
-                        .find_map(|item| match item {
-                            DetailLayoutItem::KeyValue(r) if r.key == "型号" => {
-                                Some(r.value.clone())
-                            }
-                            _ => None,
-                        })
-                });
-                assert_eq!(open_cpu_val.as_deref(), Some("CPU-V1"));
+                        // 2. Open Detail View -> immediately renders CPU-V1 (proving closed wakeup stored it).
+                        tx.send(HostCmd::Menu(MenuCommand::OpenDetailView)).unwrap();
+                        let open_cpu_val = inspect_host(&tx, |c| {
+                            c.detail_scene().unwrap().layout.items.iter().find_map(
+                                |item| match item {
+                                    DetailLayoutItem::KeyValue(r) if r.key == "型号" => {
+                                        Some(r.value.clone())
+                                    }
+                                    _ => None,
+                                },
+                            )
+                        });
+                        assert_eq!(open_cpu_val.as_deref(), Some("CPU-V1"));
 
-                // 3. Open & unpaused: notify_inventory with updated CPU triggers redraw.
-                let mut inv_v2 = inv_v1.clone();
-                inv_v2.cpu.name = Some("CPU-V2".into());
-                inv_slot_writer.set(InventoryState::Ready(inv_v2.clone()));
-                h.notify_inventory();
+                        // 3. Open & unpaused: notify_inventory with updated CPU triggers redraw.
+                        let mut inv_v2 = inv_v1.clone();
+                        inv_v2.cpu.name = Some("CPU-V2".into());
+                        inv_slot_writer.set(InventoryState::Ready(inv_v2.clone()));
+                        h.notify_inventory();
 
-                let v2_cpu_val = inspect_host(&tx, |c| {
-                    c.detail_scene()
-                        .unwrap()
-                        .layout
-                        .items
-                        .iter()
-                        .find_map(|item| match item {
-                            DetailLayoutItem::KeyValue(r) if r.key == "型号" => {
-                                Some(r.value.clone())
-                            }
-                            _ => None,
-                        })
-                });
-                assert_eq!(v2_cpu_val.as_deref(), Some("CPU-V2"));
+                        let v2_cpu_val = inspect_host(&tx, |c| {
+                            c.detail_scene().unwrap().layout.items.iter().find_map(
+                                |item| match item {
+                                    DetailLayoutItem::KeyValue(r) if r.key == "型号" => {
+                                        Some(r.value.clone())
+                                    }
+                                    _ => None,
+                                },
+                            )
+                        });
+                        assert_eq!(v2_cpu_val.as_deref(), Some("CPU-V2"));
 
-                // 4. Open & Render Paused: notify_inventory updates scene in memory but does NOT redraw.
-                tx.send(HostCmd::SessionLock { locked: true }).unwrap();
-                let mut inv_v3 = inv_v2;
-                inv_v3.cpu.name = Some("CPU-V3".into());
-                inv_slot_writer.set(InventoryState::Ready(inv_v3));
-                h.notify_inventory();
-                assert!(inspect_host(&tx, |c| c.is_render_paused()));
+                        // 4. Open & Render Paused: notify_inventory updates scene in memory but does NOT redraw.
+                        tx.send(HostCmd::SessionLock { locked: true }).unwrap();
+                        let mut inv_v3 = inv_v2;
+                        inv_v3.cpu.name = Some("CPU-V3".into());
+                        inv_slot_writer.set(InventoryState::Ready(inv_v3));
+                        h.notify_inventory();
+                        assert!(inspect_host(&tx, |c| c.is_render_paused()));
 
-                // 5. Unlock (exit Render Pause) -> renders CPU-V3 once.
-                tx.send(HostCmd::SessionLock { locked: false }).unwrap();
-                assert!(!inspect_host(&tx, |c| c.is_render_paused()));
+                        // 5. Unlock (exit Render Pause) -> renders CPU-V3 once.
+                        tx.send(HostCmd::SessionLock { locked: false }).unwrap();
+                        assert!(!inspect_host(&tx, |c| c.is_render_paused()));
 
-                h.request_exit();
-            }));
-        },
-        |_| {},
-    );
+                        h.request_exit();
+                    }));
+            },
+            |_| {},
+        );
     worker.unwrap().join().unwrap();
     assert!(res.is_ok());
 

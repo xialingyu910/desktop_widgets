@@ -129,7 +129,11 @@ impl FileWriterState {
         }
         if self.file.is_none() && self.logs_dir.is_dir() {
             let active_path = self.logs_dir.join(LOG_FILE_NAME);
-            if let Ok(file) = OpenOptions::new().create(true).append(true).open(active_path) {
+            if let Ok(file) = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(active_path)
+            {
                 self.current_size = file.metadata().map(|meta| meta.len()).unwrap_or(0);
                 self.file = Some(file);
             }
@@ -199,7 +203,10 @@ impl FileWriterState {
         self.rotation_backoff_until = Some(Instant::now() + ROTATION_RETRY_COOLDOWN);
         match OpenOptions::new().create(true).append(true).open(&active) {
             Ok(file) => {
-                self.current_size = file.metadata().map(|meta| meta.len()).unwrap_or(self.current_size);
+                self.current_size = file
+                    .metadata()
+                    .map(|meta| meta.len())
+                    .unwrap_or(self.current_size);
                 self.file = Some(file);
             }
             Err(_) => {
@@ -351,7 +358,10 @@ impl LogDispatcher {
             .active_sink
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if guard.as_ref().is_some_and(|active| Arc::ptr_eq(active, sink)) {
+        if guard
+            .as_ref()
+            .is_some_and(|active| Arc::ptr_eq(active, sink))
+        {
             *guard = None;
             true
         } else {
@@ -429,7 +439,9 @@ where
         .unwrap_or_else(|poisoned| poisoned.into_inner());
 
     if !allow_reinit && state.public_initialized {
-        return Err(ConfigError::Io("logging has already been initialized".into()));
+        return Err(ConfigError::Io(
+            "logging has already been initialized".into(),
+        ));
     }
 
     let (effective_level, source) = resolve_level(cli_override, config);

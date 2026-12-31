@@ -9,9 +9,7 @@ use contracts::{
 
 use crate::click_through::effective_click_through;
 use crate::compact_layout::CompactHitZone;
-use crate::desktop_layer::{
-    REVEAL_HIGHLIGHT_TICK_MS, RevealHighlight, RevealHighlightTransition,
-};
+use crate::desktop_layer::{REVEAL_HIGHLIGHT_TICK_MS, RevealHighlight, RevealHighlightTransition};
 use crate::detail_layout::{clamp_scroll_offset, scroll_delta_from_wheel, scroll_page_step};
 use crate::detail_model::{DetailCategory, next_displayed_inventory};
 use crate::detail_renderer::{DetailHitZone, DetailScene, DetailWindowHitTest, detail_hit_test};
@@ -128,7 +126,9 @@ impl WakeupShared {
             if guard.tray_notices.len() >= MAX_QUEUED_TRAY_NOTICES {
                 guard.tray_notices.pop_front();
             }
-            guard.tray_notices.push_back((title.to_owned(), body.to_owned()));
+            guard
+                .tray_notices
+                .push_back((title.to_owned(), body.to_owned()));
         }
         self.post_coalesced(&self.notice_dirty, WakeupMessage::TrayNotice);
     }
@@ -577,10 +577,10 @@ impl HostController {
         else {
             return false;
         };
-        if let Some(mon) = monitors
-            .iter()
-            .find(|m| m.device_path.eq_ignore_ascii_case(&new_anchor.monitor_device_path))
-        {
+        if let Some(mon) = monitors.iter().find(|m| {
+            m.device_path
+                .eq_ignore_ascii_case(&new_anchor.monitor_device_path)
+        }) {
             self.current_dpi = mon.dpi.max(1);
         }
         self.config.display_anchor = Some(new_anchor);
@@ -1667,7 +1667,8 @@ pub fn dispatch_exit_size_move<B: HostBackend + ?Sized>(
 ) -> bool {
     let monitors = backend.cached_monitors();
     let moved = controller.handle_exit_size_move(&monitors, final_rect_px);
-    if std::mem::take(&mut controller.pending_size_sync_after_drag) && !controller.end_session_handled
+    if std::mem::take(&mut controller.pending_size_sync_after_drag)
+        && !controller.end_session_handled
     {
         if controller.compact_visible && !controller.is_render_paused() {
             let _ = render_current_scene(backend, controller);
@@ -2022,7 +2023,8 @@ pub fn run_host_with_backend<B: HostBackend>(
             controller.config().display_anchor.is_none(),
         );
         run_with_device_recovery(&mut backend, &mut controller, |backend, controller, _| {
-            backend.sync_window_size(controller.scene().width_dip, controller.scene().height_dip)?;
+            backend
+                .sync_window_size(controller.scene().width_dip, controller.scene().height_dip)?;
             backend.render_frame(controller.scene())
         })
     };
@@ -2103,10 +2105,9 @@ mod win32 {
         CompactWindowHitTest, HostBackend, HostController, WakeupMessage, WakeupPoster, WindowInfo,
         dispatch_compact_click, dispatch_detail_close, dispatch_detail_dpi_changed,
         dispatch_detail_key_down, dispatch_detail_left_click, dispatch_detail_mouse_wheel,
-        dispatch_device_change,
-        dispatch_display_change, dispatch_display_power, dispatch_dpi_changed,
-        dispatch_end_session, dispatch_enter_size_move, dispatch_exit_size_move,
-        dispatch_menu_command, dispatch_moving, dispatch_power_suspend,
+        dispatch_device_change, dispatch_display_change, dispatch_display_power,
+        dispatch_dpi_changed, dispatch_end_session, dispatch_enter_size_move,
+        dispatch_exit_size_move, dispatch_menu_command, dispatch_moving, dispatch_power_suspend,
         dispatch_reveal_highlight_tick, dispatch_session_lock, dispatch_setting_change,
         dispatch_taskbar_created, dispatch_tray_left_click, dispatch_tray_retry_tick,
         dispatch_wakeup, dispatch_work_area_change,
@@ -2136,9 +2137,8 @@ mod win32 {
     impl ComGuard {
         fn init_sta() -> Self {
             // SAFETY: Single-threaded STA COM init for DirectComposition / Shell APIs on UI thread.
-            let hr = unsafe {
-                CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
-            };
+            let hr =
+                unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
             Self {
                 should_uninitialize: hr == S_OK || hr == S_FALSE,
             }
@@ -2792,7 +2792,9 @@ mod win32 {
             };
             let (width_px, height_px, effective_dpi) = windows.apply_placement(rect, dpi);
             if let Some(renderers) = self.gpu.windows_mut() {
-                renderers.compact.resize(width_px, height_px, effective_dpi)?;
+                renderers
+                    .compact
+                    .resize(width_px, height_px, effective_dpi)?;
             }
             Ok(())
         }

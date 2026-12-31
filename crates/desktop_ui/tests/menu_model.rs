@@ -115,14 +115,12 @@ fn menu_contains_shared_items_in_expected_order() {
     assert!(!top_checked);
     assert!(top_enabled);
 
-    let (lock_label, lock_checked, lock_enabled) =
-        find_action(&entries, MenuCommand::ToggleLocked);
+    let (lock_label, lock_checked, lock_enabled) = find_action(&entries, MenuCommand::ToggleLocked);
     assert_eq!(lock_label, "锁定位置");
     assert!(!lock_checked);
     assert!(lock_enabled);
 
-    let (ct_label, ct_checked, ct_enabled) =
-        find_action(&entries, MenuCommand::ToggleClickThrough);
+    let (ct_label, ct_checked, ct_enabled) = find_action(&entries, MenuCommand::ToggleClickThrough);
     assert_eq!(ct_label, "点击穿透（仅 Compact）");
     assert!(!ct_checked);
     assert!(ct_enabled);
@@ -352,10 +350,8 @@ fn metrics_submenu_disables_last_visible_category_and_rejects_disabling_it() {
     );
 
     // Toggling off GPU updates visible_metrics.gpu and emits exactly one full ConfigChanged.
-    let toggle_gpu = apply_menu_command(
-        &all_visible,
-        MenuCommand::ToggleMetric(MetricCategory::Gpu),
-    );
+    let toggle_gpu =
+        apply_menu_command(&all_visible, MenuCommand::ToggleMetric(MetricCategory::Gpu));
     let mut expected_no_gpu = all_visible.config.clone();
     expected_no_gpu.visible_metrics.gpu = false;
     assert_eq!(
@@ -776,23 +772,38 @@ fn theme_and_opacity_submenus_cover_all_presets_and_deduplicate_noop_clicks() {
         ]
     );
     assert_eq!(
-        find_action(opacity_menu, MenuCommand::SetOpacity(OpacityPreset::Opaque100)),
+        find_action(
+            opacity_menu,
+            MenuCommand::SetOpacity(OpacityPreset::Opaque100)
+        ),
         ("100%", false, true)
     );
     assert_eq!(
-        find_action(opacity_menu, MenuCommand::SetOpacity(OpacityPreset::Alpha85)),
+        find_action(
+            opacity_menu,
+            MenuCommand::SetOpacity(OpacityPreset::Alpha85)
+        ),
         ("85%", true, true)
     );
     assert_eq!(
-        find_action(opacity_menu, MenuCommand::SetOpacity(OpacityPreset::Alpha70)),
+        find_action(
+            opacity_menu,
+            MenuCommand::SetOpacity(OpacityPreset::Alpha70)
+        ),
         ("70%", false, true)
     );
     assert_eq!(
-        find_action(opacity_menu, MenuCommand::SetOpacity(OpacityPreset::Alpha50)),
+        find_action(
+            opacity_menu,
+            MenuCommand::SetOpacity(OpacityPreset::Alpha50)
+        ),
         ("50%", false, true)
     );
     assert_eq!(
-        find_action(opacity_menu, MenuCommand::SetOpacity(OpacityPreset::Alpha30)),
+        find_action(
+            opacity_menu,
+            MenuCommand::SetOpacity(OpacityPreset::Alpha30)
+        ),
         ("30%", false, true)
     );
 

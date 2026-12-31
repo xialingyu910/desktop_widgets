@@ -254,12 +254,7 @@ pub(crate) mod win32 {
 
     #[cfg(feature = "test-support")]
     impl DCompClickThroughProbe {
-        pub fn new(
-            hwnd: HWND,
-            width_px: u32,
-            height_px: u32,
-            dpi: u32,
-        ) -> Result<Self, UiError> {
+        pub fn new(hwnd: HWND, width_px: u32, height_px: u32, dpi: u32) -> Result<Self, UiError> {
             let mut gpu = crate::renderer::SharedGpuStack::new();
             gpu.init(crate::renderer::win32::SharedGpuDevices::new, |devices| {
                 crate::renderer::win32::DCompRenderer::new(devices, hwnd, width_px, height_px, dpi)
@@ -269,9 +264,10 @@ pub(crate) mod win32 {
         }
 
         pub fn render(&mut self, scene: &crate::renderer::CompactScene) -> Result<(), UiError> {
-            let (devices, renderer) = self.gpu.parts_mut().ok_or_else(|| {
-                UiError::RendererInitFailed("probe renderer unavailable".into())
-            })?;
+            let (devices, renderer) = self
+                .gpu
+                .parts_mut()
+                .ok_or_else(|| UiError::RendererInitFailed("probe renderer unavailable".into()))?;
             renderer
                 .render(devices, scene)
                 .map_err(crate::renderer::RenderError::into_ui_error)

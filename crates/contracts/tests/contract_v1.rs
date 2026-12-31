@@ -3,10 +3,10 @@ use std::time::Duration;
 use contracts::{
     AppConfig, AutostartStatus, ConfigLoadOutcome, ConfigWarning, CpuInventory, CpuMetrics,
     DiskMetrics, DisplayAnchor, EdgeAnchor, GpuDescriptor, GpuInventory, GpuMetrics,
-    HardwareInventory, InventoryState, LogLevel, LogicalVolumeInfo, MemoryInventory,
-    MemoryMetrics, MemoryModuleInfo, MetricSnapshot, MetricValue, MetricVisibility,
-    MetricsSelection, MotherboardBiosInventory, NetworkAdapterInventory, NetworkMetrics,
-    NicDescriptor, OpacityPreset, OsInventory, PhysicalDiskInfo, RefreshInterval, SCHEMA_VERSION,
+    HardwareInventory, InventoryState, LogLevel, LogicalVolumeInfo, MemoryInventory, MemoryMetrics,
+    MemoryModuleInfo, MetricSnapshot, MetricValue, MetricVisibility, MetricsSelection,
+    MotherboardBiosInventory, NetworkAdapterInventory, NetworkMetrics, NicDescriptor,
+    OpacityPreset, OsInventory, PhysicalDiskInfo, RefreshInterval, SCHEMA_VERSION,
     StorageInventory, StorageMode, ThemeMode, UiEvent, WindowLayer,
 };
 
@@ -156,13 +156,19 @@ fn metric_value_and_snapshot_semantics() {
         download_bytes_per_sec: 12_500_000,
         upload_bytes_per_sec: 2_500_000,
     };
+    assert_eq!(MetricValue::Available(net.clone()).as_option(), Some(&net));
     assert_eq!(
-        MetricValue::Available(net.clone()).as_option(),
-        Some(&net)
+        RefreshInterval::OneSec.as_duration(),
+        Duration::from_secs(1)
     );
-    assert_eq!(RefreshInterval::OneSec.as_duration(), Duration::from_secs(1));
-    assert_eq!(RefreshInterval::TwoSec.as_duration(), Duration::from_secs(2));
-    assert_eq!(RefreshInterval::FiveSec.as_duration(), Duration::from_secs(5));
+    assert_eq!(
+        RefreshInterval::TwoSec.as_duration(),
+        Duration::from_secs(2)
+    );
+    assert_eq!(
+        RefreshInterval::FiveSec.as_duration(),
+        Duration::from_secs(5)
+    );
     assert_eq!(OpacityPreset::Opaque100.alpha_percent(), 100);
     assert_eq!(OpacityPreset::Alpha30.alpha_percent(), 30);
 }
@@ -254,7 +260,13 @@ fn hardware_inventory_and_volume_boundaries() {
         cached: Some(inventory),
         reason: "WMI timed out".to_string(),
     };
-    assert!(matches!(failed, InventoryState::Failed { cached: Some(_), .. }));
+    assert!(matches!(
+        failed,
+        InventoryState::Failed {
+            cached: Some(_),
+            ..
+        }
+    ));
 }
 
 #[test]

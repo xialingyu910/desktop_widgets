@@ -13,11 +13,15 @@ const STARTUP_APPROVED_SUBKEY: &str = r"Explorer\StartupApproved\Run";
 const VALUE_NAME: &str = "DesktopWidgets";
 
 fn approved_enabled_bytes() -> Vec<u8> {
-    vec![0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
+    vec![
+        0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ]
 }
 
 fn approved_disabled_bytes() -> Vec<u8> {
-    vec![0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
+    vec![
+        0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ]
 }
 
 #[test]
@@ -38,7 +42,11 @@ fn query_autostart_maps_run_and_startup_approved_states_by_value_name_only() {
     );
 
     // Even if StartupApproved has a disabled marker, missing Run value still maps to Disabled.
-    reg.set_binary(STARTUP_APPROVED_SUBKEY, VALUE_NAME, approved_disabled_bytes());
+    reg.set_binary(
+        STARTUP_APPROVED_SUBKEY,
+        VALUE_NAME,
+        approved_disabled_bytes(),
+    );
     assert_eq!(
         service
             .query_autostart()
@@ -57,7 +65,11 @@ fn query_autostart_maps_run_and_startup_approved_states_by_value_name_only() {
     );
 
     // Odd first byte other than 0x03 (e.g., 0x07) also has LSB=1 -> DisabledBySystem.
-    reg.set_binary(STARTUP_APPROVED_SUBKEY, VALUE_NAME, vec![0x07, 0x00, 0x00, 0x00]);
+    reg.set_binary(
+        STARTUP_APPROVED_SUBKEY,
+        VALUE_NAME,
+        vec![0x07, 0x00, 0x00, 0x00],
+    );
     assert_eq!(
         service
             .query_autostart()
@@ -66,7 +78,11 @@ fn query_autostart_maps_run_and_startup_approved_states_by_value_name_only() {
     );
 
     // 3. StartupApproved with LSB=0 (e.g., 0x02 or 0x06) -> Enabled.
-    reg.set_binary(STARTUP_APPROVED_SUBKEY, VALUE_NAME, approved_enabled_bytes());
+    reg.set_binary(
+        STARTUP_APPROVED_SUBKEY,
+        VALUE_NAME,
+        approved_enabled_bytes(),
+    );
     assert_eq!(
         service
             .query_autostart()
@@ -86,9 +102,7 @@ fn query_autostart_maps_run_and_startup_approved_states_by_value_name_only() {
     reg.delete_value(STARTUP_APPROVED_SUBKEY, VALUE_NAME)
         .expect("clear StartupApproved");
     assert_eq!(
-        service
-            .query_autostart()
-            .expect("query with Run only"),
+        service.query_autostart().expect("query with Run only"),
         AutostartStatus::Enabled
     );
 }
@@ -97,7 +111,10 @@ fn query_autostart_maps_run_and_startup_approved_states_by_value_name_only() {
 fn sync_autostart_enables_with_quoted_exe_path_clears_disabled_flag_and_disables_both_values() {
     let exe_dir = TempDir::new().expect("create temp exe dir");
     let app_data = TempDir::new().expect("create temp appdata dir");
-    let exe_path = exe_dir.path().join("Desktop Widgets").join("desktop-widgets.exe");
+    let exe_path = exe_dir
+        .path()
+        .join("Desktop Widgets")
+        .join("desktop-widgets.exe");
     let reg = Arc::new(MemoryRegistry::new());
     let service = ConfigService::with_env(TestEnv::with_registry(
         exe_path.clone(),
@@ -106,11 +123,21 @@ fn sync_autostart_enables_with_quoted_exe_path_clears_disabled_flag_and_disables
     ));
 
     // Seed a system-disabled state pointing to an old binary.
-    reg.set_string(RUN_SUBKEY, VALUE_NAME, r#""C:\Old\desktop-widgets.exe" --flag"#)
-        .expect("seed stale Run value");
-    reg.set_binary(STARTUP_APPROVED_SUBKEY, VALUE_NAME, approved_disabled_bytes());
+    reg.set_string(
+        RUN_SUBKEY,
+        VALUE_NAME,
+        r#""C:\Old\desktop-widgets.exe" --flag"#,
+    )
+    .expect("seed stale Run value");
+    reg.set_binary(
+        STARTUP_APPROVED_SUBKEY,
+        VALUE_NAME,
+        approved_disabled_bytes(),
+    );
     assert_eq!(
-        service.query_autostart().expect("query seeded disabled state"),
+        service
+            .query_autostart()
+            .expect("query seeded disabled state"),
         AutostartStatus::DisabledBySystem
     );
 
@@ -134,7 +161,11 @@ fn sync_autostart_enables_with_quoted_exe_path_clears_disabled_flag_and_disables
     );
 
     // Seed StartupApproved again to confirm sync_autostart(false) removes both values.
-    reg.set_binary(STARTUP_APPROVED_SUBKEY, VALUE_NAME, approved_disabled_bytes());
+    reg.set_binary(
+        STARTUP_APPROVED_SUBKEY,
+        VALUE_NAME,
+        approved_disabled_bytes(),
+    );
     let status = service
         .sync_autostart(false)
         .expect("sync_autostart(false) should succeed");
@@ -144,7 +175,8 @@ fn sync_autostart_enables_with_quoted_exe_path_clears_disabled_flag_and_disables
         AutostartStatus::Disabled
     );
     assert_eq!(
-        reg.get_string(RUN_SUBKEY, VALUE_NAME).expect("read Run after disable"),
+        reg.get_string(RUN_SUBKEY, VALUE_NAME)
+            .expect("read Run after disable"),
         None
     );
     assert_eq!(
@@ -159,7 +191,11 @@ fn reconcile_does_nothing_when_run_value_is_absent() {
     let exe_dir = TempDir::new().expect("create temp exe dir");
     let app_data = TempDir::new().expect("create temp appdata dir");
     let reg = Arc::new(MemoryRegistry::new());
-    reg.set_binary(STARTUP_APPROVED_SUBKEY, VALUE_NAME, approved_disabled_bytes());
+    reg.set_binary(
+        STARTUP_APPROVED_SUBKEY,
+        VALUE_NAME,
+        approved_disabled_bytes(),
+    );
 
     let service = ConfigService::with_env(TestEnv::with_registry(
         exe_dir.path().join("desktop-widgets.exe"),
@@ -171,7 +207,10 @@ fn reconcile_does_nothing_when_run_value_is_absent() {
         .reconcile_autostart_on_startup()
         .expect("reconcile with absent Run value");
     assert_eq!(status, AutostartStatus::Disabled);
-    assert_eq!(reg.get_string(RUN_SUBKEY, VALUE_NAME).expect("read Run"), None);
+    assert_eq!(
+        reg.get_string(RUN_SUBKEY, VALUE_NAME).expect("read Run"),
+        None
+    );
     assert_eq!(
         reg.get_binary(STARTUP_APPROVED_SUBKEY, VALUE_NAME)
             .expect("read StartupApproved"),
@@ -183,7 +222,10 @@ fn reconcile_does_nothing_when_run_value_is_absent() {
 fn reconcile_updates_run_value_when_recorded_target_file_no_longer_exists() {
     let exe_dir = TempDir::new().expect("create temp exe dir");
     let app_data = TempDir::new().expect("create temp appdata dir");
-    let current_exe = exe_dir.path().join("New Folder").join("desktop-widgets.exe");
+    let current_exe = exe_dir
+        .path()
+        .join("New Folder")
+        .join("desktop-widgets.exe");
     let expected_cmd = format!("\"{}\"", current_exe.display());
 
     let missing_simple = exe_dir.path().join("missing.exe");
@@ -213,7 +255,11 @@ fn reconcile_updates_run_value_when_recorded_target_file_no_longer_exists() {
         let status = service
             .reconcile_autostart_on_startup()
             .expect("reconcile missing target");
-        assert_eq!(status, AutostartStatus::Enabled, "for stale command: {stale}");
+        assert_eq!(
+            status,
+            AutostartStatus::Enabled,
+            "for stale command: {stale}"
+        );
         assert_eq!(
             reg.get_string(RUN_SUBKEY, VALUE_NAME).expect("read Run"),
             Some(expected_cmd.clone()),
@@ -340,7 +386,8 @@ fn reconcile_expands_env_vars_in_run_path_preserving_existing_and_updating_missi
         .expect("reconcile missing %ENV_VAR% target");
     assert_eq!(status, AutostartStatus::Enabled);
     assert_eq!(
-        reg.get_string(RUN_SUBKEY, VALUE_NAME).expect("read updated Run"),
+        reg.get_string(RUN_SUBKEY, VALUE_NAME)
+            .expect("read updated Run"),
         Some(expected_current_cmd)
     );
 }
@@ -357,9 +404,17 @@ fn reconcile_preserves_disabled_by_system_flag_whether_target_missing_or_present
     let reg_missing = Arc::new(MemoryRegistry::new());
     let missing_exe = old_dir.path().join("moved-away.exe");
     reg_missing
-        .set_string(RUN_SUBKEY, VALUE_NAME, &format!("\"{}\"", missing_exe.display()))
+        .set_string(
+            RUN_SUBKEY,
+            VALUE_NAME,
+            &format!("\"{}\"", missing_exe.display()),
+        )
         .expect("seed stale Run");
-    reg_missing.set_binary(STARTUP_APPROVED_SUBKEY, VALUE_NAME, approved_disabled_bytes());
+    reg_missing.set_binary(
+        STARTUP_APPROVED_SUBKEY,
+        VALUE_NAME,
+        approved_disabled_bytes(),
+    );
 
     let svc_missing = ConfigService::with_env(TestEnv::with_registry(
         current_exe.clone(),
@@ -373,7 +428,9 @@ fn reconcile_preserves_disabled_by_system_flag_whether_target_missing_or_present
         AutostartStatus::DisabledBySystem
     );
     assert_eq!(
-        reg_missing.get_string(RUN_SUBKEY, VALUE_NAME).expect("read updated Run"),
+        reg_missing
+            .get_string(RUN_SUBKEY, VALUE_NAME)
+            .expect("read updated Run"),
         Some(expected_new_cmd)
     );
     assert_eq!(
@@ -392,7 +449,11 @@ fn reconcile_preserves_disabled_by_system_flag_whether_target_missing_or_present
     reg_existing
         .set_string(RUN_SUBKEY, VALUE_NAME, &original_cmd)
         .expect("seed existing Run");
-    reg_existing.set_binary(STARTUP_APPROVED_SUBKEY, VALUE_NAME, approved_disabled_bytes());
+    reg_existing.set_binary(
+        STARTUP_APPROVED_SUBKEY,
+        VALUE_NAME,
+        approved_disabled_bytes(),
+    );
 
     let svc_existing = ConfigService::with_env(TestEnv::with_registry(
         current_exe,
@@ -406,7 +467,9 @@ fn reconcile_preserves_disabled_by_system_flag_whether_target_missing_or_present
         AutostartStatus::DisabledBySystem
     );
     assert_eq!(
-        reg_existing.get_string(RUN_SUBKEY, VALUE_NAME).expect("read Run"),
+        reg_existing
+            .get_string(RUN_SUBKEY, VALUE_NAME)
+            .expect("read Run"),
         Some(original_cmd)
     );
     assert_eq!(
@@ -433,7 +496,9 @@ fn memory_registry_fault_injection_surfaces_config_error_registry() {
     let query_err = service
         .query_autostart()
         .expect_err("query should fail on read error");
-    assert!(matches!(query_err, ConfigError::Registry(ref msg) if msg.contains("simulated read denied")));
+    assert!(
+        matches!(query_err, ConfigError::Registry(ref msg) if msg.contains("simulated read denied"))
+    );
 
     let reconcile_read_err = service
         .reconcile_autostart_on_startup()
@@ -445,20 +510,28 @@ fn memory_registry_fault_injection_surfaces_config_error_registry() {
     reg.set_read_error(None);
 
     // Seed a Run value whose target file is missing so reconcile attempts a write.
-    reg.set_string(RUN_SUBKEY, VALUE_NAME, r#""C:\Missing\desktop-widgets.exe""#)
-        .expect("seed missing Run path");
+    reg.set_string(
+        RUN_SUBKEY,
+        VALUE_NAME,
+        r#""C:\Missing\desktop-widgets.exe""#,
+    )
+    .expect("seed missing Run path");
 
     // Write failure -> sync_autostart(true/false) and reconcile update return ConfigError::Registry.
     reg.set_write_error(Some("simulated write denied".into()));
     let enable_err = service
         .sync_autostart(true)
         .expect_err("sync_autostart(true) should fail on write error");
-    assert!(matches!(enable_err, ConfigError::Registry(ref msg) if msg.contains("simulated write denied")));
+    assert!(
+        matches!(enable_err, ConfigError::Registry(ref msg) if msg.contains("simulated write denied"))
+    );
 
     let disable_err = service
         .sync_autostart(false)
         .expect_err("sync_autostart(false) should fail on write error");
-    assert!(matches!(disable_err, ConfigError::Registry(ref msg) if msg.contains("simulated write denied")));
+    assert!(
+        matches!(disable_err, ConfigError::Registry(ref msg) if msg.contains("simulated write denied"))
+    );
 
     let reconcile_write_err = service
         .reconcile_autostart_on_startup()
@@ -538,7 +611,9 @@ fn read_only_portable_directory_does_not_block_autostart_registry_operations() {
 
     // Autostart registry operations must remain unaffected.
     assert_eq!(
-        service.query_autostart().expect("query in read-only portable"),
+        service
+            .query_autostart()
+            .expect("query in read-only portable"),
         AutostartStatus::Disabled
     );
     assert_eq!(
@@ -617,7 +692,10 @@ mod windows_real_registry {
         let reg = scratch.registry();
         let exe_dir = TempDir::new().expect("create temp exe dir");
         let app_data = TempDir::new().expect("create temp appdata dir");
-        let exe_path = exe_dir.path().join("Desktop Widgets").join("desktop-widgets.exe");
+        let exe_path = exe_dir
+            .path()
+            .join("Desktop Widgets")
+            .join("desktop-widgets.exe");
         let expected_quoted = format!("\"{}\"", exe_path.display());
 
         let service = ConfigService::with_env(TestEnv::with_registry(
@@ -646,11 +724,14 @@ mod windows_real_registry {
             AutostartStatus::Enabled
         );
         assert_eq!(
-            service.query_autostart().expect("query enabled in real HKCU"),
+            service
+                .query_autostart()
+                .expect("query enabled in real HKCU"),
             AutostartStatus::Enabled
         );
         assert_eq!(
-            reg.get_string(RUN_SUBKEY, VALUE_NAME).expect("read Run REG_SZ"),
+            reg.get_string(RUN_SUBKEY, VALUE_NAME)
+                .expect("read Run REG_SZ"),
             Some(expected_quoted.clone())
         );
         assert_eq!(
@@ -660,8 +741,12 @@ mod windows_real_registry {
         );
 
         // 3. StartupApproved with LSB=0 (0x02) -> still Enabled.
-        reg.set_binary(STARTUP_APPROVED_SUBKEY, VALUE_NAME, &approved_enabled_bytes())
-            .expect("seed enabled StartupApproved REG_BINARY");
+        reg.set_binary(
+            STARTUP_APPROVED_SUBKEY,
+            VALUE_NAME,
+            &approved_enabled_bytes(),
+        )
+        .expect("seed enabled StartupApproved REG_BINARY");
         assert_eq!(
             service
                 .query_autostart()
@@ -670,8 +755,12 @@ mod windows_real_registry {
         );
 
         // 4. StartupApproved with LSB=1 (0x03) -> DisabledBySystem.
-        reg.set_binary(STARTUP_APPROVED_SUBKEY, VALUE_NAME, &approved_disabled_bytes())
-            .expect("seed disabled StartupApproved REG_BINARY");
+        reg.set_binary(
+            STARTUP_APPROVED_SUBKEY,
+            VALUE_NAME,
+            &approved_disabled_bytes(),
+        )
+        .expect("seed disabled StartupApproved REG_BINARY");
         assert_eq!(
             service
                 .query_autostart()
@@ -698,13 +787,18 @@ mod windows_real_registry {
             None
         );
         assert_eq!(
-            reg.get_string(RUN_SUBKEY, VALUE_NAME).expect("read Run after re-enable"),
+            reg.get_string(RUN_SUBKEY, VALUE_NAME)
+                .expect("read Run after re-enable"),
             Some(expected_quoted)
         );
 
         // 6. Disabling deletes both Run and StartupApproved -> Disabled.
-        reg.set_binary(STARTUP_APPROVED_SUBKEY, VALUE_NAME, &approved_disabled_bytes())
-            .expect("re-seed StartupApproved before disable");
+        reg.set_binary(
+            STARTUP_APPROVED_SUBKEY,
+            VALUE_NAME,
+            &approved_disabled_bytes(),
+        )
+        .expect("re-seed StartupApproved before disable");
         assert_eq!(
             service
                 .sync_autostart(false)
@@ -716,7 +810,8 @@ mod windows_real_registry {
             AutostartStatus::Disabled
         );
         assert_eq!(
-            reg.get_string(RUN_SUBKEY, VALUE_NAME).expect("Run should be deleted"),
+            reg.get_string(RUN_SUBKEY, VALUE_NAME)
+                .expect("Run should be deleted"),
             None
         );
         assert_eq!(
@@ -728,7 +823,7 @@ mod windows_real_registry {
 
     #[test]
     fn real_hkcu_registry_reconciles_moved_binary_without_preemption_and_preserves_disabled_by_system()
-    {
+     {
         let scratch = ScratchRegistryGuard::new("reconcile");
         let reg = scratch.registry();
         let old_dir = TempDir::new().expect("create old portable dir");
@@ -736,7 +831,10 @@ mod windows_real_registry {
         let app_data = TempDir::new().expect("create temp appdata dir");
 
         let old_exe = old_dir.path().join("desktop-widgets.exe");
-        let new_exe = new_dir.path().join("Moved Folder").join("desktop-widgets.exe");
+        let new_exe = new_dir
+            .path()
+            .join("Moved Folder")
+            .join("desktop-widgets.exe");
         fs::write(&old_exe, b"old-binary").expect("create old exe on disk");
 
         let old_quoted = format!("\"{}\"", old_exe.display());
@@ -745,8 +843,12 @@ mod windows_real_registry {
         // Seed Run pointing to existing old_exe and mark DisabledBySystem.
         reg.set_string(RUN_SUBKEY, VALUE_NAME, &old_quoted)
             .expect("seed Run with existing old exe");
-        reg.set_binary(STARTUP_APPROVED_SUBKEY, VALUE_NAME, &approved_disabled_bytes())
-            .expect("seed DisabledBySystem");
+        reg.set_binary(
+            STARTUP_APPROVED_SUBKEY,
+            VALUE_NAME,
+            &approved_disabled_bytes(),
+        )
+        .expect("seed DisabledBySystem");
 
         let service = ConfigService::with_env(TestEnv::with_registry(
             new_exe,
@@ -762,7 +864,8 @@ mod windows_real_registry {
             AutostartStatus::DisabledBySystem
         );
         assert_eq!(
-            reg.get_string(RUN_SUBKEY, VALUE_NAME).expect("read Run after no-op reconcile"),
+            reg.get_string(RUN_SUBKEY, VALUE_NAME)
+                .expect("read Run after no-op reconcile"),
             Some(old_quoted)
         );
         assert_eq!(
@@ -780,7 +883,8 @@ mod windows_real_registry {
             AutostartStatus::DisabledBySystem
         );
         assert_eq!(
-            reg.get_string(RUN_SUBKEY, VALUE_NAME).expect("read Run after move reconcile"),
+            reg.get_string(RUN_SUBKEY, VALUE_NAME)
+                .expect("read Run after move reconcile"),
             Some(new_quoted)
         );
         assert_eq!(
@@ -822,8 +926,12 @@ mod windows_real_registry {
             let reg = scratch.registry();
             reg.set_string(RUN_SUBKEY, VALUE_NAME, r#""C:\App\desktop-widgets.exe""#)
                 .expect("seed Run value before panic");
-            reg.set_binary(STARTUP_APPROVED_SUBKEY, VALUE_NAME, &approved_disabled_bytes())
-                .expect("seed StartupApproved before panic");
+            reg.set_binary(
+                STARTUP_APPROVED_SUBKEY,
+                VALUE_NAME,
+                &approved_disabled_bytes(),
+            )
+            .expect("seed StartupApproved before panic");
 
             let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
                 let _guard = scratch;

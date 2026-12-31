@@ -127,7 +127,11 @@ impl IoPillContent {
     fn has_two_detail_lines(&self) -> bool {
         matches!(
             self,
-            Self::Rates { .. } | Self::Unavailable { reason: Some(_), .. }
+            Self::Rates { .. }
+                | Self::Unavailable {
+                    reason: Some(_),
+                    ..
+                }
         )
     }
 }
@@ -547,9 +551,9 @@ fn layout_io_pills(specs: Vec<IoPillSpec>, top_y: f32) -> Vec<IoPillLayout> {
         1 => {
             let spec = specs.into_iter().next().expect("checked len == 1");
             let height = match &spec.content {
-                IoPillContent::Unavailable { reason: Some(_), .. } => {
-                    IO_FULL_WIDTH_REASON_HEIGHT_DIP
-                }
+                IoPillContent::Unavailable {
+                    reason: Some(_), ..
+                } => IO_FULL_WIDTH_REASON_HEIGHT_DIP,
                 _ => IO_FULL_WIDTH_SINGLE_LINE_HEIGHT_DIP,
             };
             vec![IoPillLayout {
@@ -628,7 +632,12 @@ fn layout_footer(
     let detail_x = CARD_PAD_X_DIP + CONTENT_WIDTH_DIP - DETAIL_BUTTON_WIDTH_DIP;
     let detail_button = DetailButtonLayout {
         label: "详细 ↗",
-        rect: DipRect::new(detail_x, row_top_y, DETAIL_BUTTON_WIDTH_DIP, FOOTER_ROW_HEIGHT_DIP),
+        rect: DipRect::new(
+            detail_x,
+            row_top_y,
+            DETAIL_BUTTON_WIDTH_DIP,
+            FOOTER_ROW_HEIGHT_DIP,
+        ),
     };
 
     FooterLayout {

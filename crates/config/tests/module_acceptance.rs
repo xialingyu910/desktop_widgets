@@ -78,7 +78,12 @@ impl Drop for DenyWriteGuard {
 fn dir_entry_names(dir: &Path) -> Vec<String> {
     let mut names: Vec<String> = fs::read_dir(dir)
         .expect("read dir entries")
-        .map(|e| e.expect("dir entry").file_name().to_string_lossy().into_owned())
+        .map(|e| {
+            e.expect("dir entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
         .collect();
     names.sort();
     names
@@ -166,7 +171,9 @@ fn portable_marker_ignores_and_never_modifies_existing_appdata_config() {
         click_through: true,
         ..AppConfig::default()
     };
-    service.save(&updated).expect("save in portable marker mode");
+    service
+        .save(&updated)
+        .expect("save in portable marker mode");
 
     assert_eq!(
         fs::read_to_string(&appdata_cfg_path).expect("read appdata config.toml"),
@@ -175,7 +182,10 @@ fn portable_marker_ignores_and_never_modifies_existing_appdata_config() {
     );
     assert!(exe_dir.path().join("config.toml").is_file());
     assert_eq!(
-        service.load_or_init().expect("reload portable marker config").config,
+        service
+            .load_or_init()
+            .expect("reload portable marker config")
+            .config,
         updated
     );
 }
@@ -397,8 +407,11 @@ fn schema_version_boundaries_zero_current_max_and_invalid_types() {
         let app_data = TempDir::new().expect("create temp appdata dir");
         let dir = app_data.path().join("DesktopWidgets");
         fs::create_dir_all(&dir).expect("create dir");
-        fs::write(dir.join("config.toml"), "schema_version = 0\nlocked = true\n")
-            .expect("write schema_version = 0");
+        fs::write(
+            dir.join("config.toml"),
+            "schema_version = 0\nlocked = true\n",
+        )
+        .expect("write schema_version = 0");
 
         let service = ConfigService::with_env(TestEnv::new(
             exe_dir.path().join("desktop-widgets.exe"),
@@ -510,8 +523,13 @@ fn newer_schema_in_writable_portable_mode_preserves_file_until_explicit_save() {
         refresh_interval: RefreshInterval::TwoSec,
         ..AppConfig::default()
     };
-    service.save(&updated).expect("explicit save in portable mode");
-    assert_eq!(fs::read_to_string(&bak_path).expect("read bak"), future_toml);
+    service
+        .save(&updated)
+        .expect("explicit save in portable mode");
+    assert_eq!(
+        fs::read_to_string(&bak_path).expect("read bak"),
+        future_toml
+    );
     let reloaded = service.load_or_init().expect("reload after save");
     assert_eq!(reloaded.warning, None);
     assert_eq!(reloaded.config, updated);
@@ -736,9 +754,14 @@ fn round_trip_every_c05_enum_variant_and_field_boundary() {
         }),
         ..AppConfig::default()
     };
-    service.save(&anchor_none_cfg).expect("save EdgeAnchor::None");
+    service
+        .save(&anchor_none_cfg)
+        .expect("save EdgeAnchor::None");
     assert_eq!(
-        service.load_or_init().expect("reload EdgeAnchor::None").config,
+        service
+            .load_or_init()
+            .expect("reload EdgeAnchor::None")
+            .config,
         anchor_none_cfg
     );
 }
@@ -757,7 +780,9 @@ fn empty_config_toml_and_partial_display_anchor_default_cleanly() {
             exe_dir.path().join("desktop-widgets.exe"),
             app_data.path().to_path_buf(),
         ));
-        let loaded = service.load_or_init().expect("empty config.toml should load defaults");
+        let loaded = service
+            .load_or_init()
+            .expect("empty config.toml should load defaults");
         assert_eq!(loaded.warning, None);
         assert_eq!(loaded.config, AppConfig::default());
     }
@@ -856,7 +881,11 @@ fn autostart_edge_bytes_run_type_mismatch_and_external_single_source_of_truth() 
     );
 
     // StartupApproved with 0x01 (odd) -> DisabledBySystem.
-    reg.set_binary(STARTUP_APPROVED_SUBKEY, VALUE_NAME, vec![0x01, 0x00, 0x00, 0x00]);
+    reg.set_binary(
+        STARTUP_APPROVED_SUBKEY,
+        VALUE_NAME,
+        vec![0x01, 0x00, 0x00, 0x00],
+    );
     assert_eq!(
         service.query_autostart().expect("0x01 disabled"),
         AutostartStatus::DisabledBySystem
@@ -865,7 +894,9 @@ fn autostart_edge_bytes_run_type_mismatch_and_external_single_source_of_truth() 
     // StartupApproved with empty binary slice -> must not panic (no odd disabled byte -> Enabled).
     reg.set_binary(STARTUP_APPROVED_SUBKEY, VALUE_NAME, vec![]);
     assert_eq!(
-        service.query_autostart().expect("empty binary StartupApproved"),
+        service
+            .query_autostart()
+            .expect("empty binary StartupApproved"),
         AutostartStatus::Enabled
     );
 
@@ -882,7 +913,10 @@ fn autostart_edge_bytes_run_type_mismatch_and_external_single_source_of_truth() 
     assert!(matches!(reconcile_err, ConfigError::Registry(ref m) if !m.is_empty()));
 
     // config.toml remained untouched across all autostart operations.
-    assert_eq!(fs::read(&cfg_path).expect("read config.toml after"), cfg_before);
+    assert_eq!(
+        fs::read(&cfg_path).expect("read config.toml after"),
+        cfg_before
+    );
 }
 
 #[test]
@@ -928,7 +962,12 @@ fn log_level_all_five_variants_via_config_and_cli_override() {
         (None, Some(LogLevel::Info), 3usize, "INFO"),
         (None, Some(LogLevel::Debug), 4usize, "DEBUG"),
         (None, Some(LogLevel::Trace), 5usize, "TRACE"),
-        (Some(LogLevel::Debug), Some(LogLevel::Trace), 4usize, "DEBUG"),
+        (
+            Some(LogLevel::Debug),
+            Some(LogLevel::Trace),
+            4usize,
+            "DEBUG",
+        ),
         (Some(LogLevel::Warn), Some(LogLevel::Debug), 2usize, "WARN"),
         (Some(LogLevel::Info), Some(LogLevel::Error), 3usize, "INFO"),
     ];
@@ -955,8 +994,8 @@ fn log_level_all_five_variants_via_config_and_cli_override() {
         log::trace!(target: "lvl_matrix", "m-trace");
         drop(handle);
 
-        let content = fs::read_to_string(service.logs_dir().join("desktop-widgets.log"))
-            .expect("read log");
+        let content =
+            fs::read_to_string(service.logs_dir().join("desktop-widgets.log")).expect("read log");
         let header = content.lines().next().expect("header line");
         assert!(
             header.contains(expected_label),
@@ -1109,7 +1148,10 @@ fn log_redaction_strips_mac_guid_and_user_profile_while_preserving_diagnostics()
         "AABBCCDD-EEFF-0011-2233-445566778899",
         "SecretUser",
     ] {
-        assert!(!content.contains(secret), "secret {secret} leaked:\n{content}");
+        assert!(
+            !content.contains(secret),
+            "secret {secret} leaked:\n{content}"
+        );
     }
 
     assert!(

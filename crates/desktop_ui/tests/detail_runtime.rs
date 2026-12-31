@@ -99,17 +99,9 @@ enum RuntimeCmd {
     Wakeup(WakeupMessage),
     ClickCompactDetail,
     Menu(MenuCommand),
-    SettingChange {
-        system_is_light: bool,
-    },
-    DetailDpiChanged {
-        dpi: u32,
-        suggested_rect: PixelRect,
-    },
-    CompactDpiChanged {
-        dpi: u32,
-        suggested_rect: PixelRect,
-    },
+    SettingChange { system_is_light: bool },
+    DetailDpiChanged { dpi: u32, suggested_rect: PixelRect },
+    CompactDpiChanged { dpi: u32, suggested_rect: PixelRect },
     DetailClose,
     SessionLock(bool),
     PowerSuspend(bool),
@@ -208,7 +200,11 @@ impl HostBackend for RuntimeFakeBackend {
 
     fn recreate_renderer(&mut self) -> Result<(), UiError> {
         self.log.recreate_count.fetch_add(1, Ordering::SeqCst);
-        self.log.ops.lock().unwrap().push(RuntimeOp::RecreateRenderer);
+        self.log
+            .ops
+            .lock()
+            .unwrap()
+            .push(RuntimeOp::RecreateRenderer);
         match self.faults.recreate.lock().unwrap().pop_front() {
             Some(res) => res,
             None => Ok(()),
@@ -311,7 +307,9 @@ impl HostBackend for RuntimeFakeBackend {
                                 btn.y + btn.height * 0.5,
                             )
                         }
-                        RuntimeCmd::Menu(command) => dispatch_menu_command(self, controller, command),
+                        RuntimeCmd::Menu(command) => {
+                            dispatch_menu_command(self, controller, command)
+                        }
                         RuntimeCmd::SettingChange { system_is_light } => {
                             self.system_is_light = system_is_light;
                             dispatch_setting_change(self, controller)
@@ -365,11 +363,7 @@ impl HostBackend for RuntimeFakeBackend {
 
     fn destroy_windows(&mut self) {
         self.log.destroyed_windows.store(true, Ordering::SeqCst);
-        self.log
-            .ops
-            .lock()
-            .unwrap()
-            .push(RuntimeOp::DestroyWindows);
+        self.log.ops.lock().unwrap().push(RuntimeOp::DestroyWindows);
     }
 }
 
@@ -415,7 +409,10 @@ fn theme_setting_change_and_menu_set_theme_repaint_both_views_and_respect_explic
                 // Open Detail View while system is Dark.
                 tx.send(RuntimeCmd::ClickCompactDetail).unwrap();
                 assert_eq!(
-                    inspect(&tx, |c| (c.scene().theme, c.detail_scene().map(|s| s.theme))),
+                    inspect(&tx, |c| (
+                        c.scene().theme,
+                        c.detail_scene().map(|s| s.theme)
+                    )),
                     (ResolvedTheme::Dark, Some(ResolvedTheme::Dark))
                 );
 
@@ -425,7 +422,10 @@ fn theme_setting_change_and_menu_set_theme_repaint_both_views_and_respect_explic
                 })
                 .unwrap();
                 assert_eq!(
-                    inspect(&tx, |c| (c.scene().theme, c.detail_scene().map(|s| s.theme))),
+                    inspect(&tx, |c| (
+                        c.scene().theme,
+                        c.detail_scene().map(|s| s.theme)
+                    )),
                     (ResolvedTheme::Light, Some(ResolvedTheme::Light))
                 );
 
@@ -451,7 +451,10 @@ fn theme_setting_change_and_menu_set_theme_repaint_both_views_and_respect_explic
                 tx.send(RuntimeCmd::Menu(MenuCommand::SetTheme(ThemeMode::Dark)))
                     .unwrap();
                 assert_eq!(
-                    inspect(&tx, |c| (c.scene().theme, c.detail_scene().map(|s| s.theme))),
+                    inspect(&tx, |c| (
+                        c.scene().theme,
+                        c.detail_scene().map(|s| s.theme)
+                    )),
                     (ResolvedTheme::Dark, Some(ResolvedTheme::Dark))
                 );
 
@@ -469,7 +472,10 @@ fn theme_setting_change_and_menu_set_theme_repaint_both_views_and_respect_explic
                 })
                 .unwrap();
                 assert_eq!(
-                    inspect(&tx, |c| (c.scene().theme, c.detail_scene().map(|s| s.theme))),
+                    inspect(&tx, |c| (
+                        c.scene().theme,
+                        c.detail_scene().map(|s| s.theme)
+                    )),
                     (ResolvedTheme::Dark, Some(ResolvedTheme::Dark))
                 );
                 assert_eq!(
@@ -484,7 +490,10 @@ fn theme_setting_change_and_menu_set_theme_repaint_both_views_and_respect_explic
                 tx.send(RuntimeCmd::Menu(MenuCommand::SetTheme(ThemeMode::Light)))
                     .unwrap();
                 assert_eq!(
-                    inspect(&tx, |c| (c.scene().theme, c.detail_scene().map(|s| s.theme))),
+                    inspect(&tx, |c| (
+                        c.scene().theme,
+                        c.detail_scene().map(|s| s.theme)
+                    )),
                     (ResolvedTheme::Light, Some(ResolvedTheme::Light))
                 );
 
@@ -510,7 +519,10 @@ fn theme_setting_change_and_menu_set_theme_repaint_both_views_and_respect_explic
                 tx.send(RuntimeCmd::Menu(MenuCommand::SetTheme(ThemeMode::System)))
                     .unwrap();
                 assert_eq!(
-                    inspect(&tx, |c| (c.scene().theme, c.detail_scene().map(|s| s.theme))),
+                    inspect(&tx, |c| (
+                        c.scene().theme,
+                        c.detail_scene().map(|s| s.theme)
+                    )),
                     (ResolvedTheme::Dark, Some(ResolvedTheme::Dark))
                 );
 
@@ -533,10 +545,7 @@ fn theme_setting_change_and_menu_set_theme_repaint_both_views_and_respect_explic
                 );
                 tx.send(RuntimeCmd::Menu(MenuCommand::ToggleCompactVisibility))
                     .unwrap();
-                assert_eq!(
-                    inspect(&tx, |c| c.scene().theme),
-                    ResolvedTheme::Light
-                );
+                assert_eq!(inspect(&tx, |c| c.scene().theme), ResolvedTheme::Light);
                 assert_eq!(
                     log_bg.compact_scenes.lock().unwrap().len(),
                     compact_before_hidden_flip + 1
@@ -701,7 +710,9 @@ fn detail_view_opens_at_secondary_144_dpi_and_handles_dpi_changed_with_device_lo
                     .recreate
                     .lock()
                     .unwrap()
-                    .push_back(Err(UiError::RendererInitFailed("transient rebuild 1".into())));
+                    .push_back(Err(UiError::RendererInitFailed(
+                        "transient rebuild 1".into(),
+                    )));
                 faults_bg.recreate.lock().unwrap().push_back(Ok(()));
 
                 tx.send(RuntimeCmd::DetailDpiChanged {
@@ -883,7 +894,10 @@ fn render_pause_keeps_detail_view_open_with_zero_renders_and_repaints_fresh_stat
     let recorded_events = events.lock().unwrap();
     assert_eq!(recorded_events.len(), 4);
     assert_eq!(recorded_events[0], UiEvent::RequestVolumeRefresh);
-    assert_eq!(recorded_events[1], UiEvent::PowerPauseChanged { paused: true });
+    assert_eq!(
+        recorded_events[1],
+        UiEvent::PowerPauseChanged { paused: true }
+    );
     assert!(matches!(
         recorded_events[2],
         UiEvent::ConfigChanged(ref cfg) if cfg.theme == ThemeMode::Light
@@ -1079,14 +1093,14 @@ fn device_lost_on_either_view_rebuilds_and_repaints_both_views_and_resets_shared
                 );
 
                 // Burst 3 (Compact WM_DPICHANGED placement DeviceLost): recovers and repaints both.
+                faults_bg.compact_placement.lock().unwrap().push_back(Err(
+                    RenderError::DeviceLost("DXGI_ERROR_DEVICE_RESET".into()),
+                ));
                 faults_bg
                     .compact_placement
                     .lock()
                     .unwrap()
-                    .push_back(Err(RenderError::DeviceLost(
-                        "DXGI_ERROR_DEVICE_RESET".into(),
-                    )));
-                faults_bg.compact_placement.lock().unwrap().push_back(Ok(()));
+                    .push_back(Ok(()));
                 faults_bg.recreate.lock().unwrap().push_back(Ok(()));
                 tx.send(RuntimeCmd::CompactDpiChanged {
                     dpi: 144,
@@ -1237,7 +1251,10 @@ fn device_lost_during_open_detail_window_and_initial_render_recovers_cleanly() {
         move |ev| events_cb.lock().unwrap().push(ev),
     );
     worker.unwrap().join().unwrap();
-    assert!(res.is_ok(), "open_detail_window recovery test failed: {res:?}");
+    assert!(
+        res.is_ok(),
+        "open_detail_window recovery test failed: {res:?}"
+    );
     assert_eq!(
         *events.lock().unwrap(),
         vec![UiEvent::RequestVolumeRefresh, UiEvent::RequestVolumeRefresh]
@@ -1286,7 +1303,8 @@ fn mixed_compact_and_detail_consecutive_failures_exhaust_at_three_and_teardown_c
                 }
 
                 snap_bg.set(Some(snapshot_with_cpu(91.0)));
-                tx.send(RuntimeCmd::Wakeup(WakeupMessage::Snapshot)).unwrap();
+                tx.send(RuntimeCmd::Wakeup(WakeupMessage::Snapshot))
+                    .unwrap();
             }));
         },
         |_| {},
@@ -1588,7 +1606,10 @@ fn open_detail_window_device_lost_then_fatal_repaints_compact_and_keeps_host_ali
         move |ev| events_cb.lock().unwrap().push(ev),
     );
     worker.unwrap().join().unwrap();
-    assert!(res.is_ok(), "host must remain alive after recoverable open failure: {res:?}");
+    assert!(
+        res.is_ok(),
+        "host must remain alive after recoverable open failure: {res:?}"
+    );
     assert!(
         events.lock().unwrap().is_empty(),
         "RequestVolumeRefresh must not be emitted when open_detail_window fails"
@@ -1677,4 +1698,3 @@ fn detail_dpi_changed_recomputes_exact_600x430_dip_dimensions_preserving_origin(
     worker.unwrap().join().unwrap();
     assert!(res.is_ok(), "detail DPI exact size test failed: {res:?}");
 }
-

@@ -53,10 +53,8 @@ impl NetworkChannel {
             }
         };
 
-        let physical: Vec<RawNetworkInterface> = raw_interfaces
-            .into_iter()
-            .filter(is_physical_nic)
-            .collect();
+        let physical: Vec<RawNetworkInterface> =
+            raw_interfaces.into_iter().filter(is_physical_nic).collect();
 
         let available_nics: Vec<NicDescriptor> = physical
             .iter()

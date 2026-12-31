@@ -56,11 +56,7 @@ impl DesktopShellTopology {
                 worker_w,
                 def_view,
                 progman,
-            } => {
-                hwnd == worker_w
-                    || hwnd == def_view
-                    || matches!(progman, Some(p) if hwnd == p)
-            }
+            } => hwnd == worker_w || hwnd == def_view || matches!(progman, Some(p) if hwnd == p),
             Self::Unavailable => false,
         }
     }
@@ -385,9 +381,7 @@ pub(crate) mod win32 {
         ERROR_CLASS_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows::Win32::UI::Accessibility::{
-        HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent,
-    };
+    use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, EVENT_SYSTEM_FOREGROUND, FindWindowExW,
         FindWindowW, GetClassNameW, GetForegroundWindow, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOP,
@@ -468,7 +462,9 @@ pub(crate) mod win32 {
                 .ok()
                 .filter(|h| !h.0.is_null())
                 .map(|h| h.0 as RawHwnd);
-            snapshot.worker_w_windows.push((next.0 as RawHwnd, def_view));
+            snapshot
+                .worker_w_windows
+                .push((next.0 as RawHwnd, def_view));
             prev = next;
         }
 
@@ -484,11 +480,9 @@ pub(crate) mod win32 {
     /// # Safety
     /// `wp_ptr` must be a valid, non-null `*mut WINDOWPOS` provided by Windows.
     pub(crate) unsafe fn handle_window_pos_changing(hwnd: HWND, wp_ptr: *mut WINDOWPOS) -> bool {
-        let Some(shared) = ACTIVE_DESKTOP_LAYER.with(|slot| {
-            slot.borrow()
-                .as_ref()
-                .and_then(Weak::upgrade)
-        }) else {
+        let Some(shared) =
+            ACTIVE_DESKTOP_LAYER.with(|slot| slot.borrow().as_ref().and_then(Weak::upgrade))
+        else {
             return false;
         };
 
@@ -545,7 +539,9 @@ pub(crate) mod win32 {
 
             let hook = install_foreground_hook();
             if hook.is_invalid() {
-                log::warn!("SetWinEventHook(EVENT_SYSTEM_FOREGROUND) failed; Win+D hook unavailable");
+                log::warn!(
+                    "SetWinEventHook(EVENT_SYSTEM_FOREGROUND) failed; Win+D hook unavailable"
+                );
             }
 
             let mut controller = Self { shared, hook };
@@ -683,11 +679,9 @@ pub(crate) mod win32 {
         if event != EVENT_SYSTEM_FOREGROUND || hwnd.0.is_null() {
             return;
         }
-        let Some(shared) = ACTIVE_DESKTOP_LAYER.with(|slot| {
-            slot.borrow()
-                .as_ref()
-                .and_then(Weak::upgrade)
-        }) else {
+        let Some(shared) =
+            ACTIVE_DESKTOP_LAYER.with(|slot| slot.borrow().as_ref().and_then(Weak::upgrade))
+        else {
             return;
         };
         process_foreground_event(&shared, hwnd);
@@ -873,4 +867,3 @@ pub(crate) mod win32 {
         unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
     }
 }
-

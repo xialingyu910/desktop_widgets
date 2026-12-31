@@ -218,12 +218,13 @@ pub(crate) mod win32 {
         D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT,
     };
     use windows::Win32::Graphics::Direct2D::{
-        D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
-        D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_ROUND,
-        D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
-        D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES1,
-        D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1CreateFactory, ID2D1Bitmap1, ID2D1Device,
-        ID2D1DeviceContext, ID2D1Factory1, ID2D1SolidColorBrush, ID2D1StrokeStyle1,
+        D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL,
+        D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
+        D2D1_CAP_STYLE_ROUND, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+        D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_ROUNDED_RECT,
+        D2D1_STROKE_STYLE_PROPERTIES1, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1CreateFactory,
+        ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1, ID2D1SolidColorBrush,
+        ID2D1StrokeStyle1,
     };
     use windows::Win32::Graphics::Direct3D::{
         D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_10_0,
@@ -256,13 +257,13 @@ pub(crate) mod win32 {
 
     use super::{CompactScene, RenderError, RendererBackendKind, select_d3d_device_with_fallback};
     use crate::UiError;
-    use crate::host_state::is_device_lost_hresult;
     use crate::compact_layout::{
         CARD_PAD_X_DIP, DipRect, IO_PILL_CORNER_RADIUS_DIP, IoPillContent, IoPillKind,
         IoPillLayout, RING_BOX_DIP, RING_SUB_LINE_GAP_DIP, RING_SUB_LINE_HEIGHT_DIP,
         RING_SUB_TOP_GAP_DIP, RING_TILE_CORNER_RADIUS_DIP, RING_TILE_PAD_TOP_DIP, RingKind,
         RingTileLayout,
     };
+    use crate::host_state::is_device_lost_hresult;
     use crate::theme::{Rgba, ThemePalette};
 
     pub(crate) const UI_FONT_FAMILY: PCWSTR = w!("Segoe UI Variable");
@@ -290,17 +291,16 @@ pub(crate) mod win32 {
 
     impl SharedGpuDevices {
         pub(crate) fn new() -> Result<Self, UiError> {
-            let (d3d_device, backend_kind) =
-                select_d3d_device_with_fallback(create_d3d11_device)?;
+            let (d3d_device, backend_kind) = select_d3d_device_with_fallback(create_d3d11_device)?;
             let dxgi_device: IDXGIDevice = d3d_device.cast().map_err(|e| {
                 UiError::RendererInitFailed(format!("failed to query IDXGIDevice: {e}"))
             })?;
 
             // SAFETY: Creating DXGI factory on the UI thread.
-            let dxgi_factory: IDXGIFactory2 =
-                unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }.map_err(|e| {
-                    UiError::RendererInitFailed(format!("CreateDXGIFactory2 failed: {e}"))
-                })?;
+            let dxgi_factory: IDXGIFactory2 = unsafe {
+                CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))
+            }
+            .map_err(|e| UiError::RendererInitFailed(format!("CreateDXGIFactory2 failed: {e}")))?;
 
             // SAFETY: Single-threaded D2D1 factory and D2D1 device bound to our DXGI device.
             let d2d_factory: ID2D1Factory1 =
@@ -318,10 +318,10 @@ pub(crate) mod win32 {
                 })?;
 
             // SAFETY: Shared DirectWrite factory is lightweight and valid for the process lifetime.
-            let dwrite_factory: IDWriteFactory =
-                unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }.map_err(|e| {
-                    UiError::RendererInitFailed(format!("DWriteCreateFactory failed: {e}"))
-                })?;
+            let dwrite_factory: IDWriteFactory = unsafe {
+                DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)
+            }
+            .map_err(|e| UiError::RendererInitFailed(format!("DWriteCreateFactory failed: {e}")))?;
 
             // SAFETY: Configuring OpenType `tnum` (tabular figures) typography shared by all views.
             let tabular_typography = unsafe { dwrite_factory.CreateTypography() }.map_err(|e| {
@@ -699,7 +699,9 @@ pub(crate) mod win32 {
             let clamped_w = width_px.max(1);
             let clamped_h = height_px.max(1);
             let effective_dpi = dpi.max(96);
-            if clamped_w == self.width_px && clamped_h == self.height_px && effective_dpi == self.dpi
+            if clamped_w == self.width_px
+                && clamped_h == self.height_px
+                && effective_dpi == self.dpi
             {
                 return Ok(());
             }
@@ -935,10 +937,8 @@ pub(crate) mod win32 {
                 } else {
                     palette.text_muted
                 };
-                let mut sub_y = tile.tile_rect.y
-                    + RING_TILE_PAD_TOP_DIP
-                    + RING_BOX_DIP
-                    + RING_SUB_TOP_GAP_DIP;
+                let mut sub_y =
+                    tile.tile_rect.y + RING_TILE_PAD_TOP_DIP + RING_BOX_DIP + RING_SUB_TOP_GAP_DIP;
                 let sub_x = tile.tile_rect.x + 3.0;
                 let sub_w = (tile.tile_rect.width - 6.0).max(1.0);
                 for line in &tile.sub_lines {
@@ -1494,8 +1494,10 @@ pub(crate) mod win32 {
             let hwnd_a = create_test_hwnd();
             let hwnd_b = create_test_hwnd();
 
-            let mut stack: SharedGpuStack<SharedGpuDevices, (DCompRenderer, Option<DCompRenderer>)> =
-                SharedGpuStack::new();
+            let mut stack: SharedGpuStack<
+                SharedGpuDevices,
+                (DCompRenderer, Option<DCompRenderer>),
+            > = SharedGpuStack::new();
 
             stack
                 .init(SharedGpuDevices::new, |devices| {

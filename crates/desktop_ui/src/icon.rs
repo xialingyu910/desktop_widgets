@@ -73,8 +73,7 @@ fn rasterize_tray_pixel(x: u32, y: u32, size: u32) -> [u8; 4] {
     let box_half = half - 0.5;
     let qx = dx.abs() - (box_half - corner_r);
     let qy = dy.abs() - (box_half - corner_r);
-    let sdf_box =
-        qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - corner_r;
+    let sdf_box = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - corner_r;
 
     if sdf_box > 0.75 {
         return [0, 0, 0, 0];

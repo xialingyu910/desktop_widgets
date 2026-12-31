@@ -141,10 +141,7 @@ fn format_pdh_cpu(sample: CpuPdhSample) -> MetricValue<CpuMetrics> {
 
     let frequency_ghz = match (sample.base_frequency_mhz, sample.performance_percent) {
         (Some(base_mhz), Some(perf_pct))
-            if base_mhz.is_finite()
-                && perf_pct.is_finite()
-                && base_mhz > 0.0
-                && perf_pct > 0.0 =>
+            if base_mhz.is_finite() && perf_pct.is_finite() && base_mhz > 0.0 && perf_pct > 0.0 =>
         {
             let ghz = (base_mhz * (perf_pct / 100.0)) / 1000.0;
             match sanitize_frequency_ghz(ghz) {

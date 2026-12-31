@@ -160,7 +160,6 @@ fn resolve_detail_placement_uses_compact_monitor_when_visible_and_primary_when_h
     assert_eq!(rect_hid.y, (1040 - 430) / 2);
 }
 
-
 // ---------------------------------------------------------------------------
 // Slice 2: Fake-backend lifecycle, single-instance, independence & teardown
 // ---------------------------------------------------------------------------

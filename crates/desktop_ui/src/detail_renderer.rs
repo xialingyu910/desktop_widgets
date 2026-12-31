@@ -419,7 +419,9 @@ pub(crate) mod win32 {
             let clamped_w = width_px.max(1);
             let clamped_h = height_px.max(1);
             let effective_dpi = dpi.max(96);
-            if clamped_w == self.width_px && clamped_h == self.height_px && effective_dpi == self.dpi
+            if clamped_w == self.width_px
+                && clamped_h == self.height_px
+                && effective_dpi == self.dpi
             {
                 return Ok(());
             }
@@ -440,7 +442,9 @@ pub(crate) mod win32 {
                         DXGI_FORMAT_B8G8R8A8_UNORM,
                         DXGI_SWAP_CHAIN_FLAG(0),
                     )
-                    .map_err(|e| classify_render_error("Detail IDXGISwapChain1::ResizeBuffers", e))?;
+                    .map_err(|e| {
+                        classify_render_error("Detail IDXGISwapChain1::ResizeBuffers", e)
+                    })?;
             }
 
             let target_bitmap =
@@ -574,7 +578,9 @@ pub(crate) mod win32 {
                 )
             } else {
                 (
-                    palette.subtle_surface.with_alpha(palette.subtle_surface.a * 0.45),
+                    palette
+                        .subtle_surface
+                        .with_alpha(palette.subtle_surface.a * 0.45),
                     palette.card_divider,
                     palette.text_muted,
                 )
@@ -640,11 +646,9 @@ pub(crate) mod win32 {
                         palette.warn_amber_border,
                         palette.warn_amber,
                     ),
-                    DetailStatusTone::Danger => (
-                        danger.with_alpha(0.16),
-                        danger.with_alpha(0.45),
-                        danger,
-                    ),
+                    DetailStatusTone::Danger => {
+                        (danger.with_alpha(0.16), danger.with_alpha(0.45), danger)
+                    }
                 };
                 let badge_rr = rounded_rect(badge.rect, DETAIL_STATUS_BADGE_CORNER_RADIUS_DIP, 0.5);
                 self.set_brush(badge_bg);
@@ -660,7 +664,8 @@ pub(crate) mod win32 {
                 self.draw_action_button(&scene.layout.refresh_button, palette);
 
                 // Close button (×) surface + crisp vector glyph.
-                let btn_rr = rounded_rect(scene.close_button_rect, CLOSE_BTN_CORNER_RADIUS_DIP, 0.5);
+                let btn_rr =
+                    rounded_rect(scene.close_button_rect, CLOSE_BTN_CORNER_RADIUS_DIP, 0.5);
                 self.set_brush(palette.subtle_surface);
                 self.d2d_context.FillRoundedRectangle(&btn_rr, &self.brush);
 
@@ -669,15 +674,27 @@ pub(crate) mod win32 {
                 let d = CLOSE_GLYPH_HALF_SIZE_DIP;
                 self.set_brush(palette.text_primary);
                 self.d2d_context.DrawLine(
-                    D2D_POINT_2F { x: cx - d, y: cy - d },
-                    D2D_POINT_2F { x: cx + d, y: cy + d },
+                    D2D_POINT_2F {
+                        x: cx - d,
+                        y: cy - d,
+                    },
+                    D2D_POINT_2F {
+                        x: cx + d,
+                        y: cy + d,
+                    },
                     &self.brush,
                     CLOSE_GLYPH_STROKE_WIDTH_DIP,
                     None,
                 );
                 self.d2d_context.DrawLine(
-                    D2D_POINT_2F { x: cx + d, y: cy - d },
-                    D2D_POINT_2F { x: cx - d, y: cy + d },
+                    D2D_POINT_2F {
+                        x: cx + d,
+                        y: cy - d,
+                    },
+                    D2D_POINT_2F {
+                        x: cx - d,
+                        y: cy + d,
+                    },
                     &self.brush,
                     CLOSE_GLYPH_STROKE_WIDTH_DIP,
                     None,

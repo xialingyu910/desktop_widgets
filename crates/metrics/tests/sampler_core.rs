@@ -139,12 +139,7 @@ impl ScriptedCpuFallbackProbe {
 
 impl CpuFallbackProbe for ScriptedCpuFallbackProbe {
     fn check_setup(&mut self) -> Result<(), ProbeError> {
-        self.state
-            .lock()
-            .unwrap()
-            .setup
-            .clone()
-            .unwrap_or(Ok(()))
+        self.state.lock().unwrap().setup.clone().unwrap_or(Ok(()))
     }
 
     fn read_system_times(&mut self) -> Result<SystemTimesSample, ProbeError> {

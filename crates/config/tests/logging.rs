@@ -40,19 +40,40 @@ fn assert_valid_log_line_format(line: &str) {
         bytes.len() >= 25,
         "log line too short for timestamp prefix: {line:?}"
     );
-    assert!(bytes[0..4].iter().all(u8::is_ascii_digit), "year in {line:?}");
+    assert!(
+        bytes[0..4].iter().all(u8::is_ascii_digit),
+        "year in {line:?}"
+    );
     assert_eq!(bytes[4], b'-', "dash1 in {line:?}");
-    assert!(bytes[5..7].iter().all(u8::is_ascii_digit), "month in {line:?}");
+    assert!(
+        bytes[5..7].iter().all(u8::is_ascii_digit),
+        "month in {line:?}"
+    );
     assert_eq!(bytes[7], b'-', "dash2 in {line:?}");
-    assert!(bytes[8..10].iter().all(u8::is_ascii_digit), "day in {line:?}");
+    assert!(
+        bytes[8..10].iter().all(u8::is_ascii_digit),
+        "day in {line:?}"
+    );
     assert_eq!(bytes[10], b' ', "date/time sep in {line:?}");
-    assert!(bytes[11..13].iter().all(u8::is_ascii_digit), "hour in {line:?}");
+    assert!(
+        bytes[11..13].iter().all(u8::is_ascii_digit),
+        "hour in {line:?}"
+    );
     assert_eq!(bytes[13], b':', "colon1 in {line:?}");
-    assert!(bytes[14..16].iter().all(u8::is_ascii_digit), "min in {line:?}");
+    assert!(
+        bytes[14..16].iter().all(u8::is_ascii_digit),
+        "min in {line:?}"
+    );
     assert_eq!(bytes[16], b':', "colon2 in {line:?}");
-    assert!(bytes[17..19].iter().all(u8::is_ascii_digit), "sec in {line:?}");
+    assert!(
+        bytes[17..19].iter().all(u8::is_ascii_digit),
+        "sec in {line:?}"
+    );
     assert_eq!(bytes[19], b'.', "dot in {line:?}");
-    assert!(bytes[20..23].iter().all(u8::is_ascii_digit), "millis in {line:?}");
+    assert!(
+        bytes[20..23].iter().all(u8::is_ascii_digit),
+        "millis in {line:?}"
+    );
     assert_eq!(bytes[23], b' ', "time/level sep in {line:?}");
 
     let rest = &line[24..];
@@ -90,18 +111,40 @@ fn level_priority_cli_overrides_config_which_overrides_warn_default() {
         // Must be flushed immediately per line (readable before LogHandle drops).
         let log_path = service.logs_dir().join("desktop-widgets.log");
         let content = fs::read_to_string(&log_path).expect("read log before drop");
-        assert!(content.contains("default-err-visible"), "content:\n{content}");
-        assert!(content.contains("default-warn-visible"), "content:\n{content}");
-        assert!(!content.contains("default-info-hidden"), "content:\n{content}");
-        assert!(!content.contains("default-debug-hidden"), "content:\n{content}");
-        assert!(!content.contains("default-trace-hidden"), "content:\n{content}");
+        assert!(
+            content.contains("default-err-visible"),
+            "content:\n{content}"
+        );
+        assert!(
+            content.contains("default-warn-visible"),
+            "content:\n{content}"
+        );
+        assert!(
+            !content.contains("default-info-hidden"),
+            "content:\n{content}"
+        );
+        assert!(
+            !content.contains("default-debug-hidden"),
+            "content:\n{content}"
+        );
+        assert!(
+            !content.contains("default-trace-hidden"),
+            "content:\n{content}"
+        );
 
         let lines: Vec<&str> = content.lines().collect();
-        assert!(lines.len() >= 3, "expected header + 2 log lines, got:\n{content}");
+        assert!(
+            lines.len() >= 3,
+            "expected header + 2 log lines, got:\n{content}"
+        );
         for line in &lines {
             assert_valid_log_line_format(line);
         }
-        assert!(lines[0].contains(env!("CARGO_PKG_VERSION")), "header: {}", lines[0]);
+        assert!(
+            lines[0].contains(env!("CARGO_PKG_VERSION")),
+            "header: {}",
+            lines[0]
+        );
         assert!(lines[0].contains("Standard"), "header: {}", lines[0]);
         assert!(lines[0].contains("WARN"), "header: {}", lines[0]);
         assert!(lines[0].contains("default"), "header: {}", lines[0]);
@@ -193,13 +236,21 @@ fn startup_header_is_written_even_at_error_level_and_replays_suppressed_warnings
     let content = fs::read_to_string(service.logs_dir().join("desktop-widgets.log"))
         .expect("read error-level log");
     let lines: Vec<&str> = content.lines().collect();
-    assert_eq!(lines.len(), 4, "expected header + 2 replayed warnings + 1 error:\n{content}");
+    assert_eq!(
+        lines.len(),
+        4,
+        "expected header + 2 replayed warnings + 1 error:\n{content}"
+    );
     for line in &lines {
         assert_valid_log_line_format(line);
     }
 
     // Line 0: startup header written unconditionally despite Error level.
-    assert!(lines[0].contains(env!("CARGO_PKG_VERSION")), "header: {}", lines[0]);
+    assert!(
+        lines[0].contains(env!("CARGO_PKG_VERSION")),
+        "header: {}",
+        lines[0]
+    );
     assert!(lines[0].contains("Standard"), "header: {}", lines[0]);
     assert!(lines[0].contains("ERROR"), "header: {}", lines[0]);
     assert!(lines[0].contains("cli"), "header: {}", lines[0]);
@@ -285,10 +336,15 @@ fn writer_redacts_mac_addresses_guids_in_device_paths_and_user_profile_paths() {
             "GUID {leaked} leaked into log:\n{content}"
         );
     }
-    assert!(content.contains(r"DISPLAY#DELA001#5&12345678&0&UID256#"), "content:\n{content}");
+    assert!(
+        content.contains(r"DISPLAY#DELA001#5&12345678&0&UID256#"),
+        "content:\n{content}"
+    );
 
     // No usernames remain and paths are rewritten to %USERPROFILE%\.
-    for leaked in ["Alice", "bob", "Carol", "John Doe", "张三", "Dave", "Eve", "Frank", "Grace"] {
+    for leaked in [
+        "Alice", "bob", "Carol", "John Doe", "张三", "Dave", "Eve", "Frank", "Grace",
+    ] {
         assert!(
             !content.contains(leaked),
             "username {leaked} leaked into log:\n{content}"
@@ -500,8 +556,11 @@ fn pre_write_size_check_rotates_existing_near_limit_log_before_writing_startup_h
     fs::create_dir_all(&logs_dir).expect("create logs dir");
 
     let seeded_size = (MAX_LOG_FILE_BYTES - 16) as usize;
-    fs::write(logs_dir.join("desktop-widgets.log"), vec![b'Z'; seeded_size])
-        .expect("seed near-limit active log");
+    fs::write(
+        logs_dir.join("desktop-widgets.log"),
+        vec![b'Z'; seeded_size],
+    )
+    .expect("seed near-limit active log");
 
     let handle = service
         .init_logging(Some(LogLevel::Warn), &AppConfig::default())
@@ -574,7 +633,10 @@ fn portable_writable_mode_writes_logs_under_exe_dir_and_records_portable_mode() 
     drop(handle);
 
     let log_path = exe_dir.path().join("logs").join("desktop-widgets.log");
-    assert!(log_path.is_file(), "portable log should live under exe_dir/logs");
+    assert!(
+        log_path.is_file(),
+        "portable log should live under exe_dir/logs"
+    );
     assert!(
         !app_data.path().join("DesktopWidgets").exists(),
         "portable logging must never touch %APPDATA%"
@@ -638,7 +700,9 @@ fn portable_read_only_returns_ok_without_creating_log_files_or_touching_appdata(
         exe_dir.path().join("desktop-widgets.exe"),
         app_data.path().to_path_buf(),
     ));
-    let loaded = service.load_or_init().expect("load read-only portable config");
+    let loaded = service
+        .load_or_init()
+        .expect("load read-only portable config");
     assert_eq!(loaded.storage_mode, StorageMode::PortableReadOnly);
 
     let handle = service
@@ -837,6 +901,3 @@ fn rotation_retries_transient_lock_and_handles_persistent_locks_without_data_los
         );
     }
 }
-
-
-
