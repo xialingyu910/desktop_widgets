@@ -1,0 +1,219 @@
+//! Live Windows desktop-session smoke tests for `desktop_ui`.
+//!
+//! Run explicitly in an interactive desktop session with:
+//! `cargo test -p desktop_ui --test desktop_smoke -- --ignored --test-threads=1`
+
+#![cfg(windows)]
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use contracts::{AppConfig, AutostartStatus, InventoryState, MetricSnapshot, MetricValue};
+use desktop_ui::{DesktopUiHost, StateReadSlot, UiWakeupHandle};
+use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::WindowsAndMessaging::{
+    FindWindowW, GWL_EXSTYLE, GWL_STYLE, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
+    IsWindow, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_MINIMIZEBOX,
+    WS_POPUP,
+};
+use windows::core::w;
+
+struct CountingSlot<T> {
+    value: Mutex<T>,
+    reads: AtomicUsize,
+}
+
+impl<T: Clone> CountingSlot<T> {
+    fn new(initial: T) -> Arc<Self> {
+        Arc::new(Self {
+            value: Mutex::new(initial),
+            reads: AtomicUsize::new(0),
+        })
+    }
+
+    fn set(&self, next: T) {
+        *self.value.lock().unwrap() = next;
+    }
+
+    fn read_count(&self) -> usize {
+        self.reads.load(Ordering::SeqCst)
+    }
+}
+
+impl<T: Clone + Send + Sync> StateReadSlot<T> for CountingSlot<T> {
+    fn read_latest(&self) -> T {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        self.value.lock().unwrap().clone()
+    }
+}
+
+fn sample_snapshot() -> MetricSnapshot {
+    MetricSnapshot {
+        cpu: MetricValue::Unsupported,
+        memory: MetricValue::Unsupported,
+        gpu: MetricValue::Unsupported,
+        disk: MetricValue::Unsupported,
+        network: MetricValue::Unsupported,
+        available_gpus: Vec::new(),
+        available_nics: Vec::new(),
+    }
+}
+
+#[test]
+#[ignore = "requires interactive Windows desktop session"]
+fn smoke_host_lifecycle_focus_coalescing_and_clean_exit() {
+    let ui_thread_id = thread::current().id();
+    let snap_slot = CountingSlot::new(None);
+    let inv_slot = CountingSlot::new(InventoryState::Loading);
+
+    let snap_slot_bg = Arc::clone(&snap_slot);
+    let mut observed_compact_hwnd = HWND(std::ptr::null_mut());
+    let mut observed_host_hwnd = HWND(std::ptr::null_mut());
+    let mut saved_handle: Option<UiWakeupHandle> = None;
+    let mut worker: Option<thread::JoinHandle<()>> = None;
+
+    let result = DesktopUiHost::run_message_loop(
+        AppConfig::default(),
+        AutostartStatus::Disabled,
+        Arc::clone(&snap_slot) as Arc<dyn StateReadSlot<Option<MetricSnapshot>>>,
+        Arc::clone(&inv_slot) as Arc<dyn StateReadSlot<InventoryState>>,
+        |handle| {
+            assert_eq!(
+                thread::current().id(),
+                ui_thread_id,
+                "on_ready must execute on the UI thread"
+            );
+
+            // Inspect the real Win32 windows created by DesktopUiHost.
+            // SAFETY: Read-only Win32 window queries for the classes created on this thread.
+            unsafe {
+                observed_host_hwnd = FindWindowW(w!("DesktopWidgetsHostWindow"), None)
+                    .expect("host window must exist when on_ready runs");
+                observed_compact_hwnd = FindWindowW(w!("DesktopWidgetsCompactWindow"), None)
+                    .expect("compact view window must exist when on_ready runs");
+
+                let style = GetWindowLongPtrW(observed_compact_hwnd, GWL_STYLE) as u32;
+                let ex_style = GetWindowLongPtrW(observed_compact_hwnd, GWL_EXSTYLE) as u32;
+
+                assert_ne!(style & WS_POPUP.0, 0, "compact view must use WS_POPUP");
+                assert_eq!(
+                    style & WS_MINIMIZEBOX.0,
+                    0,
+                    "compact view must NOT have WS_MINIMIZEBOX"
+                );
+                assert_ne!(
+                    ex_style & WS_EX_TOOLWINDOW.0,
+                    0,
+                    "compact view must have WS_EX_TOOLWINDOW"
+                );
+                assert_ne!(
+                    ex_style & WS_EX_NOACTIVATE.0,
+                    0,
+                    "compact view must have WS_EX_NOACTIVATE"
+                );
+                assert_ne!(
+                    ex_style & WS_EX_NOREDIRECTIONBITMAP.0,
+                    0,
+                    "compact view must have WS_EX_NOREDIRECTIONBITMAP"
+                );
+
+                // Must never steal foreground focus on initial show.
+                let fg = GetForegroundWindow();
+                assert_ne!(
+                    fg, observed_compact_hwnd,
+                    "compact view must not steal foreground focus"
+                );
+
+                // Width must match 288 DIP at the window's effective DPI.
+                let dpi = GetDpiForWindow(observed_compact_hwnd).max(96);
+                let expected_width = (288.0_f32 * dpi as f32 / 96.0).round() as i32;
+                let mut rect = RECT::default();
+                GetWindowRect(observed_compact_hwnd, &mut rect)
+                    .expect("GetWindowRect must succeed");
+                assert_eq!(
+                    rect.right - rect.left,
+                    expected_width,
+                    "compact card width must equal 288 DIP scaled to {dpi} DPI"
+                );
+            }
+
+            saved_handle = Some(handle.clone());
+            let bg_handle = handle.clone();
+            worker = Some(thread::spawn(move || {
+                // Burst 8 snapshot notifications from a background thread to verify coalescing.
+                snap_slot_bg.set(Some(sample_snapshot()));
+                for _ in 0..8 {
+                    bg_handle.notify_snapshot();
+                }
+                bg_handle.notify_inventory();
+                bg_handle.notify_autostart(AutostartStatus::Enabled);
+                bg_handle.show_tray_notice("Desktop Widgets", "Smoke notice");
+                bg_handle.reveal_compact_view();
+
+                thread::sleep(Duration::from_millis(120));
+                bg_handle.request_exit();
+            }));
+        },
+        |_| {},
+    );
+
+    if let Some(join) = worker {
+        join.join().expect("background worker thread panicked");
+    }
+
+    assert!(result.is_ok(), "run_message_loop failed: {result:?}");
+
+    // Both HWNDs must be destroyed before run_message_loop returns.
+    // SAFETY: `IsWindow` safely returns false for destroyed handles.
+    unsafe {
+        assert!(
+            !IsWindow(observed_compact_hwnd).as_bool(),
+            "compact view HWND was leaked after exit"
+        );
+        assert!(
+            !IsWindow(observed_host_hwnd).as_bool(),
+            "host HWND was leaked after exit"
+        );
+    }
+
+    // Initial read (1) + coalesced background burst (>=1, < 1 + 8).
+    let reads = snap_slot.read_count();
+    assert!(
+        (2..9).contains(&reads),
+        "expected coalesced snapshot reads in 2..9, observed {reads}"
+    );
+
+    // Late handle calls after teardown must remain safe no-ops.
+    let handle = saved_handle.expect("on_ready should have run");
+    handle.notify_snapshot();
+    handle.cleanup_tray_best_effort();
+    handle.request_exit();
+}
+
+#[test]
+#[ignore = "requires interactive Windows desktop session"]
+fn smoke_sync_request_exit_inside_on_ready() {
+    let snap_slot = CountingSlot::new(None);
+    let inv_slot = CountingSlot::new(InventoryState::Loading);
+
+    let start = Instant::now();
+    let result = DesktopUiHost::run_message_loop(
+        AppConfig::default(),
+        AutostartStatus::Disabled,
+        snap_slot,
+        inv_slot,
+        |handle| {
+            handle.request_exit();
+        },
+        |_| {},
+    );
+
+    assert!(result.is_ok(), "sync exit failed: {result:?}");
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "sync request_exit inside on_ready took too long"
+    );
+}

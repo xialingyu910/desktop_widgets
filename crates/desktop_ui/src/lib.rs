@@ -1,7 +1,32 @@
+mod host;
+mod renderer;
+mod theme;
+mod window;
+
 use std::fmt;
 use std::sync::Arc;
 
 use contracts::{AppConfig, AutostartStatus, InventoryState, MetricSnapshot, UiEvent};
+
+use crate::host::WakeupShared;
+
+/// Opt-in test seam exposing internal pure-logic helpers and fault-injection hooks.
+#[cfg(feature = "test-support")]
+pub mod test_support {
+    pub use crate::host::{
+        HostBackend, HostController, WakeupAction, WakeupMessage, WakeupPoster, WindowInfo,
+        dispatch_wakeup, run_host_with_backend,
+    };
+    pub use crate::renderer::{
+        CompactScene, RendererBackendKind, select_d3d_device_with_fallback,
+    };
+    pub use crate::theme::{ResolvedTheme, Rgba, ThemePalette, resolve_theme};
+    pub use crate::window::{
+        COMPACT_CARD_BORDER_WIDTH_DIP, COMPACT_CARD_CORNER_RADIUS_DIP,
+        COMPACT_CARD_DEFAULT_HEIGHT_DIP, COMPACT_CARD_WIDTH_DIP, FALLBACK_INSET_DIP, PixelRect,
+        WorkAreaRect, dip_to_px, fallback_placement_rect,
+    };
+}
 
 /// Read-only latest-value slot polled by the UI thread on wakeup (`C-04@v1`).
 pub trait StateReadSlot<T>: Send + Sync {
@@ -11,7 +36,7 @@ pub trait StateReadSlot<T>: Send + Sync {
 /// Thread-safe handle used by background workers to wake the UI thread (`C-04@v1`).
 #[derive(Clone)]
 pub struct UiWakeupHandle {
-    _private: (),
+    shared: Arc<WakeupShared>,
 }
 
 /// Failure modes for the Win32/Direct2D desktop UI host (`C-04@v1`).
@@ -43,43 +68,71 @@ pub struct DesktopUiHost;
 
 impl DesktopUiHost {
     pub fn run_message_loop(
-        _initial_config: AppConfig,
-        _initial_autostart: AutostartStatus,
-        _snapshot_slot: Arc<dyn StateReadSlot<Option<MetricSnapshot>>>,
-        _inventory_slot: Arc<dyn StateReadSlot<InventoryState>>,
-        _on_ready: impl FnOnce(UiWakeupHandle),
-        _on_event: impl FnMut(UiEvent) + 'static,
+        initial_config: AppConfig,
+        initial_autostart: AutostartStatus,
+        snapshot_slot: Arc<dyn StateReadSlot<Option<MetricSnapshot>>>,
+        inventory_slot: Arc<dyn StateReadSlot<InventoryState>>,
+        on_ready: impl FnOnce(UiWakeupHandle),
+        on_event: impl FnMut(UiEvent) + 'static,
     ) -> Result<(), UiError> {
-        todo!("C-04@v1: DesktopUiHost::run_message_loop")
+        #[cfg(windows)]
+        {
+            host::run_win32_message_loop(
+                initial_config,
+                initial_autostart,
+                snapshot_slot,
+                inventory_slot,
+                on_ready,
+                on_event,
+            )
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (
+                initial_config,
+                initial_autostart,
+                snapshot_slot,
+                inventory_slot,
+                on_ready,
+                on_event,
+            );
+            Err(UiError::WindowInitFailed(
+                "desktop_ui requires Windows".into(),
+            ))
+        }
     }
 }
 
 impl UiWakeupHandle {
+    pub(crate) fn from_shared(shared: Arc<WakeupShared>) -> Self {
+        Self { shared }
+    }
+
     pub fn notify_snapshot(&self) {
-        todo!("C-04@v1: UiWakeupHandle::notify_snapshot")
+        self.shared.notify_snapshot();
     }
 
     pub fn notify_inventory(&self) {
-        todo!("C-04@v1: UiWakeupHandle::notify_inventory")
+        self.shared.notify_inventory();
     }
 
-    pub fn notify_autostart(&self, _status: AutostartStatus) {
-        todo!("C-04@v1: UiWakeupHandle::notify_autostart")
+    pub fn notify_autostart(&self, status: AutostartStatus) {
+        self.shared.notify_autostart(status);
     }
 
-    pub fn show_tray_notice(&self, _title: &str, _body: &str) {
-        todo!("C-04@v1: UiWakeupHandle::show_tray_notice")
+    pub fn show_tray_notice(&self, title: &str, body: &str) {
+        self.shared.show_tray_notice(title, body);
     }
 
     pub fn reveal_compact_view(&self) {
-        todo!("C-04@v1: UiWakeupHandle::reveal_compact_view")
+        self.shared.reveal_compact_view();
     }
 
     pub fn request_exit(&self) {
-        todo!("C-04@v1: UiWakeupHandle::request_exit")
+        self.shared.request_exit();
     }
 
     pub fn cleanup_tray_best_effort(&self) {
-        todo!("C-04@v1: UiWakeupHandle::cleanup_tray_best_effort")
+        self.shared.cleanup_tray_best_effort();
     }
 }
