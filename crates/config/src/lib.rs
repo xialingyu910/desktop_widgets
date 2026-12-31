@@ -1,12 +1,30 @@
+mod autostart;
+mod env;
+mod logging;
+mod service;
+mod storage;
+
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 use contracts::{AppConfig, AutostartStatus, ConfigLoadOutcome, LogLevel};
 
-/// Guard handle that flushes rolling file logs on drop (`C-03@v1`).
-pub struct LogHandle {
-    _private: (),
+use crate::env::SystemEnv;
+use crate::service::ConfigService as ServiceCore;
+
+pub use crate::logging::LogHandle;
+
+/// Opt-in test seam exposing [`ConfigService::with_env`] and external OS
+/// environment doubles for black-box integration testing of `C-03@v1`.
+#[cfg(feature = "test-support")]
+pub mod test_support {
+    pub use crate::env::{ConfigEnv, MemoryRegistry, RegistryStore, SystemEnv, TestEnv};
+    pub use crate::service::ConfigService;
 }
+
+#[cfg(feature = "test-support")]
+pub use crate::service::ConfigService;
 
 /// Failure modes for configuration, autostart, and logging operations.
 #[derive(Debug)]
@@ -24,7 +42,10 @@ impl fmt::Display for ConfigError {
                 write!(f, "portable storage directory is read-only: {path}")
             }
             Self::SchemaTooNew { found_version } => {
-                write!(f, "config schema version {found_version} is newer than supported")
+                write!(
+                    f,
+                    "config schema version {found_version} is newer than supported"
+                )
             }
             Self::Io(msg) => write!(f, "config I/O error: {msg}"),
             Self::Registry(msg) => write!(f, "autostart registry error: {msg}"),
@@ -34,33 +55,39 @@ impl fmt::Display for ConfigError {
 
 impl std::error::Error for ConfigError {}
 
-pub fn load_or_init() -> Result<ConfigLoadOutcome, ConfigError> {
-    todo!("C-03@v1: load_or_init")
+static GLOBAL_SERVICE: OnceLock<ServiceCore<SystemEnv>> = OnceLock::new();
+
+fn global_service() -> &'static ServiceCore<SystemEnv> {
+    GLOBAL_SERVICE.get_or_init(ServiceCore::system)
 }
 
-pub fn save(_config: &AppConfig) -> Result<(), ConfigError> {
-    todo!("C-03@v1: save")
+pub fn load_or_init() -> Result<ConfigLoadOutcome, ConfigError> {
+    global_service().load_or_init()
+}
+
+pub fn save(config: &AppConfig) -> Result<(), ConfigError> {
+    global_service().save(config)
 }
 
 pub fn query_autostart() -> Result<AutostartStatus, ConfigError> {
-    todo!("C-03@v1: query_autostart")
+    global_service().query_autostart()
 }
 
-pub fn sync_autostart(_enabled: bool) -> Result<AutostartStatus, ConfigError> {
-    todo!("C-03@v1: sync_autostart")
+pub fn sync_autostart(enabled: bool) -> Result<AutostartStatus, ConfigError> {
+    global_service().sync_autostart(enabled)
 }
 
 pub fn reconcile_autostart_on_startup() -> Result<AutostartStatus, ConfigError> {
-    todo!("C-03@v1: reconcile_autostart_on_startup")
+    global_service().reconcile_autostart_on_startup()
 }
 
 pub fn init_logging(
-    _cli_override: Option<LogLevel>,
-    _config: &AppConfig,
+    cli_override: Option<LogLevel>,
+    config: &AppConfig,
 ) -> Result<LogHandle, ConfigError> {
-    todo!("C-03@v1: init_logging")
+    global_service().init_logging(cli_override, config)
 }
 
 pub fn logs_dir() -> PathBuf {
-    todo!("C-03@v1: logs_dir")
+    global_service().logs_dir()
 }
