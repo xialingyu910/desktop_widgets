@@ -13,6 +13,10 @@ use crate::ports::{
     SystemClock, UiHost, UiNotifier,
 };
 use crate::settings_worker::{SETTINGS_SHUTDOWN_TIMEOUT, SettingsWorkerHandle};
+use crate::single_instance::{
+    NoopSingleInstancePort, SingleInstanceAcquisition, SingleInstancePort, SingleInstancePrimary,
+    WakeupRelay, Win32SingleInstancePort,
+};
 use crate::slot::OverwriteSlot;
 
 /// Info log line emitted in `on_ready` right after the first frame is presented
@@ -249,11 +253,9 @@ fn current_wakeup<U: Clone>(shared: &Mutex<RuntimeShared<U>>) -> Option<U> {
         .clone()
 }
 
-/// Runs the full application lifecycle with injected seams and returns the
-/// process exit code (`0` on normal exit, `1` on fatal `UiError`).
-///
-/// The logging guard is dropped explicitly before returning so buffered log
-/// lines are flushed and the file sink is closed before `std::process::exit`.
+/// Runs the full application lifecycle with injected seams and a no-op
+/// single-instance guard (suitable for deterministic tests that run in parallel
+/// without contending on OS mutexes).
 pub fn run_app<P, F, I, H, C, B, S>(
     args: impl IntoIterator<Item = impl AsRef<str>>,
     ports: RuntimePorts<P, F, I, H, C, B, S>,
@@ -267,6 +269,40 @@ where
     B: ClipboardPort,
     S: ShellPort,
 {
+    run_app_with_single_instance(args, ports, NoopSingleInstancePort)
+}
+
+/// Runs the full application lifecycle with injected seams and a
+/// [`SingleInstancePort`], returning the process exit code (`0` on normal exit
+/// or secondary-instance handoff, `1` on fatal `UiError`).
+///
+/// The single-instance check runs before configuration loading or logging
+/// initialization. The listener thread is shut down and the logging guard is
+/// dropped explicitly before releasing the primary single-instance guard and
+/// returning.
+pub fn run_app_with_single_instance<P, F, I, H, C, B, S, G>(
+    args: impl IntoIterator<Item = impl AsRef<str>>,
+    ports: RuntimePorts<P, F, I, H, C, B, S>,
+    single_instance: G,
+) -> i32
+where
+    P: ConfigPort,
+    F: MetricsSamplerFactory,
+    I: InventoryScanning,
+    H: UiHost,
+    C: Clock,
+    B: ClipboardPort,
+    S: ShellPort,
+    G: SingleInstancePort,
+{
+    let primary_guard = match single_instance.acquire() {
+        SingleInstanceAcquisition::Primary(guard) => guard,
+        SingleInstanceAcquisition::AlreadyRunning => {
+            let _ = single_instance.notify_primary();
+            return 0;
+        }
+    };
+
     let RuntimePorts {
         config: config_port,
         sampler_factory,
@@ -277,6 +313,17 @@ where
         shell,
     } = ports;
 
+    let wakeup_relay = WakeupRelay::<H::Notifier>::new();
+    let relay_for_listener = wakeup_relay.clone();
+    let (listener_guard, listener_warning) =
+        match primary_guard.start_listener(Arc::new(move || relay_for_listener.trigger())) {
+            Ok(guard) => (Some(guard), None),
+            Err(err) => (
+                None,
+                Some(format!("failed to start Instance Wakeup listener: {err}")),
+            ),
+        };
+
     let cli = parse_cli_args(args);
     let BootstrapState {
         config,
@@ -284,6 +331,9 @@ where
         log_guard,
         startup_notices,
     } = bootstrap(&cli, &config_port);
+    if let Some(warning) = listener_warning {
+        log::warn!("{warning}");
+    }
     let logs_dir = config_port.logs_dir();
 
     let snapshot_slot = Arc::new(OverwriteSlot::new(None));
@@ -294,6 +344,7 @@ where
     let on_ready_shared = Arc::clone(&shared);
     let on_ready_snapshot_slot = Arc::clone(&snapshot_slot);
     let on_ready_inventory_slot = Arc::clone(&inventory_slot);
+    let on_ready_wakeup_relay = wakeup_relay.clone();
     let selection = config.selection.clone();
     let refresh_interval = config.refresh_interval;
 
@@ -332,10 +383,13 @@ where
             let mut guard = on_ready_shared
                 .lock()
                 .unwrap_or_else(|err| err.into_inner());
-            guard.wakeup = Some(wakeup);
+            guard.wakeup = Some(wakeup.clone());
             guard.metrics_worker = Some(metrics_worker);
             guard.inventory_worker = Some(inventory_worker);
             guard.settings_worker = Some(settings_worker);
+            drop(guard);
+
+            on_ready_wakeup_relay.attach(wakeup);
         },
         move |event| match event {
             UiEvent::ConfigChanged(new_cfg) => handle_config_changed(&on_event_shared, new_cfg),
@@ -373,6 +427,8 @@ where
         },
     );
 
+    wakeup_relay.detach();
+    drop(listener_guard);
     stop_workers(&shared);
 
     let exit_code = match ui_result {
@@ -387,13 +443,15 @@ where
     };
 
     drop(log_guard);
+    drop(primary_guard);
     exit_code
 }
 
 /// Production entrypoint wiring only real providers (`config`, `metrics`,
-/// `inventory`, `desktop_ui`, Win32 clipboard/shell, `SystemClock`).
+/// `inventory`, `desktop_ui`, Win32 clipboard/shell, Win32 single-instance
+/// Mutex + `HWND_MESSAGE` listener, `SystemClock`).
 pub fn run_production(args: impl IntoIterator<Item = impl AsRef<str>>) -> i32 {
-    run_app(
+    run_app_with_single_instance(
         args,
         RuntimePorts {
             config: RealConfigPort,
@@ -404,5 +462,6 @@ pub fn run_production(args: impl IntoIterator<Item = impl AsRef<str>>) -> i32 {
             clipboard: RealClipboardPort,
             shell: RealShellPort,
         },
+        Win32SingleInstancePort::default(),
     )
 }
