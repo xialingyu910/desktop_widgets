@@ -1,7 +1,7 @@
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
-use contracts::{AppConfig, AutostartStatus, ConfigLoadOutcome, LogLevel};
+use contracts::{AppConfig, AutostartStatus, ConfigLoadOutcome, ConfigWarning, LogLevel};
 
 use crate::env::{ConfigEnv, SystemEnv};
 use crate::storage::StorageLocation;
@@ -12,6 +12,7 @@ use crate::{ConfigError, LogHandle, autostart, logging, storage};
 pub struct ConfigService<E: ConfigEnv> {
     env: E,
     storage_location: OnceLock<StorageLocation>,
+    suppressed_warnings: Mutex<Vec<ConfigWarning>>,
 }
 
 impl ConfigService<SystemEnv> {
@@ -25,6 +26,7 @@ impl<E: ConfigEnv> ConfigService<E> {
         Self {
             env,
             storage_location: OnceLock::new(),
+            suppressed_warnings: Mutex::new(Vec::new()),
         }
     }
 
@@ -43,7 +45,33 @@ impl<E: ConfigEnv> ConfigService<E> {
 
     pub fn load_or_init(&self) -> Result<ConfigLoadOutcome, ConfigError> {
         let location = self.resolve_location()?;
-        storage::load_or_init(location)
+        let result = storage::load_or_init(location)?;
+        let mut suppressed = self
+            .suppressed_warnings
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *suppressed = result.suppressed_warnings;
+        Ok(result.outcome)
+    }
+
+    /// Drains load-time warnings that lost the single `ConfigLoadOutcome.warning`
+    /// priority slot so `init_logging` (#37) can replay them as `WARN` lines.
+    #[allow(dead_code)]
+    pub(crate) fn take_suppressed_warnings(&self) -> Vec<ConfigWarning> {
+        let mut suppressed = self
+            .suppressed_warnings
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        std::mem::take(&mut *suppressed)
+    }
+
+    /// Inspects suppressed load-time warnings buffered for post-logging replay.
+    #[cfg(feature = "test-support")]
+    pub fn suppressed_warnings(&self) -> Vec<ConfigWarning> {
+        self.suppressed_warnings
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     pub fn save(&self, config: &AppConfig) -> Result<(), ConfigError> {
