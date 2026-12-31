@@ -338,6 +338,13 @@ pub trait UiNotifier: Clone + Send + Sync + 'static {
     fn reveal_compact_view(&self);
     fn request_exit(&self);
     fn cleanup_tray_best_effort(&self);
+
+    /// Registers this handle with the global panic hook once `on_ready` runs
+    /// so fatal panics can remove the tray icon on a best-effort basis.
+    ///
+    /// Test doubles inherit this no-op default so parallel unit tests never
+    /// mutate process-wide panic-hook state.
+    fn register_for_panic_tray_cleanup(&self) {}
 }
 
 impl UiNotifier for UiWakeupHandle {
@@ -367,6 +374,10 @@ impl UiNotifier for UiWakeupHandle {
 
     fn cleanup_tray_best_effort(&self) {
         UiWakeupHandle::cleanup_tray_best_effort(self);
+    }
+
+    fn register_for_panic_tray_cleanup(&self) {
+        crate::panic_hook::register_tray_cleanup_handle(self.clone());
     }
 }
 

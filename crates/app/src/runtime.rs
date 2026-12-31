@@ -357,6 +357,7 @@ where
         snapshot_slot,
         inventory_slot,
         move |wakeup| {
+            wakeup.register_for_panic_tray_cleanup();
             log::info!("{ON_READY_LOG_MARKER}");
 
             for notice in startup_notices {
