@@ -1,6 +1,6 @@
 use std::sync::{Arc, Mutex};
 
-use contracts::{AppConfig, AutostartStatus, InventoryState, UiEvent};
+use contracts::{AppConfig, AutostartStatus, ConfigWarning, InventoryState, UiEvent};
 
 use crate::cli::{CliOptions, parse_cli_args};
 use crate::metrics_worker::MetricsWorkerHandle;
@@ -8,6 +8,7 @@ use crate::ports::{
     Clock, ConfigPort, MetricsSamplerFactory, RealConfigPort, RealDesktopUiHost,
     RealMetricsSamplerFactory, SystemClock, UiHost, UiNotifier,
 };
+use crate::settings_worker::{SETTINGS_SHUTDOWN_TIMEOUT, SettingsWorkerHandle};
 use crate::slot::OverwriteSlot;
 
 /// Info log line emitted in `on_ready` right after the first frame is presented
@@ -22,6 +23,32 @@ const CONFIG_LOAD_FAILED_BODY: &str = "无法加载配置文件，已使用默�
 pub struct StartupNotice {
     pub title: String,
     pub body: String,
+}
+
+fn notice_for_config_warning(warning: &ConfigWarning) -> StartupNotice {
+    match warning {
+        ConfigWarning::CorruptBackedUp { backup_path } => {
+            let body = if backup_path.is_empty() {
+                "配置文件已损坏，已使用默认配置继续运行。".to_owned()
+            } else {
+                format!("配置文件已损坏，已备份至 {backup_path} 并使用默认配置继续运行。")
+            };
+            StartupNotice {
+                title: "配置文件已重置".to_owned(),
+                body,
+            }
+        }
+        ConfigWarning::SchemaTooNew { found_version } => StartupNotice {
+            title: "配置文件版本较新".to_owned(),
+            body: format!(
+                "配置文件版本（v{found_version}）高于当前程序支持版本，已暂用默认配置运行；保存修改时将先备份原文件。"
+            ),
+        },
+        ConfigWarning::PortableReadOnly => StartupNotice {
+            title: "便携目录只读".to_owned(),
+            body: "当前便携模式目录不可写，本次会话的设置更改将不会保存到磁盘。".to_owned(),
+        },
+    }
 }
 
 /// Output of the pre-UI startup sequence.
@@ -43,6 +70,7 @@ pub fn bootstrap<P: ConfigPort>(cli: &CliOptions, config_port: &P) -> BootstrapS
         Ok(outcome) => {
             if let Some(warning) = outcome.warning {
                 deferred_warnings.push(format!("config loaded with warning: {warning:?}"));
+                startup_notices.push(notice_for_config_warning(&warning));
             }
             outcome.config
         }
@@ -89,27 +117,64 @@ pub fn bootstrap<P: ConfigPort>(cli: &CliOptions, config_port: &P) -> BootstrapS
 }
 
 struct RuntimeShared<U> {
+    config: AppConfig,
     wakeup: Option<U>,
     metrics_worker: Option<MetricsWorkerHandle>,
+    settings_worker: Option<SettingsWorkerHandle>,
 }
 
-impl<U> Default for RuntimeShared<U> {
-    fn default() -> Self {
+impl<U> RuntimeShared<U> {
+    fn new(config: AppConfig) -> Self {
         Self {
+            config,
             wakeup: None,
             metrics_worker: None,
+            settings_worker: None,
         }
     }
 }
 
-fn stop_metrics_worker<U>(shared: &Mutex<RuntimeShared<U>>) {
-    let worker = shared
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
-        .metrics_worker
-        .take();
-    if let Some(mut worker) = worker {
+fn stop_workers<U>(shared: &Mutex<RuntimeShared<U>>) {
+    let (metrics_worker, settings_worker) = {
+        let mut guard = shared.lock().unwrap_or_else(|err| err.into_inner());
+        (guard.metrics_worker.take(), guard.settings_worker.take())
+    };
+    if let Some(mut worker) = metrics_worker {
         worker.stop();
+    }
+    if let Some(mut settings) = settings_worker {
+        let _ = settings.shutdown(SETTINGS_SHUTDOWN_TIMEOUT);
+    }
+}
+
+fn handle_config_changed<U>(shared: &Mutex<RuntimeShared<U>>, new_cfg: AppConfig) {
+    let mut guard = shared.lock().unwrap_or_else(|err| err.into_inner());
+    let interval_changed = new_cfg.refresh_interval != guard.config.refresh_interval;
+    let selection_changed = new_cfg.selection != guard.config.selection;
+    guard.config = new_cfg.clone();
+
+    if let Some(metrics_worker) = guard.metrics_worker.as_ref() {
+        if selection_changed {
+            metrics_worker.update_selection(new_cfg.selection.clone());
+        }
+        if interval_changed {
+            metrics_worker.set_interval(new_cfg.refresh_interval);
+        }
+    }
+
+    if let Some(settings_worker) = guard.settings_worker.as_ref() {
+        settings_worker.save_config(new_cfg);
+    } else {
+        log::warn!("received ConfigChanged before settings worker was ready; dropping save");
+    }
+}
+
+fn handle_toggle_autostart<U>(shared: &Mutex<RuntimeShared<U>>, enabled: bool) {
+    let guard = shared.lock().unwrap_or_else(|err| err.into_inner());
+    if let Some(settings_worker) = guard.settings_worker.as_ref() {
+        settings_worker.toggle_autostart(enabled);
+    } else {
+        log::warn!("received ToggleAutostart before settings worker was ready; ignoring");
     }
 }
 
@@ -142,7 +207,7 @@ where
     let snapshot_slot = Arc::new(OverwriteSlot::new(None));
     let inventory_slot = Arc::new(OverwriteSlot::new(InventoryState::Loading));
     let shared: Arc<Mutex<RuntimeShared<H::Notifier>>> =
-        Arc::new(Mutex::new(RuntimeShared::default()));
+        Arc::new(Mutex::new(RuntimeShared::new(config.clone())));
 
     let on_ready_shared = Arc::clone(&shared);
     let on_ready_slot = Arc::clone(&snapshot_slot);
@@ -163,7 +228,7 @@ where
                 wakeup.show_tray_notice(&notice.title, &notice.body);
             }
 
-            let worker = MetricsWorkerHandle::spawn(
+            let metrics_worker = MetricsWorkerHandle::spawn(
                 sampler_factory,
                 selection,
                 refresh_interval,
@@ -171,16 +236,21 @@ where
                 on_ready_slot,
                 wakeup.clone(),
             );
+            let settings_worker =
+                SettingsWorkerHandle::spawn(config_port, autostart, wakeup.clone());
 
             let mut guard = on_ready_shared
                 .lock()
                 .unwrap_or_else(|err| err.into_inner());
             guard.wakeup = Some(wakeup);
-            guard.metrics_worker = Some(worker);
+            guard.metrics_worker = Some(metrics_worker);
+            guard.settings_worker = Some(settings_worker);
         },
         move |event| match event {
+            UiEvent::ConfigChanged(new_cfg) => handle_config_changed(&on_event_shared, new_cfg),
+            UiEvent::ToggleAutostart(enabled) => handle_toggle_autostart(&on_event_shared, enabled),
             UiEvent::ExitRequested => {
-                stop_metrics_worker(&on_event_shared);
+                stop_workers(&on_event_shared);
                 let wakeup = on_event_shared
                     .lock()
                     .unwrap_or_else(|err| err.into_inner())
@@ -191,12 +261,12 @@ where
                 }
             }
             other => {
-                log::debug!("ignoring UI event in tracer bullet: {other:?}");
+                log::debug!("ignoring UI event not yet wired: {other:?}");
             }
         },
     );
 
-    stop_metrics_worker(&shared);
+    stop_workers(&shared);
 
     let exit_code = match ui_result {
         Ok(()) => {

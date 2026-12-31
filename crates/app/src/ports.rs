@@ -202,8 +202,16 @@ impl UiHost for RealDesktopUiHost {
     }
 }
 
+/// Persistent settings and autostart synchronization seam executed on the
+/// dedicated settings worker thread (`C-03@v1`).
+pub trait SettingsPort: Send + 'static {
+    fn save(&self, config: &AppConfig) -> Result<(), ConfigError>;
+    fn sync_autostart(&self, enabled: bool) -> Result<AutostartStatus, ConfigError>;
+    fn query_autostart(&self) -> Result<AutostartStatus, ConfigError>;
+}
+
 /// Configuration, autostart, and logging bootstrap seam (`C-03@v1`).
-pub trait ConfigPort {
+pub trait ConfigPort: SettingsPort {
     type LogGuard: Send + 'static;
 
     fn load_or_init(&self) -> Result<ConfigLoadOutcome, ConfigError>;
@@ -213,12 +221,25 @@ pub trait ConfigPort {
         config: &AppConfig,
     ) -> Result<Self::LogGuard, ConfigError>;
     fn reconcile_autostart_on_startup(&self) -> Result<AutostartStatus, ConfigError>;
-    fn query_autostart(&self) -> Result<AutostartStatus, ConfigError>;
 }
 
 /// Production config port backed by the `config` crate's public functions.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RealConfigPort;
+
+impl SettingsPort for RealConfigPort {
+    fn save(&self, config: &AppConfig) -> Result<(), ConfigError> {
+        config::save(config)
+    }
+
+    fn sync_autostart(&self, enabled: bool) -> Result<AutostartStatus, ConfigError> {
+        config::sync_autostart(enabled)
+    }
+
+    fn query_autostart(&self) -> Result<AutostartStatus, ConfigError> {
+        config::query_autostart()
+    }
+}
 
 impl ConfigPort for RealConfigPort {
     type LogGuard = LogHandle;
@@ -237,9 +258,5 @@ impl ConfigPort for RealConfigPort {
 
     fn reconcile_autostart_on_startup(&self) -> Result<AutostartStatus, ConfigError> {
         config::reconcile_autostart_on_startup()
-    }
-
-    fn query_autostart(&self) -> Result<AutostartStatus, ConfigError> {
-        config::query_autostart()
     }
 }

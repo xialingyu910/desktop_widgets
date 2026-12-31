@@ -4,7 +4,8 @@ use std::time::{Duration, Instant};
 
 use app::cli::parse_cli_args;
 use app::ports::{
-    ConfigPort, MetricsSamplerFactory, MetricsSampling, SystemClock, UiHost, UiNotifier,
+    ConfigPort, MetricsSamplerFactory, MetricsSampling, SettingsPort, SystemClock, UiHost,
+    UiNotifier,
 };
 use app::runtime::run_app;
 use config::ConfigError;
@@ -103,6 +104,25 @@ impl FakeConfigPort {
     }
 }
 
+impl SettingsPort for FakeConfigPort {
+    fn save(&self, _config: &AppConfig) -> Result<(), ConfigError> {
+        Ok(())
+    }
+
+    fn sync_autostart(&self, enabled: bool) -> Result<AutostartStatus, ConfigError> {
+        Ok(if enabled {
+            AutostartStatus::Enabled
+        } else {
+            AutostartStatus::Disabled
+        })
+    }
+
+    fn query_autostart(&self) -> Result<AutostartStatus, ConfigError> {
+        self.query_called.store(true, Ordering::SeqCst);
+        self.query_result.lock().unwrap().take().unwrap()
+    }
+}
+
 impl ConfigPort for FakeConfigPort {
     type LogGuard = DropTrackingLogGuard;
 
@@ -126,11 +146,6 @@ impl ConfigPort for FakeConfigPort {
 
     fn reconcile_autostart_on_startup(&self) -> Result<AutostartStatus, ConfigError> {
         self.reconcile_result.lock().unwrap().take().unwrap()
-    }
-
-    fn query_autostart(&self) -> Result<AutostartStatus, ConfigError> {
-        self.query_called.store(true, Ordering::SeqCst);
-        self.query_result.lock().unwrap().take().unwrap()
     }
 }
 

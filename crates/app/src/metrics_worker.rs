@@ -20,6 +20,8 @@ const METRICS_INIT_FAILED_TITLE: &str = "实时监控初始化失败";
 /// Control commands dispatched to the metrics worker thread.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MetricsCommand {
+    SetInterval(RefreshInterval),
+    UpdateSelection(MetricsSelection),
     Stop,
 }
 
@@ -66,8 +68,24 @@ impl MetricsWorkerState {
         }
     }
 
-    pub fn on_command(&mut self, cmd: MetricsCommand) -> WorkerFlow {
+    pub fn on_command<S>(&mut self, cmd: MetricsCommand, sampler: &mut S) -> WorkerFlow
+    where
+        S: MetricsSampling,
+    {
         match cmd {
+            MetricsCommand::SetInterval(interval) => {
+                self.interval = interval;
+                if self.next_sample_at.is_some()
+                    && let Some(last) = self.last_sample_at
+                {
+                    self.next_sample_at = Some(last + interval.as_duration());
+                }
+                WorkerFlow::Continue
+            }
+            MetricsCommand::UpdateSelection(selection) => {
+                sampler.update_selection(selection);
+                WorkerFlow::Continue
+            }
             MetricsCommand::Stop => WorkerFlow::Stop,
         }
     }
@@ -116,7 +134,7 @@ pub fn run_metrics_loop<R, S, U, C>(
         match state.next_wait(now) {
             WaitStrategy::Timeout(dur) if dur.is_zero() => match rx.try_recv() {
                 TryRecvOutcome::Message(cmd) => {
-                    if state.on_command(cmd) == WorkerFlow::Stop {
+                    if state.on_command(cmd, sampler) == WorkerFlow::Stop {
                         break;
                     }
                 }
@@ -127,7 +145,7 @@ pub fn run_metrics_loop<R, S, U, C>(
             },
             WaitStrategy::Timeout(dur) => match rx.recv_timeout(dur) {
                 RecvOutcome::Message(cmd) => {
-                    if state.on_command(cmd) == WorkerFlow::Stop {
+                    if state.on_command(cmd, sampler) == WorkerFlow::Stop {
                         break;
                     }
                 }
@@ -141,7 +159,7 @@ pub fn run_metrics_loop<R, S, U, C>(
             },
             WaitStrategy::Forever => match rx.recv() {
                 Some(cmd) => {
-                    if state.on_command(cmd) == WorkerFlow::Stop {
+                    if state.on_command(cmd, sampler) == WorkerFlow::Stop {
                         break;
                     }
                 }
@@ -211,6 +229,25 @@ impl MetricsWorkerHandle {
             stop_flag,
             join_handle: Some(join_handle),
         }
+    }
+
+    fn send_command(&self, cmd: MetricsCommand) {
+        if let Some(tx) = self.tx.as_ref()
+            && let Err(mpsc::TrySendError::Full(dropped)) = tx.try_send(cmd)
+        {
+            log::warn!("metrics worker command channel full; dropping {dropped:?}");
+        }
+    }
+
+    /// Updates the sampling cadence immediately without clearing snapshots or
+    /// resetting baseline counters.
+    pub fn set_interval(&self, interval: RefreshInterval) {
+        self.send_command(MetricsCommand::SetInterval(interval));
+    }
+
+    /// Updates the active GPU / NIC selection on the metrics worker thread.
+    pub fn update_selection(&self, selection: MetricsSelection) {
+        self.send_command(MetricsCommand::UpdateSelection(selection));
     }
 
     /// Signals the worker to stop and joins its thread. Idempotent.

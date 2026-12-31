@@ -242,6 +242,10 @@ impl UiNotifier for FakeUiNotifier {
 struct RecordingSampler {
     origin: Instant,
     sample_times: Vec<Duration>,
+    sampled_selections: Vec<MetricsSelection>,
+    selection_updates: Vec<(Duration, MetricsSelection)>,
+    active_selection: MetricsSelection,
+    reset_baseline_calls: usize,
     seq: u32,
 }
 
@@ -250,6 +254,10 @@ impl RecordingSampler {
         Self {
             origin,
             sample_times: Vec::new(),
+            sampled_selections: Vec::new(),
+            selection_updates: Vec::new(),
+            active_selection: MetricsSelection::default(),
+            reset_baseline_calls: 0,
             seq: 0,
         }
     }
@@ -259,6 +267,7 @@ impl MetricsSampling for RecordingSampler {
     fn sample(&mut self, now: Instant) -> MetricSnapshot {
         self.seq += 1;
         self.sample_times.push(now.duration_since(self.origin));
+        self.sampled_selections.push(self.active_selection.clone());
         MetricSnapshot {
             cpu: MetricValue::Available(CpuMetrics {
                 usage_percent: (self.seq as f32) * 10.0,
@@ -273,8 +282,15 @@ impl MetricsSampling for RecordingSampler {
         }
     }
 
-    fn reset_baseline(&mut self) {}
-    fn update_selection(&mut self, _selection: MetricsSelection) {}
+    fn reset_baseline(&mut self) {
+        self.reset_baseline_calls += 1;
+    }
+
+    fn update_selection(&mut self, selection: MetricsSelection) {
+        self.active_selection = selection.clone();
+        self.selection_updates.push((Duration::ZERO, selection));
+    }
+
     fn refresh_devices(&mut self) {}
 }
 
@@ -498,4 +514,140 @@ fn spawned_metrics_worker_publishes_initial_sample_and_stops_immediately() {
         stop_started.elapsed() < Duration::from_secs(1),
         "stop() must wake recv_timeout(5s) promptly"
     );
+}
+
+#[test]
+fn metrics_worker_interval_change_takes_effect_immediately_for_future_and_overdue_deadlines() {
+    // Timeline:
+    // t=0.0s: initial sample (interval=5s, next=5.0s)
+    // t=1.5s: SetInterval(2s) -> last(0s) + 2s = 2.0s (future due -> wait 0.5s, sample at 2.0s)
+    // t=2.0s: sample #2 (next=4.0s)
+    // t=2.4s: SetInterval(5s) -> last(2.0s) + 5s = 7.0s (lengthened -> wait 4.6s)
+    // t=4.5s: SetInterval(1s) -> last(2.0s) + 1s = 3.0s <= 4.5s (already overdue -> immediate sample at 4.5s!)
+    // t=4.5s: sample #3 (next=5.5s)
+    // t=5.5s: sample #4 (next=6.5s)
+    // t=6.0s: Stop
+    let clock = ManualClock::new();
+    let slot = Arc::new(OverwriteSlot::new(None));
+    let ui_reads = Arc::new(Mutex::new(Vec::new()));
+
+    let rx = ScriptedChannel::new(
+        clock.clone(),
+        vec![
+            ScriptedEvent {
+                at: Duration::from_millis(1500),
+                action: ScriptedAction::Command(MetricsCommand::SetInterval(
+                    RefreshInterval::TwoSec,
+                )),
+            },
+            // Read slot right after interval change at 1.6s to verify snapshot was NOT cleared.
+            ScriptedEvent {
+                at: Duration::from_millis(1600),
+                action: ScriptedAction::ReadSlot(Arc::clone(&slot), Arc::clone(&ui_reads)),
+            },
+            ScriptedEvent {
+                at: Duration::from_millis(2400),
+                action: ScriptedAction::Command(MetricsCommand::SetInterval(
+                    RefreshInterval::FiveSec,
+                )),
+            },
+            ScriptedEvent {
+                at: Duration::from_millis(4500),
+                action: ScriptedAction::Command(MetricsCommand::SetInterval(
+                    RefreshInterval::OneSec,
+                )),
+            },
+            ScriptedEvent {
+                at: Duration::from_millis(6000),
+                action: ScriptedAction::Command(MetricsCommand::Stop),
+            },
+        ],
+    );
+
+    let stop_flag = AtomicBool::new(false);
+    let mut sampler = RecordingSampler::new(clock.origin);
+    let ui = FakeUiNotifier::default();
+
+    run_metrics_loop(
+        &rx,
+        &stop_flag,
+        RefreshInterval::FiveSec,
+        &clock,
+        &mut sampler,
+        &slot,
+        &ui,
+    );
+
+    assert_eq!(
+        sampler.sample_times,
+        vec![
+            Duration::ZERO,
+            Duration::from_millis(2000),
+            Duration::from_millis(4500),
+            Duration::from_millis(5500),
+        ]
+    );
+    assert_eq!(
+        sampler.reset_baseline_calls, 0,
+        "interval change must never call reset_baseline"
+    );
+
+    let reads = ui_reads.lock().unwrap();
+    assert_eq!(reads.len(), 1);
+    assert!(
+        reads[0].is_some(),
+        "interval change must not clear the existing MetricSnapshot"
+    );
+}
+
+#[test]
+fn metrics_worker_selection_change_updates_sampler_before_next_sample_without_reset() {
+    let clock = ManualClock::new();
+    let slot = Arc::new(OverwriteSlot::new(None));
+    let new_selection = MetricsSelection {
+        gpu_id: Some("gpu-1".to_owned()),
+        nic_id: Some("nic-eth0".to_owned()),
+    };
+
+    let rx = ScriptedChannel::new(
+        clock.clone(),
+        vec![
+            ScriptedEvent {
+                at: Duration::from_millis(400),
+                action: ScriptedAction::Command(MetricsCommand::UpdateSelection(
+                    new_selection.clone(),
+                )),
+            },
+            ScriptedEvent {
+                at: Duration::from_millis(1500),
+                action: ScriptedAction::Command(MetricsCommand::Stop),
+            },
+        ],
+    );
+
+    let stop_flag = AtomicBool::new(false);
+    let mut sampler = RecordingSampler::new(clock.origin);
+    let ui = FakeUiNotifier::default();
+
+    run_metrics_loop(
+        &rx,
+        &stop_flag,
+        RefreshInterval::OneSec,
+        &clock,
+        &mut sampler,
+        &slot,
+        &ui,
+    );
+
+    assert_eq!(
+        sampler.sample_times,
+        vec![Duration::ZERO, Duration::from_secs(1)]
+    );
+    assert_eq!(
+        sampler.sampled_selections,
+        vec![MetricsSelection::default(), new_selection.clone()]
+    );
+    assert_eq!(sampler.selection_updates.len(), 1);
+    assert_eq!(sampler.selection_updates[0].1, new_selection);
+    assert_eq!(sampler.reset_baseline_calls, 0);
 }
