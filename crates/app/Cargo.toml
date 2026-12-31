@@ -14,11 +14,16 @@ desktop_ui = { path = "../desktop_ui" }
 log = "0.4"
 metrics = { path = "../metrics" }
 
+[build-dependencies]
+embed-resource = "3"
+
 [dev-dependencies]
 tempfile = "3"
+toml.workspace = true
 
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
+    "Win32_System_LibraryLoader",
     "Win32_UI_WindowsAndMessaging",
 ] }
