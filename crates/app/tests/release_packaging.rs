@@ -281,6 +281,148 @@ fn release_script_builds_static_msvc_binary_and_writes_sha256sums() {
         !script.contains("&&") && !script.contains("||"),
         "release.ps1 must stay compatible with Windows PowerShell 5.1 (no && or ||)"
     );
+    assert!(
+        script.contains("[System.IO.Path]::IsPathRooted"),
+        "release.ps1 must resolve relative CARGO_TARGET_DIR against $RepoRoot"
+    );
+    assert!(
+        script.contains("$ErrorActionPreference = \"Continue\""),
+        "release.ps1 must temporarily relax ErrorActionPreference around cargo build for PS 5.1 stderr"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn release_script_handles_cargo_stderr_and_relative_target_dir_from_non_root_cwd() {
+    use std::process::Command;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct TempDirGuard(PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "dw_release_ps1_test_{}_{}",
+        std::process::id(),
+        unique
+    ));
+    let _guard = TempDirGuard(root.clone());
+
+    let script_dst = root
+        .join("crates")
+        .join("app")
+        .join("scripts")
+        .join("release.ps1");
+    let non_root_cwd = root.join("caller_subdir");
+    let fake_bin = root.join("fake_bin");
+    let out_dir = root.join("dist_out");
+    fs::create_dir_all(script_dst.parent().unwrap()).unwrap();
+    fs::create_dir_all(&non_root_cwd).unwrap();
+    fs::create_dir_all(&fake_bin).unwrap();
+
+    let script_src = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("scripts")
+        .join("release.ps1");
+    fs::copy(&script_src, &script_dst).unwrap();
+
+    // Fake cargo.cmd emits progress lines on stderr (matching real cargo) and writes a
+    // deterministic payload into the relative CARGO_TARGET_DIR under the repo root.
+    let fake_cargo = fake_bin.join("cargo.cmd");
+    fs::write(
+        &fake_cargo,
+        "@echo off\r\n\
+         echo    Compiling desktop_widgets v0.1.0 1>&2\r\n\
+         echo     Finished `release` profile [optimized] target(s) in 0.10s 1>&2\r\n\
+         if not exist \"%CARGO_TARGET_DIR%\\x86_64-pc-windows-msvc\\release\" mkdir \"%CARGO_TARGET_DIR%\\x86_64-pc-windows-msvc\\release\"\r\n\
+         <nul set /p =fake-release-binary> \"%CARGO_TARGET_DIR%\\x86_64-pc-windows-msvc\\release\\desktop_widgets.exe\"\r\n\
+         exit /b 0\r\n",
+    )
+    .unwrap();
+
+    let existing_path = std::env::var_os("PATH").unwrap_or_default();
+    let mut path_entries = vec![fake_bin.clone()];
+    path_entries.extend(std::env::split_paths(&existing_path));
+    let combined_path = std::env::join_paths(path_entries).unwrap();
+
+    let ps_cmd = format!(
+        "$ErrorActionPreference = 'Stop'; $output = & '{}' -OutDir '{}' 2>&1; $output | Out-String | Write-Output",
+        script_dst.display(),
+        out_dir.display()
+    );
+    let output = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            &ps_cmd,
+        ])
+        .current_dir(&non_root_cwd)
+        .env("PATH", &combined_path)
+        .env("CARGO_TARGET_DIR", "rel-target")
+        .output()
+        .expect("failed to execute powershell.exe");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "release.ps1 failed under PS 5.1 with stderr + 2>&1 + relative CARGO_TARGET_DIR:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+
+    let packaged_exe = out_dir.join("desktop_widgets.exe");
+    assert_eq!(
+        fs::read(&packaged_exe).expect("packaged desktop_widgets.exe missing"),
+        b"fake-release-binary"
+    );
+
+    // SHA-256 of b"fake-release-binary"
+    let shasums_bytes = fs::read(out_dir.join("SHA256SUMS.txt")).expect("SHA256SUMS.txt missing");
+    assert!(
+        !shasums_bytes.starts_with(&[0xEF, 0xBB, 0xBF]),
+        "SHA256SUMS.txt must be UTF-8 without BOM"
+    );
+    let shasums = String::from_utf8(shasums_bytes).unwrap();
+    assert!(
+        shasums.ends_with("  desktop_widgets.exe\n")
+            && shasums.len() == 64 + 2 + "desktop_widgets.exe\n".len(),
+        "unexpected SHA256SUMS.txt format: {shasums:?}"
+    );
+
+    // Also verify non-zero cargo exit code still fails the script cleanly.
+    fs::write(
+        &fake_cargo,
+        "@echo off\r\n\
+         echo error: simulated compile failure 1>&2\r\n\
+         exit /b 101\r\n",
+    )
+    .unwrap();
+    let fail_output = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            &ps_cmd,
+        ])
+        .current_dir(&non_root_cwd)
+        .env("PATH", &combined_path)
+        .env("CARGO_TARGET_DIR", "rel-target")
+        .output()
+        .expect("failed to execute powershell.exe");
+    assert!(
+        !fail_output.status.success(),
+        "release.ps1 must fail when cargo build returns a non-zero exit code"
+    );
 }
 
 #[cfg(windows)]

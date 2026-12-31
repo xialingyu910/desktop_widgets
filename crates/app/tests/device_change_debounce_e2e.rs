@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use app::metrics_worker::{DEVICE_CHANGE_DEBOUNCE, RESUME_WARMUP_DELAY};
 use app::ports::{
     ClipboardError, ClipboardPort, Clock, ConfigPort, InventoryScanning, MetricsSamplerFactory,
-    MetricsSampling, SettingsPort, ShellPort, SystemClock, UiHost, UiNotifier,
+    MetricsSampling, SettingsPort, ShellPort, UiHost, UiNotifier,
 };
 use app::runtime::{RuntimePorts, run_app};
 use config::ConfigError;
@@ -812,10 +812,9 @@ fn device_change_during_power_pause_defers_until_after_resume_warmup_e2e() {
             (Duration::from_secs(601), RESUME_WARMUP_DELAY)
         );
 
-        // Advance 200ms into Resume Warmup (still < 250ms) and send another DeviceTopologyChanged:
-        // must remain deferred until Resume Warmup finishes!
+        // Advance 200ms into Resume Warmup (still < 250ms):
+        // pause-time device change must remain deferred until Resume Warmup finishes!
         test_clock.advance(Duration::from_millis(200));
-        ctx.emit(UiEvent::DeviceTopologyChanged);
         assert!(refresh_rx.try_recv().is_err());
         assert_eq!(scan_calls_ui.load(Ordering::SeqCst), 1);
 
@@ -897,6 +896,201 @@ fn device_change_during_power_pause_defers_until_after_resume_warmup_e2e() {
     );
 }
 
+#[test]
+fn device_change_mid_resume_warmup_preserves_trailing_2s_window_e2e() {
+    let inv_v1 = sample_inventory("CPU Pre-Wake");
+    let inv_v2 = sample_inventory("CPU Post-Wake Hotplug");
+    let step1 = ScriptedScanStep::immediate(Ok(inv_v1.clone()));
+    let (step2, entered2_rx, release2_tx) = ScriptedScanStep::gated(Ok(inv_v2.clone()));
+    let (scanner, scan_calls) = ScriptedInventoryScanner::new(vec![step1, step2]);
+    let scan_calls_ui = Arc::clone(&scan_calls);
+
+    let clock = DeterministicManualClock::new();
+    let test_clock = clock.clone();
+    let sampler_events = Arc::new(Mutex::new(Vec::new()));
+    let (refresh_tx, refresh_rx) = mpsc::channel();
+    let (sel_tx, sel_rx) = mpsc::channel();
+    let factory = E2eSamplerFactory {
+        clock: clock.clone(),
+        events: Arc::clone(&sampler_events),
+        refresh_tx: Mutex::new(Some(refresh_tx)),
+        selection_tx: Mutex::new(Some(sel_tx)),
+    };
+
+    let (notifier, channels) = TestUiNotifier::with_channels();
+    let snap_rx = channels.snapshot_rx;
+    let inv_rx = channels.inventory_rx;
+    let _notice_rx = channels.notice_rx;
+    let inv_v1_ui = inv_v1.clone();
+    let inv_v2_ui = inv_v2.clone();
+    let initial_cfg = AppConfig {
+        refresh_interval: RefreshInterval::FiveSec,
+        ..AppConfig::default()
+    };
+    let cfg_for_ui = initial_cfg.clone();
+
+    let host = ScriptedUiHost::new(notifier, move |ctx| {
+        ctx.ready();
+
+        // 1. Initial sample and initial inventory scan -> Ready(v1).
+        snap_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("initial sample must notify UI");
+        let _ = ctx.snapshot_slot.read_latest();
+        test_clock.wait_for_recorded_wait_count(1);
+
+        inv_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("initial inventory scan must notify UI");
+        assert_eq!(
+            ctx.inventory_slot.read_latest(),
+            InventoryState::Ready(inv_v1_ui.clone())
+        );
+
+        // 2. Pause at t=1.0s, resume at t=10.0s -> enters 250ms Resume Warmup (deadline=10.25s).
+        test_clock.advance(Duration::from_secs(1));
+        ctx.emit(UiEvent::PowerPauseChanged { paused: true });
+        let mut sync_cfg = cfg_for_ui.clone();
+        sync_cfg.selection = MetricsSelection {
+            gpu_id: Some("gpu-paused-sync".to_owned()),
+            nic_id: None,
+        };
+        ctx.emit(UiEvent::ConfigChanged(sync_cfg));
+        sel_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("paused worker must drain selection sync");
+
+        test_clock.advance(Duration::from_secs(9)); // t=10.0s
+        ctx.emit(UiEvent::PowerPauseChanged { paused: false });
+        snap_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("resume must immediately publish baseline snapshot");
+        let _ = ctx.snapshot_slot.read_latest();
+        test_clock.wait_for_recorded_wait_count(2);
+        assert_eq!(
+            test_clock.recorded_waits()[1],
+            (Duration::from_secs(10), RESUME_WARMUP_DELAY)
+        );
+
+        // 3. Fresh DeviceTopologyChanged arrives mid-WarmingUp at t=10.1s (resume + 100ms).
+        test_clock.advance(Duration::from_millis(100));
+        ctx.emit(UiEvent::DeviceTopologyChanged);
+        let mut warmup_sync_cfg = cfg_for_ui.clone();
+        warmup_sync_cfg.selection = MetricsSelection {
+            gpu_id: Some("gpu-warmup-sync".to_owned()),
+            nic_id: None,
+        };
+        ctx.emit(UiEvent::ConfigChanged(warmup_sync_cfg));
+        sel_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker must process mid-warmup DeviceTopologyChanged at t=10.1s");
+
+        // 4. Advance final 150ms (t=10.25s) -> Resume Warmup completes and publishes real sample,
+        //    but does NOT fire refresh_devices or inventory scan yet (debounce=12.1s)!
+        test_clock.advance(Duration::from_millis(150));
+        snap_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("+250ms real warmup snapshot must notify UI");
+        let warmed = ctx.snapshot_slot.read_latest().unwrap();
+        assert!(matches!(warmed.cpu, MetricValue::Available(_)));
+
+        test_clock.wait_for_recorded_wait_count(3);
+        assert_eq!(
+            test_clock.recorded_waits()[2],
+            (Duration::from_millis(10_250), Duration::from_millis(1_850))
+        );
+        assert!(refresh_rx.try_recv().is_err());
+        assert_eq!(scan_calls_ui.load(Ordering::SeqCst), 1);
+
+        // 5. Burst continues after Resume Warmup at t=10.6s -> restarts trailing 2s window to 12.6s.
+        test_clock.advance(Duration::from_millis(350)); // t=10.6s
+        ctx.emit(UiEvent::DeviceTopologyChanged);
+        test_clock.wait_for_recorded_wait_count(4);
+        assert_eq!(
+            test_clock.recorded_waits()[3],
+            (Duration::from_millis(10_600), DEVICE_CHANGE_DEBOUNCE)
+        );
+
+        // At t=12.599s: still must NOT have fired.
+        test_clock.advance(Duration::from_millis(1_999));
+        assert!(refresh_rx.try_recv().is_err());
+        assert_eq!(scan_calls_ui.load(Ordering::SeqCst), 1);
+
+        // 6. At exact t=12.600s: collapses entire post-resume burst into ONE refresh + ONE scan.
+        test_clock.advance(Duration::from_millis(1));
+        let refreshed_at = refresh_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("collapsed post-resume burst must fire at exact 2s quiet window");
+        assert_eq!(refreshed_at, Duration::from_millis(12_600));
+
+        entered2_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("collapsed post-resume burst must trigger inventory scan");
+        assert_eq!(
+            ctx.inventory_slot.read_latest(),
+            InventoryState::Ready(inv_v1_ui)
+        );
+        release2_tx.send(()).unwrap();
+        inv_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("inventory scan completion must notify UI");
+        assert_eq!(
+            ctx.inventory_slot.read_latest(),
+            InventoryState::Ready(inv_v2_ui)
+        );
+        assert_eq!(scan_calls_ui.load(Ordering::SeqCst), 2);
+        assert!(refresh_rx.try_recv().is_err());
+
+        ctx.emit(UiEvent::ExitRequested);
+        Ok(())
+    });
+
+    let code = run_app(
+        std::iter::empty::<&str>(),
+        RuntimePorts {
+            config: FakeConfigPort::new(initial_cfg),
+            sampler_factory: factory,
+            inventory_scanner: scanner,
+            ui_host: host,
+            clock,
+            clipboard: StubClipboard,
+            shell: StubShell,
+        },
+    );
+
+    assert_eq!(code, 0);
+    assert_eq!(scan_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        *sampler_events.lock().unwrap(),
+        vec![
+            SamplerEvent::Sample {
+                at: Duration::ZERO,
+                differential_ready: false,
+            },
+            SamplerEvent::UpdateSelection(MetricsSelection {
+                gpu_id: Some("gpu-paused-sync".to_owned()),
+                nic_id: None,
+            }),
+            SamplerEvent::ResetBaseline,
+            SamplerEvent::Sample {
+                at: Duration::from_secs(10),
+                differential_ready: false,
+            },
+            SamplerEvent::UpdateSelection(MetricsSelection {
+                gpu_id: Some("gpu-warmup-sync".to_owned()),
+                nic_id: None,
+            }),
+            SamplerEvent::Sample {
+                at: Duration::from_millis(10_250),
+                differential_ready: true,
+            },
+            SamplerEvent::RefreshDevices {
+                at: Duration::from_millis(12_600),
+            },
+        ]
+    );
+}
+
 struct FailingSamplerFactory;
 
 impl MetricsSamplerFactory for FailingSamplerFactory {
@@ -910,13 +1104,24 @@ impl MetricsSamplerFactory for FailingSamplerFactory {
 }
 
 #[test]
-fn device_change_when_metrics_sampler_init_fails_is_safe_e2e() {
+fn device_change_when_metrics_sampler_init_fails_still_debounces_inventory_e2e() {
     let inv_v1 = sample_inventory("CPU Only");
-    let (scanner, scan_calls) =
-        ScriptedInventoryScanner::new(vec![ScriptedScanStep::immediate(Ok(inv_v1.clone()))]);
+    let inv_v2 = sample_inventory("CPU + Hotplugged Drive");
+    let inv_v3 = sample_inventory("CPU + Post-Sleep Dock");
+    let step1 = ScriptedScanStep::immediate(Ok(inv_v1.clone()));
+    let (step2, entered2_rx, release2_tx) = ScriptedScanStep::gated(Ok(inv_v2.clone()));
+    let step3 = ScriptedScanStep::immediate(Ok(inv_v3.clone()));
+    let (scanner, scan_calls) = ScriptedInventoryScanner::new(vec![step1, step2, step3]);
+    let scan_calls_ui = Arc::clone(&scan_calls);
+
+    let clock = DeterministicManualClock::new();
+    let test_clock = clock.clone();
     let (notifier, channels) = TestUiNotifier::with_channels();
     let inv_rx = channels.inventory_rx;
     let notice_rx = channels.notice_rx;
+    let inv_v1_ui = inv_v1.clone();
+    let inv_v2_ui = inv_v2.clone();
+    let inv_v3_ui = inv_v3.clone();
 
     let host = ScriptedUiHost::new(notifier, move |ctx| {
         ctx.ready();
@@ -931,14 +1136,69 @@ fn device_change_when_metrics_sampler_init_fails_is_safe_e2e() {
             .expect("initial inventory scan must still succeed");
         assert_eq!(
             ctx.inventory_slot.read_latest(),
-            InventoryState::Ready(inv_v1)
+            InventoryState::Ready(inv_v1_ui.clone())
         );
         assert_eq!(ctx.snapshot_slot.read_latest(), None);
+        assert!(test_clock.recorded_waits().is_empty());
 
-        // Sending a burst of DeviceTopologyChanged after metrics sampler failure must not panic or hang.
+        // 1. Burst of DeviceTopologyChanged after metrics init failure still triggers ONE
+        //    debounced inventory scan after exact 2s while snapshot_slot stays None.
+        test_clock.advance(Duration::from_millis(500));
         for _ in 0..40 {
             ctx.emit(UiEvent::DeviceTopologyChanged);
         }
+        test_clock.wait_for_recorded_wait_count(1);
+        assert_eq!(
+            test_clock.recorded_waits()[0],
+            (Duration::from_millis(500), DEVICE_CHANGE_DEBOUNCE)
+        );
+
+        test_clock.advance(Duration::from_millis(1_999));
+        assert_eq!(scan_calls_ui.load(Ordering::SeqCst), 1);
+
+        test_clock.advance(Duration::from_millis(1));
+        entered2_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("degraded metrics worker must still trigger debounced inventory scan at 2s");
+        assert_eq!(
+            ctx.inventory_slot.read_latest(),
+            InventoryState::Ready(inv_v1_ui),
+            "debounced rescan must keep Ready(old) without flashing Loading"
+        );
+        release2_tx.send(()).unwrap();
+        inv_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("debounced inventory scan must complete and notify UI");
+        assert_eq!(
+            ctx.inventory_slot.read_latest(),
+            InventoryState::Ready(inv_v2_ui)
+        );
+        assert_eq!(scan_calls_ui.load(Ordering::SeqCst), 2);
+        assert_eq!(ctx.snapshot_slot.read_latest(), None);
+
+        // 2. Power pause defers DeviceTopologyChanged with zero timers and triggers immediately on resume.
+        test_clock.advance(Duration::from_secs(1));
+        ctx.emit(UiEvent::PowerPauseChanged { paused: true });
+        ctx.emit(UiEvent::DeviceTopologyChanged);
+        test_clock.advance(Duration::from_secs(60));
+        assert_eq!(scan_calls_ui.load(Ordering::SeqCst), 2);
+        assert_eq!(test_clock.recorded_waits().len(), 1);
+
+        ctx.emit(UiEvent::PowerPauseChanged { paused: false });
+        inv_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("degraded worker must immediately trigger deferred inventory scan on resume");
+        assert_eq!(
+            ctx.inventory_slot.read_latest(),
+            InventoryState::Ready(inv_v3_ui)
+        );
+        assert_eq!(scan_calls_ui.load(Ordering::SeqCst), 3);
+        assert_eq!(ctx.snapshot_slot.read_latest(), None);
+        assert_eq!(
+            test_clock.recorded_waits().len(),
+            1,
+            "degraded resume must not arm a 250ms sampler warmup timer"
+        );
 
         ctx.emit(UiEvent::ExitRequested);
         Ok(())
@@ -951,12 +1211,12 @@ fn device_change_when_metrics_sampler_init_fails_is_safe_e2e() {
             sampler_factory: FailingSamplerFactory,
             inventory_scanner: scanner,
             ui_host: host,
-            clock: SystemClock,
+            clock,
             clipboard: StubClipboard,
             shell: StubShell,
         },
     );
 
     assert_eq!(code, 0);
-    assert_eq!(scan_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(scan_calls.load(Ordering::SeqCst), 3);
 }

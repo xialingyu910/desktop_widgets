@@ -51,7 +51,7 @@ pub enum WorkerFlow {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WorkerPhase {
     Running {
-        next_sample_at: Instant,
+        next_sample_at: Option<Instant>,
         device_debounce_deadline: Option<Instant>,
     },
     Paused {
@@ -59,7 +59,8 @@ enum WorkerPhase {
     },
     WarmingUp {
         deadline: Instant,
-        device_change_pending: bool,
+        deferred_from_pause: bool,
+        debounce_deadline: Option<Instant>,
     },
 }
 
@@ -78,7 +79,21 @@ impl MetricsWorkerState {
             interval,
             last_sample_at: None,
             phase: WorkerPhase::Running {
-                next_sample_at: start_at,
+                next_sample_at: Some(start_at),
+                device_debounce_deadline: None,
+            },
+        }
+    }
+
+    /// Creates a degraded debounce-only state machine with no periodic metric
+    /// sampling timers (`WaitStrategy::Forever` whenever no debounce timer is
+    /// armed).
+    pub fn new_debounce_only(interval: RefreshInterval) -> Self {
+        Self {
+            interval,
+            last_sample_at: None,
+            phase: WorkerPhase::Running {
+                next_sample_at: None,
                 device_debounce_deadline: None,
             },
         }
@@ -93,13 +108,15 @@ impl MetricsWorkerState {
             WorkerPhase::Running {
                 next_sample_at,
                 device_debounce_deadline,
-            } => {
-                let earliest = match device_debounce_deadline {
-                    Some(debounce_at) => next_sample_at.min(debounce_at),
-                    None => next_sample_at,
-                };
-                WaitStrategy::Timeout(earliest.saturating_duration_since(now))
-            }
+            } => match (next_sample_at, device_debounce_deadline) {
+                (Some(sample_at), Some(debounce_at)) => {
+                    WaitStrategy::Timeout(sample_at.min(debounce_at).saturating_duration_since(now))
+                }
+                (Some(deadline), None) | (None, Some(deadline)) => {
+                    WaitStrategy::Timeout(deadline.saturating_duration_since(now))
+                }
+                (None, None) => WaitStrategy::Forever,
+            },
             WorkerPhase::Paused { .. } => WaitStrategy::Forever,
             WorkerPhase::WarmingUp { deadline, .. } => {
                 WaitStrategy::Timeout(deadline.saturating_duration_since(now))
@@ -107,30 +124,38 @@ impl MetricsWorkerState {
         }
     }
 
-    pub fn on_command<S, U>(
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_command<S, U, D>(
         &mut self,
         cmd: MetricsCommand,
         now: Instant,
-        sampler: &mut S,
+        sampler: Option<&mut S>,
         slot: &OverwriteSlot<Option<MetricSnapshot>>,
         ui: &U,
+        inventory_rescan: &D,
     ) -> WorkerFlow
     where
         S: MetricsSampling,
         U: UiNotifier,
+        D: InventoryRescanTrigger,
     {
         match cmd {
             MetricsCommand::SetInterval(interval) => {
                 self.interval = interval;
-                if let WorkerPhase::Running { next_sample_at, .. } = &mut self.phase
+                if let WorkerPhase::Running {
+                    next_sample_at: Some(next_at),
+                    ..
+                } = &mut self.phase
                     && let Some(last) = self.last_sample_at
                 {
-                    *next_sample_at = last + interval.as_duration();
+                    *next_at = last + interval.as_duration();
                 }
                 WorkerFlow::Continue
             }
             MetricsCommand::UpdateSelection(selection) => {
-                sampler.update_selection(selection);
+                if let Some(sampler) = sampler {
+                    sampler.update_selection(selection);
+                }
                 WorkerFlow::Continue
             }
             MetricsCommand::SetPowerPaused(true) => {
@@ -141,11 +166,12 @@ impl MetricsWorkerState {
                     } => device_debounce_deadline.is_some(),
                     WorkerPhase::Paused {
                         device_change_pending,
-                    }
-                    | WorkerPhase::WarmingUp {
-                        device_change_pending,
-                        ..
                     } => device_change_pending,
+                    WorkerPhase::WarmingUp {
+                        deferred_from_pause,
+                        debounce_deadline,
+                        ..
+                    } => deferred_from_pause || debounce_deadline.is_some(),
                 };
                 self.phase = WorkerPhase::Paused {
                     device_change_pending,
@@ -157,14 +183,25 @@ impl MetricsWorkerState {
                     device_change_pending,
                 } = self.phase
                 {
-                    sampler.reset_baseline();
-                    let snapshot = sampler.sample(now);
-                    self.last_sample_at = Some(now);
-                    self.phase = WorkerPhase::WarmingUp {
-                        deadline: now + RESUME_WARMUP_DELAY,
-                        device_change_pending,
-                    };
-                    slot.publish(Some(snapshot), || ui.notify_snapshot());
+                    if let Some(sampler) = sampler {
+                        sampler.reset_baseline();
+                        let snapshot = sampler.sample(now);
+                        self.last_sample_at = Some(now);
+                        self.phase = WorkerPhase::WarmingUp {
+                            deadline: now + RESUME_WARMUP_DELAY,
+                            deferred_from_pause: device_change_pending,
+                            debounce_deadline: None,
+                        };
+                        slot.publish(Some(snapshot), || ui.notify_snapshot());
+                    } else {
+                        self.phase = WorkerPhase::Running {
+                            next_sample_at: None,
+                            device_debounce_deadline: None,
+                        };
+                        if device_change_pending {
+                            inventory_rescan.request_full_scan();
+                        }
+                    }
                 }
                 WorkerFlow::Continue
             }
@@ -178,12 +215,18 @@ impl MetricsWorkerState {
                     }
                     WorkerPhase::Paused {
                         device_change_pending,
-                    }
-                    | WorkerPhase::WarmingUp {
-                        device_change_pending,
-                        ..
                     } => {
                         *device_change_pending = true;
+                    }
+                    WorkerPhase::WarmingUp {
+                        deferred_from_pause,
+                        debounce_deadline,
+                        ..
+                    } => {
+                        // A fresh post-resume hotplug event starts a trailing 2 s quiet window
+                        // rather than firing immediately at resume + 250 ms.
+                        *deferred_from_pause = false;
+                        *debounce_deadline = Some(now + DEVICE_CHANGE_DEBOUNCE);
                     }
                 }
                 WorkerFlow::Continue
@@ -195,7 +238,7 @@ impl MetricsWorkerState {
     pub fn on_timeout<S, U, D>(
         &mut self,
         now: Instant,
-        sampler: &mut S,
+        mut sampler: Option<&mut S>,
         slot: &OverwriteSlot<Option<MetricSnapshot>>,
         ui: &U,
         inventory_rescan: &D,
@@ -215,16 +258,20 @@ impl MetricsWorkerState {
                     && now >= debounce_at
                 {
                     next_debounce = None;
-                    sampler.refresh_devices();
+                    if let Some(s) = sampler.as_deref_mut() {
+                        s.refresh_devices();
+                    }
                     inventory_rescan.request_full_scan();
                 }
-                let next_sample = if now >= next_sample_at {
-                    let snapshot = sampler.sample(now);
-                    self.last_sample_at = Some(now);
-                    slot.publish(Some(snapshot), || ui.notify_snapshot());
-                    now + self.interval.as_duration()
-                } else {
-                    next_sample_at
+                let next_sample = match (next_sample_at, sampler) {
+                    (Some(sample_at), Some(s)) if now >= sample_at => {
+                        let snapshot = s.sample(now);
+                        self.last_sample_at = Some(now);
+                        slot.publish(Some(snapshot), || ui.notify_snapshot());
+                        Some(now + self.interval.as_duration())
+                    }
+                    (Some(sample_at), Some(_)) => Some(sample_at),
+                    _ => None,
                 };
                 self.phase = WorkerPhase::Running {
                     next_sample_at: next_sample,
@@ -233,20 +280,31 @@ impl MetricsWorkerState {
             }
             WorkerPhase::WarmingUp {
                 deadline,
-                device_change_pending,
+                deferred_from_pause,
+                debounce_deadline,
             } => {
                 if now < deadline {
                     return;
                 }
-                let snapshot = sampler.sample(now);
+                let Some(s) = sampler else {
+                    self.phase = WorkerPhase::Running {
+                        next_sample_at: None,
+                        device_debounce_deadline: debounce_deadline,
+                    };
+                    if debounce_deadline.is_none() && deferred_from_pause {
+                        inventory_rescan.request_full_scan();
+                    }
+                    return;
+                };
+                let snapshot = s.sample(now);
                 self.last_sample_at = Some(now);
                 self.phase = WorkerPhase::Running {
-                    next_sample_at: now + self.interval.as_duration(),
-                    device_debounce_deadline: None,
+                    next_sample_at: Some(now + self.interval.as_duration()),
+                    device_debounce_deadline: debounce_deadline,
                 };
                 slot.publish(Some(snapshot), || ui.notify_snapshot());
-                if device_change_pending {
-                    sampler.refresh_devices();
+                if debounce_deadline.is_none() && deferred_from_pause {
+                    s.refresh_devices();
                     inventory_rescan.request_full_scan();
                 }
             }
@@ -254,15 +312,20 @@ impl MetricsWorkerState {
     }
 }
 
-/// Runs the `recv_timeout`-driven metrics sampling loop until stopped or
-/// disconnected.
+/// Runs the `recv_timeout`-driven metrics sampling and device-change debounce
+/// loop until stopped or disconnected.
+///
+/// When `sampler` is `None`, the loop runs in degraded debounce-only mode: zero
+/// periodic sampling timers (`WaitStrategy::Forever` when idle) while still
+/// debouncing `DeviceTopologyChanged` for `inventory_rescan` and deferring
+/// rescans across power pause.
 #[allow(clippy::too_many_arguments)]
 pub fn run_metrics_loop<R, S, U, C, D>(
     rx: &R,
     stop_flag: &AtomicBool,
     initial_interval: RefreshInterval,
     clock: &C,
-    sampler: &mut S,
+    mut sampler: Option<&mut S>,
     slot: &OverwriteSlot<Option<MetricSnapshot>>,
     ui: &U,
     inventory_rescan: &D,
@@ -273,7 +336,11 @@ pub fn run_metrics_loop<R, S, U, C, D>(
     C: Clock,
     D: InventoryRescanTrigger,
 {
-    let mut state = MetricsWorkerState::new(initial_interval, clock.now());
+    let mut state = if sampler.is_some() {
+        MetricsWorkerState::new(initial_interval, clock.now())
+    } else {
+        MetricsWorkerState::new_debounce_only(initial_interval)
+    };
 
     loop {
         if stop_flag.load(Ordering::Acquire) {
@@ -284,13 +351,21 @@ pub fn run_metrics_loop<R, S, U, C, D>(
         match state.next_wait(now) {
             WaitStrategy::Timeout(dur) if dur.is_zero() => match rx.try_recv() {
                 TryRecvOutcome::Message(cmd) => {
-                    if state.on_command(cmd, clock.now(), sampler, slot, ui) == WorkerFlow::Stop {
+                    if state.on_command(
+                        cmd,
+                        clock.now(),
+                        sampler.as_deref_mut(),
+                        slot,
+                        ui,
+                        inventory_rescan,
+                    ) == WorkerFlow::Stop
+                    {
                         break;
                     }
                 }
                 TryRecvOutcome::Disconnected => break,
                 TryRecvOutcome::Empty => {
-                    state.on_timeout(now, sampler, slot, ui, inventory_rescan);
+                    state.on_timeout(now, sampler.as_deref_mut(), slot, ui, inventory_rescan);
                 }
             },
             WaitStrategy::Timeout(dur) => match rx.recv_timeout(dur) {
@@ -298,7 +373,15 @@ pub fn run_metrics_loop<R, S, U, C, D>(
                     if stop_flag.load(Ordering::Acquire) {
                         break;
                     }
-                    if state.on_command(cmd, clock.now(), sampler, slot, ui) == WorkerFlow::Stop {
+                    if state.on_command(
+                        cmd,
+                        clock.now(),
+                        sampler.as_deref_mut(),
+                        slot,
+                        ui,
+                        inventory_rescan,
+                    ) == WorkerFlow::Stop
+                    {
                         break;
                     }
                 }
@@ -306,7 +389,13 @@ pub fn run_metrics_loop<R, S, U, C, D>(
                     if stop_flag.load(Ordering::Acquire) {
                         break;
                     }
-                    state.on_timeout(clock.now(), sampler, slot, ui, inventory_rescan);
+                    state.on_timeout(
+                        clock.now(),
+                        sampler.as_deref_mut(),
+                        slot,
+                        ui,
+                        inventory_rescan,
+                    );
                 }
                 RecvOutcome::Disconnected => break,
             },
@@ -315,7 +404,15 @@ pub fn run_metrics_loop<R, S, U, C, D>(
                     if stop_flag.load(Ordering::Acquire) {
                         break;
                     }
-                    if state.on_command(cmd, clock.now(), sampler, slot, ui) == WorkerFlow::Stop {
+                    if state.on_command(
+                        cmd,
+                        clock.now(),
+                        sampler.as_deref_mut(),
+                        slot,
+                        ui,
+                        inventory_rescan,
+                    ) == WorkerFlow::Stop
+                    {
                         break;
                     }
                 }
@@ -336,8 +433,10 @@ impl MetricsWorkerHandle {
     /// Spawns the metrics worker thread.
     ///
     /// If `factory.create(selection)` fails, the worker logs the error, shows a
-    /// single tray notice, leaves `slot` unchanged (`None`), and exits without
-    /// retrying.
+    /// single tray notice, leaves `slot` unchanged (`None`), never retries
+    /// sampler initialization, and remains running in degraded debounce-only
+    /// mode so `DeviceTopologyChanged` still triggers debounced inventory
+    /// rescans (and defers across power pause).
     pub fn spawn<F, U, C, D>(
         factory: F,
         selection: MetricsSelection,
@@ -359,27 +458,29 @@ impl MetricsWorkerHandle {
 
         let join_handle = thread::Builder::new()
             .name("metrics-worker".to_owned())
-            .spawn(move || match factory.create(selection) {
-                Ok(mut sampler) => {
-                    let receiver = rx.with_clock(&clock);
-                    run_metrics_loop(
-                        &receiver,
-                        &worker_stop_flag,
-                        interval,
-                        &clock,
-                        &mut sampler,
-                        &slot,
-                        &ui,
-                        &inventory_rescan,
-                    );
-                }
-                Err(err) => {
-                    log::error!("metrics sampler initialization failed: {err}");
-                    ui.show_tray_notice(
-                        METRICS_INIT_FAILED_TITLE,
-                        "无法初始化系统指标采集通道，紧凑视图将暂不显示实时数据。",
-                    );
-                }
+            .spawn(move || {
+                let mut sampler = match factory.create(selection) {
+                    Ok(sampler) => Some(sampler),
+                    Err(err) => {
+                        log::error!("metrics sampler initialization failed: {err}");
+                        ui.show_tray_notice(
+                            METRICS_INIT_FAILED_TITLE,
+                            "无法初始化系统指标采集通道，紧凑视图将暂不显示实时数据。",
+                        );
+                        None
+                    }
+                };
+                let receiver = rx.with_clock(&clock);
+                run_metrics_loop(
+                    &receiver,
+                    &worker_stop_flag,
+                    interval,
+                    &clock,
+                    sampler.as_mut(),
+                    &slot,
+                    &ui,
+                    &inventory_rescan,
+                );
             })
             .expect("failed to spawn metrics-worker thread");
 

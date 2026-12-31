@@ -336,7 +336,7 @@ fn metrics_worker_samples_at_1s_2s_5s_cadences_with_no_extra_idle_wakeups() {
             &stop_flag,
             interval,
             &clock,
-            &mut sampler,
+            Some(&mut sampler),
             &slot,
             &ui,
             &NoopInventoryRescanTrigger,
@@ -394,7 +394,7 @@ fn metrics_worker_backpressure_keeps_latest_snapshot_and_coalesces_notifications
         &stop_flag,
         RefreshInterval::OneSec,
         &clock,
-        &mut sampler,
+        Some(&mut sampler),
         &slot,
         &ui,
         &NoopInventoryRescanTrigger,
@@ -449,7 +449,7 @@ fn metrics_worker_exits_cleanly_when_command_channel_disconnects() {
         &stop_flag,
         RefreshInterval::TwoSec,
         &clock,
-        &mut sampler,
+        Some(&mut sampler),
         &slot,
         &ui,
         &NoopInventoryRescanTrigger,
@@ -601,7 +601,7 @@ fn metrics_worker_interval_change_takes_effect_immediately_for_future_and_overdu
         &stop_flag,
         RefreshInterval::FiveSec,
         &clock,
-        &mut sampler,
+        Some(&mut sampler),
         &slot,
         &ui,
         &NoopInventoryRescanTrigger,
@@ -663,7 +663,7 @@ fn metrics_worker_selection_change_updates_sampler_before_next_sample_without_re
         &stop_flag,
         RefreshInterval::OneSec,
         &clock,
-        &mut sampler,
+        Some(&mut sampler),
         &slot,
         &ui,
         &NoopInventoryRescanTrigger,
@@ -881,7 +881,7 @@ fn power_pause_enters_wait_forever_and_resume_warmup_restarts_cadence() {
             &stop_flag,
             interval,
             &clock,
-            &mut sampler,
+            Some(&mut sampler),
             &slot,
             &ui,
             &NoopInventoryRescanTrigger,
@@ -981,9 +981,10 @@ fn metrics_worker_state_paused_returns_wait_forever_and_ignores_spurious_timeout
         state.on_command(
             MetricsCommand::SetPowerPaused(true),
             clock.now(),
-            &mut sampler,
+            Some(&mut sampler),
             &slot,
             &ui,
+            &NoopInventoryRescanTrigger,
         ),
         WorkerFlow::Continue
     );
@@ -995,7 +996,7 @@ fn metrics_worker_state_paused_returns_wait_forever_and_ignores_spurious_timeout
     // Defensive invariant: even a spurious on_timeout while paused never samples.
     state.on_timeout(
         clock.now(),
-        &mut sampler,
+        Some(&mut sampler),
         &slot,
         &ui,
         &NoopInventoryRescanTrigger,
@@ -1053,7 +1054,7 @@ fn repause_mid_warmup_cancels_warmup_and_next_resume_restarts_full_warmup() {
         &stop_flag,
         RefreshInterval::TwoSec,
         &clock,
-        &mut sampler,
+        Some(&mut sampler),
         &slot,
         &ui,
         &NoopInventoryRescanTrigger,
@@ -1158,7 +1159,7 @@ fn interval_and_selection_changes_while_paused_apply_without_sampling_or_timer_w
         &stop_flag,
         RefreshInterval::FiveSec,
         &clock,
-        &mut sampler,
+        Some(&mut sampler),
         &slot,
         &ui,
         &NoopInventoryRescanTrigger,
@@ -1259,7 +1260,7 @@ fn interval_change_mid_warmup_preserves_250ms_deadline_and_applies_to_subsequent
         &stop_flag,
         RefreshInterval::OneSec,
         &clock,
-        &mut sampler,
+        Some(&mut sampler),
         &slot,
         &ui,
         &NoopInventoryRescanTrigger,
@@ -1359,7 +1360,7 @@ fn duplicate_pause_and_resume_commands_are_ignored_in_all_phases() {
         &stop_flag,
         RefreshInterval::TwoSec,
         &clock,
-        &mut sampler,
+        Some(&mut sampler),
         &slot,
         &ui,
         &NoopInventoryRescanTrigger,
@@ -1450,7 +1451,7 @@ fn device_change_debounce_fires_once_at_exact_2s_and_not_at_1999ms() {
     let rescan = RecordingRescanTrigger::new(clock.clone());
 
     // Initial sample at t=0s -> next_sample_at = 5s.
-    state.on_timeout(clock.now(), &mut sampler, &slot, &ui, &rescan);
+    state.on_timeout(clock.now(), Some(&mut sampler), &slot, &ui, &rescan);
 
     // DeviceTopologyChanged at t=0.5s -> debounce deadline = 2.5s.
     clock.advance(Duration::from_millis(500));
@@ -1458,9 +1459,10 @@ fn device_change_debounce_fires_once_at_exact_2s_and_not_at_1999ms() {
         state.on_command(
             MetricsCommand::DeviceTopologyChanged,
             clock.now(),
-            &mut sampler,
+            Some(&mut sampler),
             &slot,
             &ui,
+            &rescan,
         ),
         WorkerFlow::Continue
     );
@@ -1475,7 +1477,7 @@ fn device_change_debounce_fires_once_at_exact_2s_and_not_at_1999ms() {
         state.next_wait(clock.now()),
         WaitStrategy::Timeout(Duration::from_millis(1))
     );
-    state.on_timeout(clock.now(), &mut sampler, &slot, &ui, &rescan);
+    state.on_timeout(clock.now(), Some(&mut sampler), &slot, &ui, &rescan);
     assert!(rescan.calls().is_empty());
     assert!(
         !sampler
@@ -1491,7 +1493,7 @@ fn device_change_debounce_fires_once_at_exact_2s_and_not_at_1999ms() {
         state.next_wait(clock.now()),
         WaitStrategy::Timeout(Duration::ZERO)
     );
-    state.on_timeout(clock.now(), &mut sampler, &slot, &ui, &rescan);
+    state.on_timeout(clock.now(), Some(&mut sampler), &slot, &ui, &rescan);
 
     assert_eq!(rescan.calls(), vec![Duration::from_millis(2_500)]);
     assert_eq!(
@@ -1561,7 +1563,7 @@ fn device_change_debounce_burst_resets_window_without_max_wait_cap() {
         &stop_flag,
         RefreshInterval::FiveSec,
         &clock,
-        &mut sampler,
+        Some(&mut sampler),
         &slot,
         &ui,
         &rescan,
@@ -1644,7 +1646,7 @@ fn device_change_during_pause_causes_zero_wakeups_and_fires_after_resume_warmup(
         &stop_flag,
         RefreshInterval::FiveSec,
         &clock,
-        &mut sampler,
+        Some(&mut sampler),
         &slot,
         &ui,
         &rescan,
@@ -1744,7 +1746,7 @@ fn armed_debounce_interrupted_by_pause_cancels_timer_and_fires_after_resume_warm
         &stop_flag,
         RefreshInterval::FiveSec,
         &clock,
-        &mut sampler,
+        Some(&mut sampler),
         &slot,
         &ui,
         &rescan,
@@ -1841,7 +1843,7 @@ fn device_change_mid_warmup_stays_deferred_until_warmup_completes_and_survives_r
         &stop_flag,
         RefreshInterval::FiveSec,
         &clock,
-        &mut sampler,
+        Some(&mut sampler),
         &slot,
         &ui,
         &rescan,
@@ -1935,7 +1937,7 @@ fn coincident_debounce_and_sample_refreshes_before_sampling_and_interval_change_
         &stop_flag,
         RefreshInterval::TwoSec,
         &clock,
-        &mut sampler,
+        Some(&mut sampler),
         &slot,
         &ui,
         &rescan,
@@ -2045,11 +2047,244 @@ fn bounded_command_channel_coalesces_consecutive_device_changes_without_losing_o
 }
 
 #[test]
-fn device_topology_changed_after_sampler_init_failure_is_safe_and_never_panics_or_hangs() {
-    let attempts = Arc::new(AtomicUsize::new(0));
-    let (tx, rx) = mpsc::channel();
-    let ui = FakeUiNotifier::with_signal(tx);
+fn device_change_mid_warmup_preserves_2s_trailing_window_and_collapses_post_resume_burst() {
+    let clock = ManualClock::new();
     let slot = Arc::new(OverwriteSlot::new(None));
+    let rescan = RecordingRescanTrigger::new(clock.clone());
+
+    // Timeline:
+    // t=0.0s: initial sample (interval=5s)
+    // t=0.5s: pause -> WaitStrategy::Forever
+    // t=5.0s: pause-time DeviceTopologyChanged -> deferred_from_pause=true
+    // t=10.0s: resume #1 -> WarmingUp (deadline=10.25s, deferred_from_pause=true, debounce=None)
+    // t=10.1s: fresh DeviceTopologyChanged mid-WarmingUp -> clears deferred_from_pause,
+    //          arms trailing debounce_deadline=12.1s (must NOT fire at 10.25s!)
+    // t=10.25s: real warmup sample publishes -> transitions to Running(next=15.25s, debounce=12.1s)
+    // t=10.6s: follow-up DeviceTopologyChanged in Running -> restarts trailing debounce=12.6s
+    // t=12.6s: trailing 2s quiet window expires -> fires ONE refresh_devices + ONE inventory scan
+    // t=13.0s: pause #2
+    // t=20.0s: resume #2 -> WarmingUp (deadline=20.25s, deferred_from_pause=false, debounce=None)
+    // t=20.1s: fresh DeviceTopologyChanged mid-WarmingUp (no follow-up burst) -> debounce=22.1s
+    // t=20.25s: real warmup sample publishes -> transitions to Running(next=25.25s, debounce=22.1s)
+    // t=22.1s: trailing 2s quiet window expires -> fires ONE refresh_devices + ONE inventory scan
+    // t=23.0s: Stop
+    let rx = ScriptedChannel::new(
+        clock.clone(),
+        vec![
+            ScriptedEvent {
+                at: Duration::from_millis(500),
+                action: ScriptedAction::Command(MetricsCommand::SetPowerPaused(true)),
+            },
+            ScriptedEvent {
+                at: Duration::from_secs(5),
+                action: ScriptedAction::Command(MetricsCommand::DeviceTopologyChanged),
+            },
+            ScriptedEvent {
+                at: Duration::from_secs(10),
+                action: ScriptedAction::Command(MetricsCommand::SetPowerPaused(false)),
+            },
+            ScriptedEvent {
+                at: Duration::from_millis(10_100),
+                action: ScriptedAction::Command(MetricsCommand::DeviceTopologyChanged),
+            },
+            ScriptedEvent {
+                at: Duration::from_millis(10_600),
+                action: ScriptedAction::Command(MetricsCommand::DeviceTopologyChanged),
+            },
+            ScriptedEvent {
+                at: Duration::from_secs(13),
+                action: ScriptedAction::Command(MetricsCommand::SetPowerPaused(true)),
+            },
+            ScriptedEvent {
+                at: Duration::from_secs(20),
+                action: ScriptedAction::Command(MetricsCommand::SetPowerPaused(false)),
+            },
+            ScriptedEvent {
+                at: Duration::from_millis(20_100),
+                action: ScriptedAction::Command(MetricsCommand::DeviceTopologyChanged),
+            },
+            ScriptedEvent {
+                at: Duration::from_secs(23),
+                action: ScriptedAction::Command(MetricsCommand::Stop),
+            },
+        ],
+    );
+
+    let stop_flag = AtomicBool::new(false);
+    let mut sampler = DifferentialSampler::new(clock.clone());
+    let ui = FakeUiNotifier::default();
+
+    run_metrics_loop(
+        &rx,
+        &stop_flag,
+        RefreshInterval::FiveSec,
+        &clock,
+        Some(&mut sampler),
+        &slot,
+        &ui,
+        &rescan,
+    );
+
+    assert_eq!(
+        rescan.calls(),
+        vec![Duration::from_millis(12_600), Duration::from_millis(22_100)]
+    );
+    assert_eq!(
+        sampler.calls,
+        vec![
+            SamplerCall::Sample {
+                at: Duration::ZERO,
+                differential_ready: false,
+            },
+            SamplerCall::ResetBaseline,
+            SamplerCall::Sample {
+                at: Duration::from_secs(10),
+                differential_ready: false,
+            },
+            SamplerCall::Sample {
+                at: Duration::from_millis(10_250),
+                differential_ready: true,
+            },
+            SamplerCall::RefreshDevices {
+                at: Duration::from_millis(12_600),
+            },
+            SamplerCall::ResetBaseline,
+            SamplerCall::Sample {
+                at: Duration::from_secs(20),
+                differential_ready: false,
+            },
+            SamplerCall::Sample {
+                at: Duration::from_millis(20_250),
+                differential_ready: true,
+            },
+            SamplerCall::RefreshDevices {
+                at: Duration::from_millis(22_100),
+            },
+        ]
+    );
+}
+
+#[test]
+fn device_topology_changed_after_sampler_init_failure_still_debounces_inventory_and_defers_pause() {
+    use std::sync::{Condvar, MutexGuard};
+
+    struct ClockInner {
+        origin: Instant,
+        elapsed: Duration,
+        waiters: Vec<Arc<Condvar>>,
+        recorded_waits: Vec<(Duration, Duration)>,
+        last_target: Option<Instant>,
+    }
+
+    #[derive(Clone)]
+    struct TestManualClock {
+        state: Arc<Mutex<ClockInner>>,
+        waiter_entered: Arc<Condvar>,
+    }
+
+    impl TestManualClock {
+        fn new() -> Self {
+            Self {
+                state: Arc::new(Mutex::new(ClockInner {
+                    origin: Instant::now(),
+                    elapsed: Duration::ZERO,
+                    waiters: Vec::new(),
+                    recorded_waits: Vec::new(),
+                    last_target: None,
+                })),
+                waiter_entered: Arc::new(Condvar::new()),
+            }
+        }
+
+        fn advance(&self, delta: Duration) {
+            let waiters = {
+                let mut guard = self.state.lock().unwrap();
+                guard.elapsed += delta;
+                guard.waiters.clone()
+            };
+            for cvar in waiters {
+                cvar.notify_all();
+            }
+        }
+
+        fn wait_for_recorded_wait_count(&self, expected: usize) {
+            let mut guard = self.state.lock().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while guard.recorded_waits.len() < expected {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                assert!(
+                    !remaining.is_zero(),
+                    "timed out waiting for {expected} recorded waits (got {:?})",
+                    guard.recorded_waits
+                );
+                let (next_guard, _) = self.waiter_entered.wait_timeout(guard, remaining).unwrap();
+                guard = next_guard;
+            }
+        }
+
+        fn recorded_waits(&self) -> Vec<(Duration, Duration)> {
+            self.state.lock().unwrap().recorded_waits.clone()
+        }
+    }
+
+    impl Clock for TestManualClock {
+        fn now(&self) -> Instant {
+            let guard = self.state.lock().unwrap();
+            guard.origin + guard.elapsed
+        }
+
+        fn wait_until<'a, T>(
+            &self,
+            cvar: &Arc<Condvar>,
+            guard: MutexGuard<'a, T>,
+            deadline: Instant,
+        ) -> MutexGuard<'a, T> {
+            {
+                let mut st = self.state.lock().unwrap();
+                let now = st.origin + st.elapsed;
+                if now >= deadline {
+                    return guard;
+                }
+                let elapsed = st.elapsed;
+                let timeout = deadline.saturating_duration_since(now);
+                if st.last_target != Some(deadline) {
+                    st.recorded_waits.push((elapsed, timeout));
+                    st.last_target = Some(deadline);
+                }
+                if !st
+                    .waiters
+                    .iter()
+                    .any(|existing| Arc::ptr_eq(existing, cvar))
+                {
+                    st.waiters.push(Arc::clone(cvar));
+                }
+                self.waiter_entered.notify_all();
+            }
+            let (next_guard, _) = cvar
+                .wait_timeout(guard, Duration::from_millis(5))
+                .unwrap_or_else(|err| err.into_inner());
+            next_guard
+        }
+    }
+
+    struct ChannelRescanTrigger {
+        clock: TestManualClock,
+        tx: mpsc::Sender<Duration>,
+    }
+
+    impl InventoryRescanTrigger for ChannelRescanTrigger {
+        fn request_full_scan(&self) {
+            let elapsed = self.clock.state.lock().unwrap().elapsed;
+            let _ = self.tx.send(elapsed);
+        }
+    }
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let (notice_tx, notice_rx) = mpsc::channel();
+    let (rescan_tx, rescan_rx) = mpsc::channel();
+    let ui = FakeUiNotifier::with_signal(notice_tx);
+    let slot = Arc::new(OverwriteSlot::new(None));
+    let clock = TestManualClock::new();
 
     let mut handle = MetricsWorkerHandle::spawn(
         FailingSamplerFactory {
@@ -2057,21 +2292,200 @@ fn device_topology_changed_after_sampler_init_failure_is_safe_and_never_panics_o
         },
         MetricsSelection::default(),
         RefreshInterval::OneSec,
-        SystemClock,
+        clock.clone(),
         Arc::clone(&slot),
         ui.clone(),
-        NoopInventoryRescanTrigger,
+        ChannelRescanTrigger {
+            clock: clock.clone(),
+            tx: rescan_tx,
+        },
     );
 
-    rx.recv_timeout(Duration::from_secs(2))
+    notice_rx
+        .recv_timeout(Duration::from_secs(2))
         .expect("worker must emit tray notice on sampler init failure");
 
-    // Sending a burst of DeviceTopologyChanged after init failure must not panic or hang.
-    for _ in 0..64 {
+    // Idle degraded worker must schedule zero sampling timers.
+    assert!(clock.recorded_waits().is_empty());
+
+    // SetInterval and UpdateSelection must be safe no-ops without starting timers.
+    handle.set_interval(RefreshInterval::FiveSec);
+    handle.update_selection(MetricsSelection {
+        gpu_id: Some("gpu-0".to_owned()),
+        nic_id: None,
+    });
+
+    // DeviceTopologyChanged burst arms and restarts the trailing 2s debounce window.
+    clock.advance(Duration::from_millis(500));
+    for _ in 0..8 {
         handle.notify_device_topology_changed();
     }
+    clock.wait_for_recorded_wait_count(1);
+    assert_eq!(
+        clock.recorded_waits()[0],
+        (Duration::from_millis(500), DEVICE_CHANGE_DEBOUNCE)
+    );
+
+    // At 1.999s after burst: must NOT have fired yet.
+    clock.advance(Duration::from_millis(1_999));
+    assert!(rescan_rx.try_recv().is_err());
+
+    // At exact 2.000s (t=2.500s): fires ONE inventory rescan.
+    clock.advance(Duration::from_millis(1));
+    let first_rescan_at = rescan_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("degraded worker must fire debounced inventory rescan at 2s");
+    assert_eq!(first_rescan_at, Duration::from_millis(2_500));
+    assert!(rescan_rx.try_recv().is_err());
+
+    // Power pause defers DeviceTopologyChanged with zero timed waits and triggers immediately on resume.
+    clock.advance(Duration::from_secs(1)); // t=3.5s
+    handle.set_power_paused(true);
+    handle.notify_device_topology_changed();
+    clock.advance(Duration::from_secs(60)); // t=63.5s
+    assert!(rescan_rx.try_recv().is_err());
+    assert_eq!(
+        clock.recorded_waits().len(),
+        1,
+        "paused degraded worker must schedule zero timers"
+    );
+
+    handle.set_power_paused(false);
+    let second_rescan_at = rescan_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("degraded worker must trigger deferred inventory rescan immediately on resume");
+    assert_eq!(second_rescan_at, Duration::from_millis(63_500));
+    assert_eq!(
+        clock.recorded_waits().len(),
+        1,
+        "degraded resume must not arm a 250ms sampler warmup timer"
+    );
+
     handle.stop();
 
-    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        1,
+        "must never retry sampler init"
+    );
+    assert_eq!(ui.notices().len(), 1, "must emit exactly one tray notice");
+    assert_eq!(ui.snapshot_count(), 0);
     assert_eq!(slot.read_latest(), None);
+}
+
+#[test]
+fn degraded_debounce_only_loop_has_zero_idle_timers_and_handles_pause_and_bursts() {
+    let clock = ManualClock::new();
+    let slot = Arc::new(OverwriteSlot::new(None));
+    let rescan = RecordingRescanTrigger::new(clock.clone());
+
+    // Timeline (sampler = None):
+    // t=0.0s: enters WaitStrategy::Forever (zero sampling timers!)
+    // t=1.0s: SetInterval(5s) -> safe no-op, stays WaitStrategy::Forever
+    // t=2.0s: UpdateSelection -> safe no-op, stays WaitStrategy::Forever
+    // t=3.0s: DeviceTopologyChanged -> arms 2s debounce (deadline=5.0s)
+    // t=4.2s: DeviceTopologyChanged -> restarts 2s debounce (deadline=6.2s)
+    // t=6.2s: debounce expires -> calls inventory_rescan.request_full_scan(), returns to WaitStrategy::Forever
+    // t=10.0s: DeviceTopologyChanged -> arms 2s debounce (deadline=12.0s)
+    // t=10.5s: SetPowerPaused(true) -> cancels 12.0s timer, keeps pending=true, WaitStrategy::Forever
+    // t=50.0s: SetPowerPaused(false) -> exits Paused, immediately calls request_full_scan() (no 250ms warmup), WaitStrategy::Forever
+    // t=60.0s: SetPowerPaused(true) -> Paused(pending=false), WaitStrategy::Forever
+    // t=70.0s: SetPowerPaused(false) -> Running(no rescan), WaitStrategy::Forever
+    // t=80.0s: Stop
+    let rx = ScriptedChannel::new(
+        clock.clone(),
+        vec![
+            ScriptedEvent {
+                at: Duration::from_secs(1),
+                action: ScriptedAction::Command(MetricsCommand::SetInterval(
+                    RefreshInterval::FiveSec,
+                )),
+            },
+            ScriptedEvent {
+                at: Duration::from_secs(2),
+                action: ScriptedAction::Command(MetricsCommand::UpdateSelection(
+                    MetricsSelection {
+                        gpu_id: Some("gpu-0".to_owned()),
+                        nic_id: None,
+                    },
+                )),
+            },
+            ScriptedEvent {
+                at: Duration::from_secs(3),
+                action: ScriptedAction::Command(MetricsCommand::DeviceTopologyChanged),
+            },
+            ScriptedEvent {
+                at: Duration::from_millis(4_200),
+                action: ScriptedAction::Command(MetricsCommand::DeviceTopologyChanged),
+            },
+            ScriptedEvent {
+                at: Duration::from_secs(10),
+                action: ScriptedAction::Command(MetricsCommand::DeviceTopologyChanged),
+            },
+            ScriptedEvent {
+                at: Duration::from_millis(10_500),
+                action: ScriptedAction::Command(MetricsCommand::SetPowerPaused(true)),
+            },
+            ScriptedEvent {
+                at: Duration::from_secs(50),
+                action: ScriptedAction::Command(MetricsCommand::SetPowerPaused(false)),
+            },
+            ScriptedEvent {
+                at: Duration::from_secs(60),
+                action: ScriptedAction::Command(MetricsCommand::SetPowerPaused(true)),
+            },
+            ScriptedEvent {
+                at: Duration::from_secs(70),
+                action: ScriptedAction::Command(MetricsCommand::SetPowerPaused(false)),
+            },
+            ScriptedEvent {
+                at: Duration::from_secs(80),
+                action: ScriptedAction::Command(MetricsCommand::Stop),
+            },
+        ],
+    );
+
+    let stop_flag = AtomicBool::new(false);
+    let ui = FakeUiNotifier::default();
+
+    run_metrics_loop(
+        &rx,
+        &stop_flag,
+        RefreshInterval::OneSec,
+        &clock,
+        None::<&mut DifferentialSampler>,
+        &slot,
+        &ui,
+        &rescan,
+    );
+
+    assert_eq!(
+        rescan.calls(),
+        vec![Duration::from_millis(6_200), Duration::from_secs(50)]
+    );
+    assert_eq!(ui.snapshot_count(), 0);
+    assert_eq!(slot.read_latest(), None);
+
+    // Only the three armed debounce waits should ever use recv_timeout; zero sampling or warmup timers!
+    assert_eq!(
+        rx.recorded_waits(),
+        vec![
+            (Duration::from_secs(3), DEVICE_CHANGE_DEBOUNCE),
+            (Duration::from_millis(4_200), DEVICE_CHANGE_DEBOUNCE),
+            (Duration::from_secs(10), DEVICE_CHANGE_DEBOUNCE),
+        ]
+    );
+    assert_eq!(
+        rx.recorded_forever_waits(),
+        vec![
+            Duration::ZERO,
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+            Duration::from_millis(6_200),
+            Duration::from_millis(10_500),
+            Duration::from_secs(50),
+            Duration::from_secs(60),
+            Duration::from_secs(70),
+        ]
+    );
 }

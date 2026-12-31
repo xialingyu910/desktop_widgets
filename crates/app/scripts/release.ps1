@@ -18,17 +18,23 @@ if ([string]::IsNullOrWhiteSpace($OutDir)) {
 
 if ((Test-Path Env:CARGO_TARGET_DIR) -and -not [string]::IsNullOrWhiteSpace($env:CARGO_TARGET_DIR)) {
     $TargetDir = $env:CARGO_TARGET_DIR
+    if (-not [System.IO.Path]::IsPathRooted($TargetDir)) {
+        $TargetDir = Join-Path $RepoRoot $TargetDir
+    }
 } else {
     $TargetDir = Join-Path $RepoRoot "target"
 }
 
 Push-Location -LiteralPath $RepoRoot
+$PrevErrorActionPreference = $ErrorActionPreference
 try {
+    $ErrorActionPreference = "Continue"
     & cargo build --release --target $Target --package app --bin desktop_widgets
     if ($LASTEXITCODE -ne 0) {
         throw "cargo build failed with exit code $LASTEXITCODE"
     }
 } finally {
+    $ErrorActionPreference = $PrevErrorActionPreference
     Pop-Location
 }
 
