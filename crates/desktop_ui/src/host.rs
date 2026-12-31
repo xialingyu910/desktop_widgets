@@ -784,7 +784,10 @@ pub trait HostBackend {
     fn hide_compact(&mut self) {}
     /// Opens a fresh **Detail View** floating window (hidden until first frame renders) and
     /// initializes its per-window renderer bound to the shared GPU devices.
-    fn open_detail_window(&mut self, _rect: PixelRect, _dpi: u32) -> Result<(), UiError> {
+    ///
+    /// Returns [`RenderError::DeviceLost`] when the shared GPU device was lost before opening so
+    /// the host can run unified device-lost recovery and retry cleanly.
+    fn open_detail_window(&mut self, _rect: PixelRect, _dpi: u32) -> Result<(), RenderError> {
         Ok(())
     }
     /// Restores (if minimized), shows, and attempts a single `SetForegroundWindow` focus on the
@@ -911,22 +914,70 @@ fn sync_placement_for_scene_size<B: HostBackend + ?Sized>(
     backend.apply_window_placement(resolved.rect_px, resolved.dpi)
 }
 
+/// Restores **Compact View** after a unified device-lost recovery initiated by **Detail View**
+/// (deferring repaint via `surface_dirty_while_hidden` while hidden or paused so neither view
+/// is left blank).
+fn rerender_compact_after_recovery<B: HostBackend + ?Sized>(
+    backend: &mut B,
+    controller: &mut HostController,
+) -> Result<(), RenderError> {
+    if !controller.compact_visible || controller.is_render_paused() {
+        controller.surface_dirty_while_hidden = true;
+        return Ok(());
+    }
+    sync_placement_for_scene_size(backend, controller)?;
+    backend.render_frame(controller.scene())
+}
+
+/// Restores open **Detail View** after a unified device-lost recovery initiated by **Compact View**
+/// (skipping draw while in **Render Pause**, since resume repaints unconditionally).
+fn rerender_detail_after_recovery<B: HostBackend + ?Sized>(
+    backend: &mut B,
+    controller: &mut HostController,
+) -> Result<(), RenderError> {
+    if !controller.is_detail_open() || controller.is_render_paused() {
+        return Ok(());
+    }
+    let Some(scene) = controller.detail_scene() else {
+        return Ok(());
+    };
+    backend.render_detail(scene)
+}
+
+/// Renders **Compact View** through unified device-lost recovery.
+///
+/// Returns `(fatal_error, detail_rendered_during_recovery)` so callers that also plan to repaint
+/// **Detail View** (e.g. theme switch or unpause) avoid redundant double-renders after recovery.
+fn render_current_scene_with_status<B: HostBackend + ?Sized>(
+    backend: &mut B,
+    controller: &mut HostController,
+) -> (bool, bool) {
+    if controller.end_session_handled {
+        return (false, false);
+    }
+    let mut detail_rendered_on_recovery = false;
+    let result = run_with_device_recovery(backend, controller, |backend, controller, recovered| {
+        detail_rendered_on_recovery = false;
+        sync_placement_for_scene_size(backend, controller)?;
+        backend.render_frame(controller.scene())?;
+        if recovered && controller.is_detail_open() && !controller.is_render_paused() {
+            rerender_detail_after_recovery(backend, controller)?;
+            detail_rendered_on_recovery = true;
+        }
+        Ok(())
+    });
+    if let Err(err) = result {
+        controller.set_fatal_error(err);
+        return (true, false);
+    }
+    (false, detail_rendered_on_recovery)
+}
+
 fn render_current_scene<B: HostBackend + ?Sized>(
     backend: &mut B,
     controller: &mut HostController,
 ) -> bool {
-    if controller.end_session_handled {
-        return false;
-    }
-    let result = run_with_device_recovery(backend, controller, |backend, controller, _recovered| {
-        sync_placement_for_scene_size(backend, controller)?;
-        backend.render_frame(controller.scene())
-    });
-    if let Err(err) = result {
-        controller.set_fatal_error(err);
-        return true;
-    }
-    false
+    render_current_scene_with_status(backend, controller).0
 }
 
 fn render_current_detail_scene<B: HostBackend + ?Sized>(
@@ -936,11 +987,15 @@ fn render_current_detail_scene<B: HostBackend + ?Sized>(
     if controller.end_session_handled || !controller.is_detail_open() {
         return false;
     }
-    let result = run_with_device_recovery(backend, controller, |backend, controller, _recovered| {
+    let result = run_with_device_recovery(backend, controller, |backend, controller, recovered| {
         let Some(scene) = controller.detail_scene() else {
             return Ok(());
         };
-        backend.render_detail(scene)
+        backend.render_detail(scene)?;
+        if recovered {
+            rerender_compact_after_recovery(backend, controller)?;
+        }
+        Ok(())
     });
     if let Err(err) = result {
         controller.set_fatal_error(err);
@@ -970,27 +1025,54 @@ fn open_or_focus_detail_view<B: HostBackend + ?Sized>(
     let theme = resolve_theme(controller.config.theme, controller.system_is_light);
     let scene = DetailScene::new(theme);
 
-    if let Err(err) = backend.open_detail_window(rect_px, dpi) {
-        log::warn!("failed to open Detail View window: {err}");
-        return false;
-    }
-
-    controller.detail_view = Some(DetailViewState {
-        scene,
-        rect_px,
-        dpi,
+    let mut window_opened = false;
+    let result = run_with_device_recovery(backend, controller, |backend, controller, recovered| {
+        if !window_opened {
+            backend.open_detail_window(rect_px, dpi)?;
+            window_opened = true;
+            controller.detail_view = Some(DetailViewState {
+                scene: scene.clone(),
+                rect_px,
+                dpi,
+            });
+        }
+        if !controller.is_render_paused()
+            && let Some(active_scene) = controller.detail_scene()
+        {
+            backend.render_detail(active_scene)?;
+        }
+        if recovered {
+            rerender_compact_after_recovery(backend, controller)?;
+        }
+        Ok(())
     });
 
-    if !controller.is_render_paused() && render_current_detail_scene(backend, controller) {
-        if controller.detail_view.take().is_some() {
-            backend.close_detail_window();
+    match result {
+        Ok(()) => {
+            backend.focus_detail_window();
+            controller.emit_event(UiEvent::RequestVolumeRefresh);
+            false
         }
-        return true;
+        Err(UiError::DeviceLostExhausted) => {
+            if controller.detail_view.take().is_some() {
+                backend.close_detail_window();
+            }
+            controller.set_fatal_error(UiError::DeviceLostExhausted);
+            true
+        }
+        Err(err) => {
+            if !window_opened {
+                log::warn!("failed to open Detail View window: {err}");
+                false
+            } else {
+                if controller.detail_view.take().is_some() {
+                    backend.close_detail_window();
+                }
+                controller.set_fatal_error(err);
+                true
+            }
+        }
     }
-
-    backend.focus_detail_window();
-    controller.emit_event(UiEvent::RequestVolumeRefresh);
-    false
 }
 
 /// Handles a left-click inside the **Compact View** client area (in logical DIPs).
@@ -1078,12 +1160,15 @@ pub fn dispatch_detail_dpi_changed<B: HostBackend + ?Sized>(
     detail.rect_px = clamped_rect;
     detail.dpi = effective_dpi;
 
-    let result = run_with_device_recovery(backend, controller, |backend, controller, _recovered| {
+    let result = run_with_device_recovery(backend, controller, |backend, controller, recovered| {
         backend.apply_detail_placement(clamped_rect, effective_dpi)?;
         if !controller.is_render_paused()
             && let Some(scene) = controller.detail_scene()
         {
             backend.render_detail(scene)?;
+        }
+        if recovered {
+            rerender_compact_after_recovery(backend, controller)?;
         }
         Ok(())
     });
@@ -1122,6 +1207,9 @@ fn apply_resolved_placement<B: HostBackend + ?Sized>(
             } else {
                 backend.render_frame(controller.scene())?;
             }
+        }
+        if recovered {
+            rerender_detail_after_recovery(backend, controller)?;
         }
         Ok(())
     });
@@ -1278,6 +1366,7 @@ pub fn dispatch_menu_command<B: HostBackend + ?Sized>(
     if let Some(new_config) = outcome.new_config {
         let next_layer = new_config.window_layer;
         let needs_redraw = controller.apply_config(new_config);
+        let detail_needs_redraw = controller.sync_detail_theme_if_open();
         let next_effective_click_through = controller.effective_click_through();
         if next_layer != prev_layer {
             backend.apply_window_layer(next_layer);
@@ -1285,10 +1374,16 @@ pub fn dispatch_menu_command<B: HostBackend + ?Sized>(
         if next_effective_click_through != prev_effective_click_through {
             backend.apply_click_through(next_effective_click_through);
         }
-        if needs_redraw && render_current_scene(backend, controller) {
-            return true;
+        let mut detail_already_rendered = false;
+        if needs_redraw {
+            let (fatal, detail_rendered) = render_current_scene_with_status(backend, controller);
+            if fatal {
+                return true;
+            }
+            detail_already_rendered = detail_rendered;
         }
-        if controller.sync_detail_theme_if_open()
+        if detail_needs_redraw
+            && !detail_already_rendered
             && render_current_detail_scene(backend, controller)
         {
             return true;
@@ -1352,9 +1447,12 @@ pub fn dispatch_exit_size_move<B: HostBackend + ?Sized>(
             let _ = render_current_scene(backend, controller);
         } else {
             let res =
-                run_with_device_recovery(backend, controller, |backend, controller, _recovered| {
+                run_with_device_recovery(backend, controller, |backend, controller, recovered| {
                     sync_placement_for_scene_size(backend, controller)?;
                     controller.surface_dirty_while_hidden = true;
+                    if recovered {
+                        rerender_detail_after_recovery(backend, controller)?;
+                    }
                     Ok(())
                 });
             if let Err(err) = res {
@@ -1442,13 +1540,18 @@ pub fn dispatch_setting_change<B: HostBackend + ?Sized>(
 ) -> bool {
     let is_light = backend.system_is_light_theme();
     let compact_needs_redraw = controller.set_system_is_light(is_light);
-    if compact_needs_redraw && render_current_scene(backend, controller) {
-        return true;
+    let detail_needs_redraw = controller.sync_detail_theme_if_open();
+    let mut detail_already_rendered = false;
+    if compact_needs_redraw {
+        let (fatal, detail_rendered) = render_current_scene_with_status(backend, controller);
+        if fatal {
+            return true;
+        }
+        detail_already_rendered = detail_rendered;
     }
-    if controller.sync_detail_theme_if_open() && render_current_detail_scene(backend, controller) {
-        return true;
-    }
-    false
+    detail_needs_redraw
+        && !detail_already_rendered
+        && render_current_detail_scene(backend, controller)
 }
 
 /// Handles `WM_DISPLAYCHANGE`: re-enumerates monitors and re-resolves placement against the saved
@@ -1553,27 +1656,35 @@ fn apply_pause_transition<B: HostBackend + ?Sized>(
         return false;
     }
 
-    // Exiting Render Pause: clear snapshot dirty flag before reading the latest snapshot so
-    // concurrent updates cannot be missed, rebuild scene, and render once if visible.
+    // Exiting Render Pause: clear dirty flags before reading the latest slots so concurrent
+    // updates cannot be missed, rebuild scenes, and repaint active views once.
     controller
         .shared
         .snapshot_dirty
         .swap(false, Ordering::AcqRel);
     controller.latest_snapshot = controller.snapshot_slot.read_latest();
+    controller
+        .shared
+        .inventory_dirty
+        .swap(false, Ordering::AcqRel);
+    controller.latest_inventory = controller.inventory_slot.read_latest();
+    let _ = controller.sync_detail_theme_if_open();
 
+    let mut detail_already_rendered = false;
     if controller.compact_visible {
         let _ = controller.rebuild_scene();
         controller.dirty_while_hidden = false;
         controller.surface_dirty_while_hidden = false;
-        if render_current_scene(backend, controller) {
+        let (fatal, detail_rendered) = render_current_scene_with_status(backend, controller);
+        if fatal {
             return true;
         }
+        detail_already_rendered = detail_rendered;
     } else {
         controller.dirty_while_hidden = true;
     }
 
-    if controller.is_detail_open() {
-        let _ = controller.sync_detail_theme_if_open();
+    if controller.is_detail_open() && !detail_already_rendered {
         return render_current_detail_scene(backend, controller);
     }
     false
@@ -2318,13 +2429,16 @@ mod win32 {
                         dpi,
                     )?;
                     let detail = match detail_info {
-                        Some((detail_hwnd, detail_rect, detail_dpi)) => Some(DetailRenderer::new(
-                            devices,
-                            detail_hwnd,
-                            detail_rect.width.max(1) as u32,
-                            detail_rect.height.max(1) as u32,
-                            detail_dpi,
-                        )?),
+                        Some((detail_hwnd, detail_rect, detail_dpi)) => Some(
+                            DetailRenderer::new(
+                                devices,
+                                detail_hwnd,
+                                detail_rect.width.max(1) as u32,
+                                detail_rect.height.max(1) as u32,
+                                detail_dpi,
+                            )
+                            .map_err(RenderError::into_ui_error)?,
+                        ),
                         None => None,
                     };
                     Ok(WindowRenderers { compact, detail })
@@ -2458,14 +2572,15 @@ mod win32 {
             renderers.compact.render(devices, scene)
         }
 
-        fn open_detail_window(&mut self, rect: PixelRect, dpi: u32) -> Result<(), UiError> {
+        fn open_detail_window(&mut self, rect: PixelRect, dpi: u32) -> Result<(), RenderError> {
             let Some(windows) = self.windows.as_mut() else {
-                return Err(UiError::WindowInitFailed(
+                return Err(RenderError::Fatal(UiError::WindowInitFailed(
                     "host windows unavailable during open_detail_window".into(),
-                ));
+                )));
             };
-            let (detail_hwnd, actual_rect, actual_dpi) =
-                windows.create_detail_window(rect, dpi)?;
+            let (detail_hwnd, actual_rect, actual_dpi) = windows
+                .create_detail_window(rect, dpi)
+                .map_err(RenderError::Fatal)?;
 
             let init_res = match self.gpu.parts_mut() {
                 Some((devices, renderers)) => {
@@ -2484,9 +2599,9 @@ mod win32 {
                         Err(err) => Err(err),
                     }
                 }
-                None => Err(UiError::RendererInitFailed(
+                None => Err(RenderError::Fatal(UiError::RendererInitFailed(
                     "shared GPU devices unavailable during open_detail_window".into(),
-                )),
+                ))),
             };
 
             if let Err(err) = init_res {

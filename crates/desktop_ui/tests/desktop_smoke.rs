@@ -30,10 +30,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, GetWindowRect, HTCAPTION, HTCLIENT, HWND_BOTTOM, HWND_TOP, IsWindow,
     IsWindowVisible, PostMessageW, RegisterWindowMessageW, SC_KEYMENU, SC_MAXIMIZE, SC_MINIMIZE,
     SC_MOUSEMENU, SC_SIZE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SendMessageW, SetWindowPos,
-    WINDOWPOS, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_KEYDOWN, WM_LBUTTONUP, WM_NCHITTEST,
-    WM_SETTINGCHANGE, WM_SYSCOMMAND, WM_WINDOWPOSCHANGING, WS_CAPTION, WS_EX_APPWINDOW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_THICKFRAME, WindowFromPoint,
+    WINDOWPOS, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_KEYDOWN, WM_LBUTTONUP,
+    WM_NCHITTEST, WM_SETTINGCHANGE, WM_SYSCOMMAND, WM_WINDOWPOSCHANGING, WM_WTSSESSION_CHANGE,
+    WS_CAPTION, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
+    WS_THICKFRAME, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK, WindowFromPoint,
 };
 use windows::core::w;
 
@@ -1826,5 +1827,143 @@ fn smoke_detail_view_50x_open_close_cycle_no_gdi_user_or_memory_leak() {
             .count(),
         CYCLES + 1,
         "expected 51 RequestVolumeRefresh events (1 warm-up + 50 cycles)"
+    );
+}
+
+#[test]
+#[ignore = "requires interactive Windows desktop session"]
+fn smoke_detail_view_theme_dpi_and_render_pause() {
+    let snap_slot = CountingSlot::new(None);
+    let inv_slot = CountingSlot::new(InventoryState::Loading);
+    let emitted = Arc::new(Mutex::new(Vec::<UiEvent>::new()));
+    let emitted_cb = Arc::clone(&emitted);
+    let observed_detail = Arc::new(Mutex::new(0usize));
+    let observed_detail_bg = Arc::clone(&observed_detail);
+
+    let mut worker: Option<thread::JoinHandle<()>> = None;
+    let result = DesktopUiHost::run_message_loop(
+        AppConfig::default(),
+        AutostartStatus::Disabled,
+        snap_slot,
+        inv_slot,
+        |handle| {
+            let (host_raw, compact_raw) = unsafe {
+                let host = FindWindowW(w!("DesktopWidgetsHostWindow"), None)
+                    .expect("host window must exist");
+                let compact = FindWindowW(w!("DesktopWidgetsCompactWindow"), None)
+                    .expect("compact window must exist");
+                (host.0 as usize, compact.0 as usize)
+            };
+            let h = handle.clone();
+            worker = Some(thread::spawn(move || {
+                struct ExitOnDrop(UiWakeupHandle);
+                impl Drop for ExitOnDrop {
+                    fn drop(&mut self) {
+                        self.0.request_exit();
+                    }
+                }
+                let _guard = ExitOnDrop(h.clone());
+
+                let host_hwnd = HWND(host_raw as *mut std::ffi::c_void);
+                let compact_hwnd = HWND(compact_raw as *mut std::ffi::c_void);
+
+                // 1. Open Detail View and capture initial rect + DPI.
+                post_compact_detail_button_click(compact_hwnd);
+                let detail_hwnd = wait_for_detail_window(Duration::from_secs(2));
+                *observed_detail_bg.lock().unwrap() = detail_hwnd.0 as usize;
+
+                let mut orig_rect = RECT::default();
+                let orig_dpi = unsafe {
+                    GetWindowRect(detail_hwnd, &mut orig_rect)
+                        .expect("GetWindowRect(detail) must succeed");
+                    GetDpiForWindow(detail_hwnd).max(96)
+                };
+
+                // 2. Live WM_SETTINGCHANGE executes cleanly while Detail View is open.
+                unsafe {
+                    let _ = SendMessageW(host_hwnd, WM_SETTINGCHANGE, WPARAM(0), LPARAM(0));
+                    assert!(IsWindow(detail_hwnd).as_bool());
+                }
+
+                // 3. WM_DPICHANGED adopts suggested rect and resizes DetailRenderer swap chain.
+                let alt_dpi: u32 = if orig_dpi == 144 { 96 } else { 144 };
+                let alt_w = dip_px(600.0, alt_dpi);
+                let alt_h = dip_px(430.0, alt_dpi);
+                let mut suggested = RECT {
+                    left: orig_rect.left,
+                    top: orig_rect.top,
+                    right: orig_rect.left + alt_w,
+                    bottom: orig_rect.top + alt_h,
+                };
+                unsafe {
+                    let wparam = WPARAM(((alt_dpi as usize) << 16) | (alt_dpi as usize));
+                    let _ = SendMessageW(
+                        detail_hwnd,
+                        WM_DPICHANGED,
+                        wparam,
+                        LPARAM((&mut suggested as *mut RECT) as isize),
+                    );
+                    let mut after_rect = RECT::default();
+                    GetWindowRect(detail_hwnd, &mut after_rect)
+                        .expect("GetWindowRect after WM_DPICHANGED must succeed");
+                    assert_eq!(after_rect.right - after_rect.left, alt_w);
+                    assert_eq!(after_rect.bottom - after_rect.top, alt_h);
+
+                    // Restore original DPI & rect.
+                    let restore_wparam = WPARAM(((orig_dpi as usize) << 16) | (orig_dpi as usize));
+                    let _ = SendMessageW(
+                        detail_hwnd,
+                        WM_DPICHANGED,
+                        restore_wparam,
+                        LPARAM((&mut orig_rect as *mut RECT) as isize),
+                    );
+                }
+
+                // 4. Render Pause (WTS_SESSION_LOCK -> WM_SETTINGCHANGE -> WTS_SESSION_UNLOCK):
+                //    Detail View stays open during lock and repaints cleanly on unlock.
+                unsafe {
+                    let _ = SendMessageW(
+                        host_hwnd,
+                        WM_WTSSESSION_CHANGE,
+                        WPARAM(WTS_SESSION_LOCK as usize),
+                        LPARAM(0),
+                    );
+                    assert!(
+                        IsWindow(detail_hwnd).as_bool() && IsWindowVisible(detail_hwnd).as_bool(),
+                        "Detail View must stay open during Render Pause"
+                    );
+                    let _ = SendMessageW(host_hwnd, WM_SETTINGCHANGE, WPARAM(0), LPARAM(0));
+                    let _ = SendMessageW(
+                        host_hwnd,
+                        WM_WTSSESSION_CHANGE,
+                        WPARAM(WTS_SESSION_UNLOCK as usize),
+                        LPARAM(0),
+                    );
+                    assert!(IsWindow(detail_hwnd).as_bool());
+                }
+
+                h.request_exit();
+            }));
+        },
+        move |ev| emitted_cb.lock().unwrap().push(ev),
+    );
+
+    if let Some(join) = worker {
+        join.join().expect("worker panicked");
+    }
+    assert!(result.is_ok(), "Detail View runtime smoke failed: {result:?}");
+
+    let detail_hwnd = HWND(*observed_detail.lock().unwrap() as *mut std::ffi::c_void);
+    assert!(
+        !unsafe { IsWindow(detail_hwnd).as_bool() },
+        "Detail View HWND must be destroyed before run_message_loop returns"
+    );
+    assert_eq!(
+        *emitted.lock().unwrap(),
+        vec![
+            UiEvent::RequestVolumeRefresh,
+            UiEvent::PowerPauseChanged { paused: true },
+            UiEvent::PowerPauseChanged { paused: false },
+        ]
     );
 }

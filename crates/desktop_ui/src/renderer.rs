@@ -370,12 +370,13 @@ pub(crate) mod win32 {
             &self.tabular_typography
         }
 
-        /// Creates a premultiplied BGRA8 DirectComposition swap chain for a single window.
+        /// Creates a premultiplied BGRA8 DirectComposition swap chain for a single window,
+        /// preserving recoverable DXGI device-lost HRESULTs.
         pub(crate) fn create_swap_chain_for_composition(
             &self,
             width_px: u32,
             height_px: u32,
-        ) -> Result<IDXGISwapChain1, UiError> {
+        ) -> Result<IDXGISwapChain1, RenderError> {
             let swap_desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width_px.max(1),
                 Height: height_px.max(1),
@@ -398,23 +399,18 @@ pub(crate) mod win32 {
                 self.dxgi_factory
                     .CreateSwapChainForComposition(&self.dxgi_device, &swap_desc, None)
             }
-            .map_err(|e| {
-                UiError::RendererInitFailed(format!("CreateSwapChainForComposition failed: {e}"))
-            })
+            .map_err(|e| classify_render_error("CreateSwapChainForComposition", e))
         }
 
-        /// Creates a per-window Direct2D device context from the shared `ID2D1Device`.
-        pub(crate) fn create_d2d_context(&self) -> Result<ID2D1DeviceContext, UiError> {
+        /// Creates a per-window Direct2D device context from the shared `ID2D1Device`,
+        /// preserving recoverable Direct2D/DXGI device-lost HRESULTs.
+        pub(crate) fn create_d2d_context(&self) -> Result<ID2D1DeviceContext, RenderError> {
             // SAFETY: Single-threaded D2D device context creation on the UI thread.
             unsafe {
                 self.d2d_device
                     .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
             }
-            .map_err(|e| {
-                UiError::RendererInitFailed(format!(
-                    "ID2D1Device::CreateDeviceContext failed: {e}"
-                ))
-            })
+            .map_err(|e| classify_render_error("ID2D1Device::CreateDeviceContext", e))
         }
 
         /// Creates and binds a per-window `IDCompositionTarget` and root `IDCompositionVisual`
@@ -423,26 +419,21 @@ pub(crate) mod win32 {
             &self,
             hwnd: HWND,
             swap_chain: &IDXGISwapChain1,
-        ) -> Result<(IDCompositionTarget, IDCompositionVisual), UiError> {
+        ) -> Result<(IDCompositionTarget, IDCompositionVisual), RenderError> {
             // SAFETY: DirectComposition HWND target and root visual binding on the UI thread.
             let dcomp_target = unsafe { self.dcomp_device.CreateTargetForHwnd(hwnd, true) }
-                .map_err(|e| {
-                    UiError::RendererInitFailed(format!("CreateTargetForHwnd failed: {e}"))
-                })?;
-            let dcomp_visual = unsafe { self.dcomp_device.CreateVisual() }.map_err(|e| {
-                UiError::RendererInitFailed(format!("CreateVisual failed: {e}"))
-            })?;
+                .map_err(|e| classify_render_error("CreateTargetForHwnd", e))?;
+            let dcomp_visual = unsafe { self.dcomp_device.CreateVisual() }
+                .map_err(|e| classify_render_error("CreateVisual", e))?;
             unsafe {
-                dcomp_visual.SetContent(swap_chain).map_err(|e| {
-                    UiError::RendererInitFailed(format!("SetContent(swap_chain) failed: {e}"))
-                })?;
-                dcomp_target.SetRoot(&dcomp_visual).map_err(|e| {
-                    UiError::RendererInitFailed(format!("SetRoot(visual) failed: {e}"))
-                })?;
-                self.dcomp_device.Commit().map_err(|e| {
-                    UiError::RendererInitFailed(format!("IDCompositionDevice::Commit failed: {e}"))
-                })?;
+                dcomp_visual
+                    .SetContent(swap_chain)
+                    .map_err(|e| classify_render_error("SetContent(swap_chain)", e))?;
+                dcomp_target
+                    .SetRoot(&dcomp_visual)
+                    .map_err(|e| classify_render_error("SetRoot(visual)", e))?;
             }
+            self.commit_dcomp()?;
             Ok((dcomp_target, dcomp_visual))
         }
 
@@ -634,8 +625,12 @@ pub(crate) mod win32 {
             let clamped_h = height_px.max(1);
             let effective_dpi = dpi.max(96);
 
-            let swap_chain = devices.create_swap_chain_for_composition(clamped_w, clamped_h)?;
-            let d2d_context = devices.create_d2d_context()?;
+            let swap_chain = devices
+                .create_swap_chain_for_composition(clamped_w, clamped_h)
+                .map_err(RenderError::into_ui_error)?;
+            let d2d_context = devices
+                .create_d2d_context()
+                .map_err(RenderError::into_ui_error)?;
 
             let stroke_props = D2D1_STROKE_STYLE_PROPERTIES1 {
                 startCap: D2D1_CAP_STYLE_ROUND,
@@ -670,8 +665,9 @@ pub(crate) mod win32 {
                 d2d_context.SetDpi(effective_dpi as f32, effective_dpi as f32);
             }
 
-            let (dcomp_target, dcomp_visual) =
-                devices.create_dcomp_target_and_visual(compact_hwnd, &swap_chain)?;
+            let (dcomp_target, dcomp_visual) = devices
+                .create_dcomp_target_and_visual(compact_hwnd, &swap_chain)
+                .map_err(RenderError::into_ui_error)?;
 
             log::info!(
                 "desktop_ui compact renderer initialized ({:?}, {clamped_w}x{clamped_h}px, dpi={effective_dpi})",

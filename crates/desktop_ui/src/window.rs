@@ -620,21 +620,23 @@ pub(crate) mod win32 {
                 height: rect.height.max(1),
             };
             let effective_dpi = dpi.max(96);
-            self.detail_rect = clamped;
             self.detail_dpi = effective_dpi;
-            if !self.detail_hwnd.0.is_null() {
-                // SAFETY: `detail_hwnd` belongs to this UI thread.
-                let _ = unsafe {
-                    SetWindowPos(
-                        self.detail_hwnd,
-                        None,
-                        clamped.x,
-                        clamped.y,
-                        clamped.width,
-                        clamped.height,
-                        SWP_NOZORDER | SWP_NOACTIVATE,
-                    )
-                };
+            if clamped != self.detail_rect {
+                self.detail_rect = clamped;
+                if !self.detail_hwnd.0.is_null() {
+                    // SAFETY: `detail_hwnd` belongs to this UI thread.
+                    let _ = unsafe {
+                        SetWindowPos(
+                            self.detail_hwnd,
+                            None,
+                            clamped.x,
+                            clamped.y,
+                            clamped.width,
+                            clamped.height,
+                            SWP_NOZORDER | SWP_NOACTIVATE,
+                        )
+                    };
+                }
             }
             (clamped.width as u32, clamped.height as u32, effective_dpi)
         }

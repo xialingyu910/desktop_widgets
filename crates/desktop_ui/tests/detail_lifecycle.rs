@@ -274,7 +274,7 @@ impl HostBackend for DetailFakeBackend {
 
     fn show_compact_no_activate(&mut self) {}
 
-    fn open_detail_window(&mut self, rect: PixelRect, dpi: u32) -> Result<(), UiError> {
+    fn open_detail_window(&mut self, rect: PixelRect, dpi: u32) -> Result<(), RenderError> {
         self.ops
             .lock()
             .unwrap()

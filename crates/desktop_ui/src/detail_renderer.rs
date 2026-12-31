@@ -102,7 +102,6 @@ pub(crate) mod win32 {
     use windows::Win32::Graphics::Dxgi::{DXGI_PRESENT, DXGI_SWAP_CHAIN_FLAG, IDXGISwapChain1};
 
     use super::DetailScene;
-    use crate::UiError;
     use crate::renderer::RenderError;
     use crate::renderer::win32::{
         SharedGpuDevices, UI_FONT_FAMILY, classify_render_error, create_target_bitmap,
@@ -142,7 +141,7 @@ pub(crate) mod win32 {
             width_px: u32,
             height_px: u32,
             dpi: u32,
-        ) -> Result<Self, UiError> {
+        ) -> Result<Self, RenderError> {
             let clamped_w = width_px.max(1);
             let clamped_h = height_px.max(1);
             let effective_dpi = dpi.max(96);
@@ -158,11 +157,7 @@ pub(crate) mod win32 {
             };
             // SAFETY: Creating a reusable solid-color brush on the UI thread.
             let brush = unsafe { d2d_context.CreateSolidColorBrush(&initial_color, None) }
-                .map_err(|e| {
-                    UiError::RendererInitFailed(format!(
-                        "DetailRenderer CreateSolidColorBrush failed: {e}"
-                    ))
-                })?;
+                .map_err(|e| classify_render_error("DetailRenderer CreateSolidColorBrush", e))?;
 
             let title_format = create_text_format(
                 devices.dwrite_factory(),
@@ -171,10 +166,10 @@ pub(crate) mod win32 {
                 14.0,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
                 true,
-            )?;
+            )
+            .map_err(RenderError::Fatal)?;
 
-            let target_bitmap = create_target_bitmap(&d2d_context, &swap_chain, effective_dpi)
-                .map_err(RenderError::into_ui_error)?;
+            let target_bitmap = create_target_bitmap(&d2d_context, &swap_chain, effective_dpi)?;
             // SAFETY: `target_bitmap` was created from `swap_chain` on `d2d_context`.
             unsafe {
                 d2d_context.SetTarget(&target_bitmap);

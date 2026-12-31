@@ -371,7 +371,7 @@ mod boundary_and_fault_acceptance {
 
         fn show_compact_no_activate(&mut self) {}
 
-        fn open_detail_window(&mut self, _rect: PixelRect, _dpi: u32) -> Result<(), UiError> {
+        fn open_detail_window(&mut self, _rect: PixelRect, _dpi: u32) -> Result<(), RenderError> {
             self.log.detail_opens.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
