@@ -193,8 +193,9 @@ mod boundary_and_fault_acceptance {
         IoPillContent, MenuCommand, MenuEntry, MenuLocalAction, MenuOutcome, MenuState,
         MonitorDescriptor, PixelRect, RenderError, ResolvedTheme, TRAY_RETRY_COUNT, TrayNotice,
         UNAVAILABLE_DASH, WakeupMessage, WakeupPoster, WindowInfo, anchor_from_rect,
-        apply_menu_command, build_menu, compute_compact_layout, dip_to_px, dispatch_menu_command,
-        dispatch_taskbar_created, dispatch_tray_retry_tick, dispatch_wakeup, encode_utf16_fixed,
+        apply_menu_command, build_menu, compute_compact_layout, dip_to_px, dispatch_compact_click,
+        dispatch_menu_command, dispatch_taskbar_created, dispatch_tray_retry_tick, dispatch_wakeup,
+        encode_utf16_fixed,
         format_frequency_ghz, format_memory_gb, format_percent, format_temperature_celsius,
         format_throughput_bytes_per_sec, format_vram_gb, px_to_dip, resize_preserving_anchor,
         resolve_placement, run_host_with_backend, sanitize_percent_fraction, snap_drag_rect,
@@ -244,6 +245,9 @@ mod boundary_and_fault_acceptance {
         taskbar_rechecks: Arc<AtomicUsize>,
         recreate_attempts: Arc<AtomicUsize>,
         detail_clicks: Arc<AtomicUsize>,
+        detail_opens: Arc<AtomicUsize>,
+        detail_focuses: Arc<AtomicUsize>,
+        detail_closes: Arc<AtomicUsize>,
         destroyed_tray: Arc<AtomicBool>,
         destroyed_renderer: Arc<AtomicBool>,
         destroyed_desktop_layer: Arc<AtomicBool>,
@@ -367,6 +371,19 @@ mod boundary_and_fault_acceptance {
 
         fn show_compact_no_activate(&mut self) {}
 
+        fn open_detail_window(&mut self, _rect: PixelRect, _dpi: u32) -> Result<(), UiError> {
+            self.log.detail_opens.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn focus_detail_window(&mut self) {
+            self.log.detail_focuses.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn close_detail_window(&mut self) {
+            self.log.detail_closes.fetch_add(1, Ordering::SeqCst);
+        }
+
         fn system_is_light_theme(&self) -> bool {
             false
         }
@@ -395,12 +412,13 @@ mod boundary_and_fault_acceptance {
                             }
                             HarnessCmd::ClickDetail => {
                                 let btn = controller.scene().layout.footer.detail_button.rect;
-                                if controller
-                                    .handle_compact_click(btn.x + btn.width * 0.5, btn.y + btn.height * 0.5)
-                                {
-                                    self.log.detail_clicks.fetch_add(1, Ordering::SeqCst);
-                                }
-                                false
+                                self.log.detail_clicks.fetch_add(1, Ordering::SeqCst);
+                                dispatch_compact_click(
+                                    self,
+                                    controller,
+                                    btn.x + btn.width * 0.5,
+                                    btn.y + btn.height * 0.5,
+                                )
                             }
                             HarnessCmd::Barrier(done) => {
                                 let _ = done.send(());
@@ -481,7 +499,7 @@ mod boundary_and_fault_acceptance {
     }
 
     #[test]
-    fn f08_part1_detail_view_menu_and_button_are_safe_noops_and_reset_never_emits_reset_event() {
+    fn f08_detail_view_opens_once_focuses_on_repeat_and_reset_never_emits_reset_event() {
         let (backend, log) = HarnessBackend::new();
         let tx = backend.sender();
         let emitted = Arc::new(Mutex::new(Vec::<UiEvent>::new()));
@@ -523,23 +541,43 @@ mod boundary_and_fault_acceptance {
         assert!(res.is_ok());
 
         assert_eq!(log.detail_clicks.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            log.detail_opens.load(Ordering::SeqCst),
+            1,
+            "Detail View must open once across button click + repeat menu trigger"
+        );
+        assert_eq!(
+            log.detail_focuses.load(Ordering::SeqCst),
+            2,
+            "initial open and repeat menu trigger must each focus Detail View once"
+        );
+        assert_eq!(
+            log.detail_closes.load(Ordering::SeqCst),
+            1,
+            "Detail View must be closed cleanly on exit"
+        );
 
         let events = emitted.lock().unwrap();
         assert!(
             !events
                 .iter()
                 .any(|ev| matches!(ev, UiEvent::ResetPositionToPrimary)),
-            "Part 1 must never emit UiEvent::ResetPositionToPrimary"
+            "must never emit UiEvent::ResetPositionToPrimary"
         );
         assert!(
             !events
                 .iter()
-                .any(|ev| matches!(ev, UiEvent::RequestInventoryRefresh | UiEvent::RequestVolumeRefresh | UiEvent::CopyInventorySummary)),
-            "Part 1 detail view hook must not emit Part 2 inventory events"
+                .any(|ev| matches!(ev, UiEvent::RequestInventoryRefresh | UiEvent::CopyInventorySummary)),
+            "opening Detail View must not emit full refresh or copy events"
         );
-        assert_eq!(events.len(), 1);
+        assert_eq!(events.len(), 2, "expected RequestVolumeRefresh + ConfigChanged, got {events:?}");
+        assert_eq!(
+            events[0],
+            UiEvent::RequestVolumeRefresh,
+            "opening Detail View must emit RequestVolumeRefresh once (not on repeat focus)"
+        );
         assert!(
-            matches!(&events[0], UiEvent::ConfigChanged(cfg) if cfg.display_anchor.is_none()),
+            matches!(&events[1], UiEvent::ConfigChanged(cfg) if cfg.display_anchor.is_none()),
             "reset position should clear anchor via ConfigChanged, got {events:?}"
         );
     }

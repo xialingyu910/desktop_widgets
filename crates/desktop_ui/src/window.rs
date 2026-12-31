@@ -11,6 +11,34 @@ pub const COMPACT_CARD_CORNER_RADIUS_DIP: f32 = 12.0;
 /// Outer border stroke thickness of the **Compact View** card in DIPs.
 pub const COMPACT_CARD_BORDER_WIDTH_DIP: f32 = 1.0;
 
+/// Fixed logical width of the **Detail View** floating window in DIPs.
+pub const DETAIL_WINDOW_WIDTH_DIP: f32 = 600.0;
+
+/// Fixed logical height of the **Detail View** floating window in DIPs.
+pub const DETAIL_WINDOW_HEIGHT_DIP: f32 = 430.0;
+
+/// Outer rounded corner radius of the **Detail View** card in DIPs.
+pub const DETAIL_WINDOW_CORNER_RADIUS_DIP: f32 = 12.0;
+
+/// Outer border stroke thickness of the **Detail View** card in DIPs.
+pub const DETAIL_WINDOW_BORDER_WIDTH_DIP: f32 = 1.0;
+
+/// Height of the draggable **Detail View** header bar in DIPs.
+pub const DETAIL_HEADER_HEIGHT_DIP: f32 = 44.0;
+
+/// Square size of the **Detail View** close (`×`) button in DIPs.
+pub const DETAIL_CLOSE_BUTTON_SIZE_DIP: f32 = 28.0;
+
+/// Right margin of the **Detail View** close (`×`) button inside the header in DIPs.
+pub const DETAIL_CLOSE_BUTTON_MARGIN_RIGHT_DIP: f32 = 10.0;
+
+/// Window and header title for the **Detail View** floating window.
+pub const DETAIL_WINDOW_TITLE: &str = "硬件详细信息";
+
+/// Win32 virtual-key code for `Escape` (`VK_ESCAPE`), shared across pure controller and Win32 code.
+#[allow(dead_code)]
+pub const VK_ESCAPE_CODE: u16 = 0x1B;
+
 /// Inset from the primary monitor work-area top-right corner for **Fallback Placement** in DIPs.
 pub const FALLBACK_INSET_DIP: f32 = 16.0;
 
@@ -143,9 +171,62 @@ pub fn fallback_placement_rect(
     }
 }
 
+/// Returns the **Detail View** top header bar bounds in client-area DIPs.
+pub fn detail_header_rect() -> crate::compact_layout::DipRect {
+    crate::compact_layout::DipRect::new(0.0, 0.0, DETAIL_WINDOW_WIDTH_DIP, DETAIL_HEADER_HEIGHT_DIP)
+}
+
+/// Returns the **Detail View** close (`×`) button bounds in client-area DIPs.
+pub fn detail_close_button_rect() -> crate::compact_layout::DipRect {
+    let x = DETAIL_WINDOW_WIDTH_DIP
+        - DETAIL_CLOSE_BUTTON_MARGIN_RIGHT_DIP
+        - DETAIL_CLOSE_BUTTON_SIZE_DIP;
+    let y = (DETAIL_HEADER_HEIGHT_DIP - DETAIL_CLOSE_BUTTON_SIZE_DIP) * 0.5;
+    crate::compact_layout::DipRect::new(
+        x,
+        y,
+        DETAIL_CLOSE_BUTTON_SIZE_DIP,
+        DETAIL_CLOSE_BUTTON_SIZE_DIP,
+    )
+}
+
+/// Computes a centered physical pixel rectangle of `width_dip × height_dip` inside `work_area`
+/// at `dpi`, clamping the top-left origin inside `work_area` when the display is smaller than
+/// the window.
+pub fn center_rect_in_work_area(
+    work_area: WorkAreaRect,
+    width_dip: f32,
+    height_dip: f32,
+    dpi: u32,
+) -> PixelRect {
+    let width = dip_to_px(width_dip, dpi).max(1);
+    let height = dip_to_px(height_dip, dpi).max(1);
+    let wa_w = work_area.right.saturating_sub(work_area.left);
+    let wa_h = work_area.bottom.saturating_sub(work_area.top);
+
+    let centered_x = work_area
+        .left
+        .saturating_add(wa_w.saturating_sub(width) / 2);
+    let centered_y = work_area
+        .top
+        .saturating_add(wa_h.saturating_sub(height) / 2);
+
+    let max_x = work_area.right.saturating_sub(width).max(work_area.left);
+    let max_y = work_area.bottom.saturating_sub(height).max(work_area.top);
+
+    PixelRect {
+        x: centered_x.clamp(work_area.left, max_x),
+        y: centered_y.clamp(work_area.top, max_y),
+        width,
+        height,
+    }
+}
+
 #[cfg(windows)]
 pub(crate) mod win32 {
+    use std::cell::Cell;
     use std::ptr;
+    use std::rc::Rc;
     use std::sync::atomic::{AtomicU32, Ordering};
 
     use contracts::DisplayAnchor;
@@ -170,23 +251,24 @@ pub(crate) mod win32 {
     use windows::Win32::UI::WindowsAndMessaging::{
         ChangeWindowMessageFilterEx, CreateWindowExW, DEVICE_NOTIFY_WINDOW_HANDLE, DefWindowProcW,
         DestroyWindow, GWLP_USERDATA, GetCursorPos, GetWindowLongPtrW, GetWindowRect, HTCLIENT,
-        IDC_ARROW, IsWindow, KillTimer, LoadCursorW, MA_NOACTIVATE, MSGFLT_ALLOW,
+        IDC_ARROW, IsIconic, IsWindow, KillTimer, LoadCursorW, MA_NOACTIVATE, MSGFLT_ALLOW,
         PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, PBT_POWERSETTINGCHANGE,
-        RegisterClassExW, RegisterWindowMessageW, SC_KEYMENU, SC_MOUSEMENU, SPI_SETWORKAREA,
-        SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetTimer,
-        SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_CONTEXTMENU, WM_DEVICECHANGE,
-        WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_ENTERSIZEMOVE, WM_ERASEBKGND,
-        WM_EXITSIZEMOVE, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOVING, WM_NCHITTEST,
-        WM_NCLBUTTONDBLCLK, WM_NCRBUTTONDOWN, WM_NCRBUTTONUP, WM_PAINT, WM_POWERBROADCAST,
-        WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SYSCOMMAND, WM_TIMER, WM_WINDOWPOSCHANGING,
-        WM_WTSSESSION_CHANGE, WINDOWPOS, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+        RegisterClassExW, RegisterWindowMessageW, SC_KEYMENU, SC_MAXIMIZE, SC_MINIMIZE,
+        SC_MOUSEMENU, SC_SIZE, SPI_SETWORKAREA, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
+        SetWindowPos, ShowWindow, WM_CLOSE, WM_CONTEXTMENU, WM_DEVICECHANGE, WM_DISPLAYCHANGE,
+        WM_DPICHANGED, WM_ENDSESSION, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE,
+        WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOVING, WM_NCHITTEST, WM_NCLBUTTONDBLCLK,
+        WM_NCRBUTTONDOWN, WM_NCRBUTTONUP, WM_PAINT, WM_POWERBROADCAST, WM_RBUTTONUP,
+        WM_SETTINGCHANGE, WM_SYSCOMMAND, WM_TIMER, WM_WINDOWPOSCHANGING, WM_WTSSESSION_CHANGE,
+        WINDOWPOS, WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
         WS_EX_TOOLWINDOW, WS_POPUP, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
     };
     use windows::core::{PCWSTR, w};
 
     use super::{
-        PixelRect, SPI_SETWORKAREA_WPARAM, SettingChangeKind, classify_setting_change, dip_to_px,
-        msg,
+        DETAIL_WINDOW_HEIGHT_DIP, DETAIL_WINDOW_WIDTH_DIP, PixelRect, SPI_SETWORKAREA_WPARAM,
+        SettingChangeKind, classify_setting_change, dip_to_px, msg,
     };
     use crate::UiError;
     use crate::host::WakeupMessage;
@@ -196,6 +278,7 @@ pub(crate) mod win32 {
 
     pub(crate) const HOST_WINDOW_CLASS: PCWSTR = w!("DesktopWidgetsHostWindow");
     pub(crate) const COMPACT_WINDOW_CLASS: PCWSTR = w!("DesktopWidgetsCompactWindow");
+    pub(crate) const DETAIL_WINDOW_CLASS: PCWSTR = w!("DesktopWidgetsDetailWindow");
 
     static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 
@@ -225,6 +308,11 @@ pub(crate) mod win32 {
         PowerSuspendChanged { suspended: bool },
         DisplayPowerChanged { off: bool },
         DeviceChange,
+        DetailHitTest { x_dip: f32, y_dip: f32 },
+        DetailLeftClick { x_dip: f32, y_dip: f32 },
+        DetailKeyDown { vkey: u16 },
+        DetailCloseRequested,
+        DetailDpiChanged { dpi: u32, suggested_rect: PixelRect },
     }
 
     /// Type-erased callback trampoline stored in `host_hwnd` and `compact_hwnd`'s `GWLP_USERDATA`
@@ -234,10 +322,17 @@ pub(crate) mod win32 {
         pub(crate) ctx: *const (),
     }
 
-    /// Owns the hidden top-level host `HWND` and the **Compact View** top-level `HWND`.
+    /// Owns the hidden top-level host `HWND`, the **Compact View** top-level `HWND`, and the
+    /// on-demand **Detail View** floating `HWND`.
     pub(crate) struct HostWindows {
+        hinstance: HINSTANCE,
         host_hwnd: HWND,
         compact_hwnd: HWND,
+        detail_hwnd: HWND,
+        detail_rect: PixelRect,
+        detail_dpi: u32,
+        detail_hwnd_tracker: Rc<Cell<HWND>>,
+        active_trampoline: Rc<Cell<*const HostDispatchTrampoline>>,
         placement: PixelRect,
         dpi: u32,
         wts_registered: bool,
@@ -256,6 +351,7 @@ pub(crate) mod win32 {
             let hinstance = current_hinstance()?;
             register_window_class(hinstance, HOST_WINDOW_CLASS, Some(host_wnd_proc))?;
             register_window_class(hinstance, COMPACT_WINDOW_CLASS, Some(compact_wnd_proc))?;
+            register_window_class(hinstance, DETAIL_WINDOW_CLASS, Some(detail_wnd_proc))?;
 
             // Hidden top-level host window (NOT HWND_MESSAGE, so system broadcasts like
             // TaskbarCreated, WM_SETTINGCHANGE, WM_DISPLAYCHANGE, WM_POWERBROADCAST are delivered).
@@ -369,14 +465,184 @@ pub(crate) mod win32 {
             };
 
             let windows = Self {
+                hinstance,
                 host_hwnd,
                 compact_hwnd,
+                detail_hwnd: HWND(ptr::null_mut()),
+                detail_rect: PixelRect {
+                    x: 0,
+                    y: 0,
+                    width: 1,
+                    height: 1,
+                },
+                detail_dpi: 96,
+                detail_hwnd_tracker: Rc::new(Cell::new(HWND(ptr::null_mut()))),
+                active_trampoline: Rc::new(Cell::new(ptr::null())),
                 placement: resolved.rect_px,
                 dpi: resolved.dpi,
                 wts_registered,
                 power_notify,
             };
             Ok((windows, monitors, resolved))
+        }
+
+        pub(crate) fn detail_hwnd_tracker(&self) -> Rc<Cell<HWND>> {
+            Rc::clone(&self.detail_hwnd_tracker)
+        }
+
+        pub(crate) fn active_trampoline_cell(&self) -> Rc<Cell<*const HostDispatchTrampoline>> {
+            Rc::clone(&self.active_trampoline)
+        }
+
+        pub(crate) fn detail_window_info(&self) -> Option<(HWND, PixelRect, u32)> {
+            if self.detail_hwnd.0.is_null() {
+                return None;
+            }
+            Some((self.detail_hwnd, self.detail_rect, self.detail_dpi))
+        }
+
+        /// Creates the independent top-level **Detail View** window (`WS_POPUP`, no owner,
+        /// `WS_EX_APPWINDOW | WS_EX_NOREDIRECTIONBITMAP`) initially hidden so the first
+        /// DirectComposition frame presents before showing.
+        pub(crate) fn create_detail_window(
+            &mut self,
+            rect_px: PixelRect,
+            dpi: u32,
+        ) -> Result<(HWND, PixelRect, u32), UiError> {
+            self.destroy_detail_window();
+
+            let mut final_rect = PixelRect {
+                x: rect_px.x,
+                y: rect_px.y,
+                width: rect_px.width.max(1),
+                height: rect_px.height.max(1),
+            };
+            let mut final_dpi = dpi.max(96);
+
+            // SAFETY: `DETAIL_WINDOW_CLASS` is registered on `self.hinstance`; no owner HWND
+            // ensures Detail View is independent in taskbar and Alt+Tab.
+            let detail_hwnd = unsafe {
+                CreateWindowExW(
+                    WS_EX_APPWINDOW | WS_EX_NOREDIRECTIONBITMAP,
+                    DETAIL_WINDOW_CLASS,
+                    w!("硬件详细信息"),
+                    WS_POPUP,
+                    final_rect.x,
+                    final_rect.y,
+                    final_rect.width,
+                    final_rect.height,
+                    None,
+                    None,
+                    self.hinstance,
+                    None,
+                )
+            }
+            .map_err(|e| {
+                UiError::WindowInitFailed(format!("failed to create detail view window: {e}"))
+            })?;
+
+            // Re-sync size if Windows assigned a different monitor DPI to the newly created HWND.
+            // SAFETY: `detail_hwnd` was just created on this UI thread.
+            let window_dpi = unsafe { GetDpiForWindow(detail_hwnd) };
+            if window_dpi > 0 && window_dpi != final_dpi {
+                let new_w = dip_to_px(DETAIL_WINDOW_WIDTH_DIP, window_dpi).max(1);
+                let new_h = dip_to_px(DETAIL_WINDOW_HEIGHT_DIP, window_dpi).max(1);
+                let center_x = final_rect.x + final_rect.width / 2;
+                let center_y = final_rect.y + final_rect.height / 2;
+                final_rect = PixelRect {
+                    x: center_x - new_w / 2,
+                    y: center_y - new_h / 2,
+                    width: new_w,
+                    height: new_h,
+                };
+                final_dpi = window_dpi;
+                // SAFETY: Re-syncing hidden window rect with actual monitor DPI before first render.
+                let _ = unsafe {
+                    SetWindowPos(
+                        detail_hwnd,
+                        None,
+                        final_rect.x,
+                        final_rect.y,
+                        final_rect.width,
+                        final_rect.height,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    )
+                };
+            }
+
+            let trampoline = self.active_trampoline.get();
+            if !trampoline.is_null() {
+                // SAFETY: `trampoline` is live for the duration of `run_event_loop` and cleared
+                // on both `destroy_detail_window` and `DispatchTrampolineGuard::drop`.
+                unsafe {
+                    SetWindowLongPtrW(detail_hwnd, GWLP_USERDATA, trampoline as isize);
+                }
+            }
+
+            self.detail_hwnd = detail_hwnd;
+            self.detail_rect = final_rect;
+            self.detail_dpi = final_dpi;
+            self.detail_hwnd_tracker.set(detail_hwnd);
+            Ok((detail_hwnd, final_rect, final_dpi))
+        }
+
+        /// Shows (or restores if minimized) and issues a single `SetForegroundWindow` call on the
+        /// open **Detail View** window without using `AttachThreadInput`.
+        pub(crate) fn focus_detail_window(&self) {
+            if self.detail_hwnd.0.is_null() {
+                return;
+            }
+            // SAFETY: `detail_hwnd` belongs to this UI thread.
+            unsafe {
+                if !IsWindow(self.detail_hwnd).as_bool() {
+                    return;
+                }
+                let cmd = if IsIconic(self.detail_hwnd).as_bool() {
+                    SW_RESTORE
+                } else {
+                    SW_SHOW
+                };
+                let _ = ShowWindow(self.detail_hwnd, cmd);
+                let _ = SetForegroundWindow(self.detail_hwnd);
+            }
+        }
+
+        /// Applies a `WM_DPICHANGED` rectangle and DPI to the open **Detail View** window.
+        pub(crate) fn apply_detail_placement(
+            &mut self,
+            rect: PixelRect,
+            dpi: u32,
+        ) -> (u32, u32, u32) {
+            let clamped = PixelRect {
+                x: rect.x,
+                y: rect.y,
+                width: rect.width.max(1),
+                height: rect.height.max(1),
+            };
+            let effective_dpi = dpi.max(96);
+            self.detail_rect = clamped;
+            self.detail_dpi = effective_dpi;
+            if !self.detail_hwnd.0.is_null() {
+                // SAFETY: `detail_hwnd` belongs to this UI thread.
+                let _ = unsafe {
+                    SetWindowPos(
+                        self.detail_hwnd,
+                        None,
+                        clamped.x,
+                        clamped.y,
+                        clamped.width,
+                        clamped.height,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    )
+                };
+            }
+            (clamped.width as u32, clamped.height as u32, effective_dpi)
+        }
+
+        /// Immediately destroys the **Detail View** `HWND` if currently open.
+        pub(crate) fn destroy_detail_window(&mut self) {
+            self.detail_hwnd_tracker.set(HWND(ptr::null_mut()));
+            destroy_hwnd_if_valid(&mut self.detail_hwnd);
         }
 
         pub(crate) fn host_hwnd(&self) -> HWND {
@@ -488,30 +754,41 @@ pub(crate) mod win32 {
             self.placement = rect;
         }
 
-        /// Attaches a scoped dispatch trampoline pointer to `host_hwnd` and `compact_hwnd`.
+        /// Attaches a scoped dispatch trampoline pointer to `host_hwnd`, `compact_hwnd`, and any
+        /// dynamically opened **Detail View** window for the duration of the message loop.
         ///
-        /// Takes raw `Copy` window handles rather than `&self` so callers can move `&mut HostWindows`
-        /// into the loop context without aliasing references.
+        /// Takes raw `Copy` window handles and tracker cells rather than `&self` so callers can
+        /// move `&mut HostWindows` into the loop context without aliasing references.
         ///
         /// # Safety
         /// `trampoline` must remain valid until the returned guard is dropped.
         pub(crate) unsafe fn attach_dispatch_trampoline_for_hwnds(
             host_hwnd: HWND,
             compact_hwnd: HWND,
+            detail_hwnd_tracker: Rc<Cell<HWND>>,
+            active_trampoline: Rc<Cell<*const HostDispatchTrampoline>>,
             trampoline: *const HostDispatchTrampoline,
         ) -> DispatchTrampolineGuard {
+            active_trampoline.set(trampoline);
             // SAFETY: Both HWNDs are valid on this UI thread.
             unsafe {
                 SetWindowLongPtrW(host_hwnd, GWLP_USERDATA, trampoline as isize);
                 SetWindowLongPtrW(compact_hwnd, GWLP_USERDATA, trampoline as isize);
+                let detail_hwnd = detail_hwnd_tracker.get();
+                if !detail_hwnd.0.is_null() && IsWindow(detail_hwnd).as_bool() {
+                    SetWindowLongPtrW(detail_hwnd, GWLP_USERDATA, trampoline as isize);
+                }
             }
             DispatchTrampolineGuard {
                 host_hwnd,
                 compact_hwnd,
+                detail_hwnd_tracker,
+                active_trampoline,
             }
         }
 
         pub(crate) fn destroy(&mut self) {
+            self.destroy_detail_window();
             if let Some(handle) = self.power_notify.take() {
                 // SAFETY: `handle` was returned by `RegisterPowerSettingNotification` for `host_hwnd`.
                 let _ = unsafe { UnregisterPowerSettingNotification(handle) };
@@ -541,11 +818,15 @@ pub(crate) mod win32 {
     pub(crate) struct DispatchTrampolineGuard {
         host_hwnd: HWND,
         compact_hwnd: HWND,
+        detail_hwnd_tracker: Rc<Cell<HWND>>,
+        active_trampoline: Rc<Cell<*const HostDispatchTrampoline>>,
     }
 
     impl Drop for DispatchTrampolineGuard {
         fn drop(&mut self) {
-            for hwnd in [self.compact_hwnd, self.host_hwnd] {
+            self.active_trampoline.set(ptr::null());
+            let detail_hwnd = self.detail_hwnd_tracker.get();
+            for hwnd in [detail_hwnd, self.compact_hwnd, self.host_hwnd] {
                 if !hwnd.0.is_null() {
                     // SAFETY: Clears `GWLP_USERDATA` before the stack trampoline goes out of scope.
                     unsafe {
@@ -980,6 +1261,121 @@ pub(crate) mod win32 {
                     let _ = dispatch_trampoline(
                         hwnd,
                         Win32WindowEvent::CompactContextMenu { screen_x, screen_y },
+                    );
+                }
+                LRESULT(0)
+            }
+            WM_ENDSESSION => {
+                unsafe {
+                    let _ = dispatch_trampoline(
+                        hwnd,
+                        Win32WindowEvent::EndSession {
+                            ending: wparam.0 != 0,
+                        },
+                    );
+                }
+                LRESULT(0)
+            }
+            WM_PAINT => {
+                // DirectComposition owns visual output; validate the update rect so Windows
+                // does not continuously re-post WM_PAINT.
+                let mut ps = PAINTSTRUCT::default();
+                // SAFETY: Valid HWND on the owning UI thread.
+                unsafe {
+                    let _ = BeginPaint(hwnd, &mut ps);
+                    let _ = EndPaint(hwnd, &ps);
+                }
+                LRESULT(0)
+            }
+            // SAFETY: Standard Win32 default window procedure fallback.
+            _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
+        }
+    }
+
+    unsafe extern "system" fn detail_wnd_proc(
+        hwnd: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        match message {
+            WM_ERASEBKGND => LRESULT(1),
+            WM_NCHITTEST => {
+                let screen_x = (lparam.0 & 0xFFFF) as i16 as i32;
+                let screen_y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                let mut pt = POINT {
+                    x: screen_x,
+                    y: screen_y,
+                };
+                // SAFETY: `hwnd` is a valid Detail View window on this UI thread.
+                let _ = unsafe { ScreenToClient(hwnd, &mut pt) };
+                let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32;
+                let x_dip = pt.x as f32 * 96.0 / dpi;
+                let y_dip = pt.y as f32 * 96.0 / dpi;
+                unsafe {
+                    dispatch_trampoline(hwnd, Win32WindowEvent::DetailHitTest { x_dip, y_dip })
+                        .unwrap_or(LRESULT(HTCLIENT as isize))
+                }
+            }
+            // Never maximize on header double-click or open the default non-client system menu.
+            WM_NCLBUTTONDBLCLK => LRESULT(0),
+            WM_NCRBUTTONDOWN => LRESULT(0),
+            WM_SYSCOMMAND => {
+                let cmd = (wparam.0 as u32) & 0xFFF0;
+                if matches!(
+                    cmd,
+                    SC_MAXIMIZE | SC_MINIMIZE | SC_SIZE | SC_MOUSEMENU | SC_KEYMENU
+                ) {
+                    return LRESULT(0);
+                }
+                // SAFETY: Allow SC_MOVE (header drag) and SC_CLOSE (Alt+F4 / taskbar close -> WM_CLOSE).
+                unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+            }
+            WM_CLOSE => {
+                unsafe {
+                    let _ = dispatch_trampoline(hwnd, Win32WindowEvent::DetailCloseRequested);
+                }
+                LRESULT(0)
+            }
+            WM_LBUTTONUP => {
+                let x_px = (lparam.0 & 0xFFFF) as i16 as f32;
+                let y_px = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+                // SAFETY: `hwnd` is a valid Detail View window on this UI thread.
+                let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32;
+                let x_dip = x_px * 96.0 / dpi;
+                let y_dip = y_px * 96.0 / dpi;
+                unsafe {
+                    let _ = dispatch_trampoline(
+                        hwnd,
+                        Win32WindowEvent::DetailLeftClick { x_dip, y_dip },
+                    );
+                }
+                LRESULT(0)
+            }
+            WM_KEYDOWN => {
+                let vkey = wparam.0 as u16;
+                unsafe {
+                    let _ = dispatch_trampoline(hwnd, Win32WindowEvent::DetailKeyDown { vkey });
+                }
+                LRESULT(0)
+            }
+            WM_DPICHANGED => {
+                let dpi = (wparam.0 & 0xFFFF) as u32;
+                let rect_ptr = lparam.0 as *const RECT;
+                let suggested_rect = if !rect_ptr.is_null() {
+                    // SAFETY: Windows provides a valid `*const RECT` in `lparam` for WM_DPICHANGED.
+                    let r = unsafe { *rect_ptr };
+                    PixelRect::from_ltrb(r.left, r.top, r.right, r.bottom)
+                } else {
+                    query_window_rect(hwnd)
+                };
+                unsafe {
+                    let _ = dispatch_trampoline(
+                        hwnd,
+                        Win32WindowEvent::DetailDpiChanged {
+                            dpi,
+                            suggested_rect,
+                        },
                     );
                 }
                 LRESULT(0)
