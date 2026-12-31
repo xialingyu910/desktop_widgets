@@ -12,17 +12,19 @@ use std::time::{Duration, Instant};
 
 use contracts::{
     AppConfig, AutostartStatus, CpuMetrics, DiskMetrics, GpuMetrics, InventoryState, MemoryMetrics,
-    MetricSnapshot, MetricValue, NetworkMetrics, UiEvent,
+    MetricSnapshot, MetricValue, NetworkMetrics, UiEvent, WindowLayer,
 };
 use desktop_ui::{DesktopUiHost, StateReadSlot, UiWakeupHandle};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, GWL_EXSTYLE, GWL_STYLE, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
-    HTCAPTION, HTCLIENT, IsWindow, IsWindowVisible, PostMessageW, RegisterWindowMessageW,
-    SC_KEYMENU, SC_MOUSEMENU, SendMessageW, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_LBUTTONUP,
-    WM_NCHITTEST, WM_SETTINGCHANGE, WM_SYSCOMMAND, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_MINIMIZEBOX, WS_POPUP,
+    FindWindowExW, FindWindowW, GWL_EXSTYLE, GWL_STYLE, GetForegroundWindow, GetWindowLongPtrW,
+    GetWindowRect, HTCAPTION, HTCLIENT, HWND_BOTTOM, HWND_TOP, IsWindow, IsWindowVisible,
+    PostMessageW, RegisterWindowMessageW, SC_KEYMENU, SC_MOUSEMENU, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SendMessageW, SetWindowPos, WINDOWPOS, WM_DISPLAYCHANGE, WM_ENDSESSION,
+    WM_LBUTTONUP, WM_NCHITTEST, WM_SETTINGCHANGE, WM_SYSCOMMAND, WM_WINDOWPOSCHANGING,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MINIMIZEBOX,
+    WS_POPUP,
 };
 use windows::core::w;
 
@@ -534,5 +536,444 @@ fn smoke_nchittest_lock_syscommand_suppression_and_display_change() {
             result.is_ok(),
             "placement smoke (locked={locked}) failed: {result:?}"
         );
+    }
+}
+
+#[test]
+#[ignore = "requires interactive Windows desktop session"]
+fn smoke_desktop_layer_pinning_always_on_top_reveal_and_taskbar_recheck() {
+    const WM_TRAY_CALLBACK: u32 = 0x8000 + 20;
+
+    // 1. Verify live Windows desktop shell discovery finds either Progman (Win11 24H2+)
+    //    or WorkerW (Win10 / Win11 <24H2) hosting SHELLDLL_DefView.
+    let found_desktop_host = unsafe {
+        let mut found = false;
+        if let Ok(progman) = FindWindowW(w!("Progman"), None)
+            && !progman.0.is_null()
+            && FindWindowExW(progman, None, w!("SHELLDLL_DefView"), None)
+                .ok()
+                .is_some_and(|h| !h.0.is_null())
+        {
+            found = true;
+        }
+        if !found {
+            let mut prev = HWND(std::ptr::null_mut());
+            for _ in 0..256 {
+                match FindWindowExW(None, prev, w!("WorkerW"), None) {
+                    Ok(worker) if !worker.0.is_null() => {
+                        if FindWindowExW(worker, None, w!("SHELLDLL_DefView"), None)
+                            .ok()
+                            .is_some_and(|h| !h.0.is_null())
+                        {
+                            found = true;
+                            break;
+                        }
+                        prev = worker;
+                    }
+                    _ => break,
+                }
+            }
+        }
+        found
+    };
+    assert!(
+        found_desktop_host,
+        "interactive Windows session should expose Progman or WorkerW owning SHELLDLL_DefView"
+    );
+
+    // 2. Desktop layer startup: non-topmost, helper anchor exists (hidden, toolwindow, no-activate),
+    //    WM_WINDOWPOSCHANGING forces HWND_BOTTOM, TaskbarCreated recheck preserves Desktop layer,
+    //    reveal_compact_view shows without activating and completes 2-flash blink without mutating layer.
+    {
+        let snap_slot = CountingSlot::new(None);
+        let inv_slot = CountingSlot::new(InventoryState::Loading);
+        let mut worker: Option<thread::JoinHandle<()>> = None;
+        let mut observed_host = HWND(std::ptr::null_mut());
+        let mut observed_compact = HWND(std::ptr::null_mut());
+        let mut observed_anchor = HWND(std::ptr::null_mut());
+
+        let result = DesktopUiHost::run_message_loop(
+            AppConfig {
+                window_layer: WindowLayer::Desktop,
+                ..AppConfig::default()
+            },
+            AutostartStatus::Disabled,
+            snap_slot,
+            inv_slot,
+            |handle| {
+                unsafe {
+                    observed_host = FindWindowW(w!("DesktopWidgetsHostWindow"), None)
+                        .expect("host window must exist");
+                    observed_compact = FindWindowW(w!("DesktopWidgetsCompactWindow"), None)
+                        .expect("compact window must exist");
+                    observed_anchor = FindWindowW(w!("DesktopWidgetsDesktopAnchor"), None)
+                        .expect("helper desktop anchor window must exist");
+
+                    let compact_ex = GetWindowLongPtrW(observed_compact, GWL_EXSTYLE) as u32;
+                    assert_eq!(
+                        compact_ex & WS_EX_TOPMOST.0,
+                        0,
+                        "Desktop layer compact view must NOT have WS_EX_TOPMOST"
+                    );
+                    assert_ne!(
+                        GetForegroundWindow(),
+                        observed_compact,
+                        "Desktop layer compact view must never steal foreground focus"
+                    );
+
+                    assert!(
+                        !IsWindowVisible(observed_anchor).as_bool(),
+                        "helper desktop anchor window must remain hidden"
+                    );
+                    let anchor_ex = GetWindowLongPtrW(observed_anchor, GWL_EXSTYLE) as u32;
+                    assert_ne!(anchor_ex & WS_EX_TOOLWINDOW.0, 0);
+                    assert_ne!(anchor_ex & WS_EX_NOACTIVATE.0, 0);
+                }
+
+                let host_raw = observed_host.0 as usize;
+                let compact_raw = observed_compact.0 as usize;
+                let h = handle.clone();
+                worker = Some(thread::spawn(move || {
+                    let host_hwnd = HWND(host_raw as *mut std::ffi::c_void);
+                    let compact_hwnd = HWND(compact_raw as *mut std::ffi::c_void);
+
+                    // Verify WM_WINDOWPOSCHANGING forces hwndInsertAfter = HWND_BOTTOM in Desktop layer.
+                    let mut wp = WINDOWPOS {
+                        hwnd: compact_hwnd,
+                        hwndInsertAfter: HWND_TOP,
+                        ..Default::default()
+                    };
+                    unsafe {
+                        let _ = SendMessageW(
+                            compact_hwnd,
+                            WM_WINDOWPOSCHANGING,
+                            WPARAM(0),
+                            LPARAM((&mut wp as *mut WINDOWPOS) as isize),
+                        );
+                    }
+                    assert_eq!(
+                        wp.hwndInsertAfter, HWND_BOTTOM,
+                        "WM_WINDOWPOSCHANGING must enforce HWND_BOTTOM in WindowLayer::Desktop"
+                    );
+
+                    // External attempt to raise to HWND_TOP must not promote to WS_EX_TOPMOST or steal focus.
+                    unsafe {
+                        let _ = SetWindowPos(
+                            compact_hwnd,
+                            HWND_TOP,
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                        );
+                        let ex = GetWindowLongPtrW(compact_hwnd, GWL_EXSTYLE) as u32;
+                        assert_eq!(ex & WS_EX_TOPMOST.0, 0);
+                        assert_ne!(GetForegroundWindow(), compact_hwnd);
+                    }
+
+                    // TaskbarCreated broadcast must recheck desktop layer cleanly without activating.
+                    let taskbar_msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
+                    if taskbar_msg != 0 {
+                        unsafe {
+                            let _ = PostMessageW(host_hwnd, taskbar_msg, WPARAM(0), LPARAM(0));
+                        }
+                        thread::sleep(Duration::from_millis(80));
+                        unsafe {
+                            let ex = GetWindowLongPtrW(compact_hwnd, GWL_EXSTYLE) as u32;
+                            assert_eq!(ex & WS_EX_TOPMOST.0, 0);
+                            assert_ne!(GetForegroundWindow(), compact_hwnd);
+                        }
+                    }
+
+                    // Hide via tray left-click, then reveal_compact_view() -> unhides without activating,
+                    // flashes highlight border twice (~600ms), and leaves Desktop layer unchanged.
+                    unsafe {
+                        let _ = PostMessageW(
+                            host_hwnd,
+                            WM_TRAY_CALLBACK,
+                            WPARAM(1),
+                            LPARAM(WM_LBUTTONUP as isize),
+                        );
+                    }
+                    thread::sleep(Duration::from_millis(80));
+                    assert!(!unsafe { IsWindowVisible(compact_hwnd).as_bool() });
+
+                    h.reveal_compact_view();
+                    thread::sleep(Duration::from_millis(620));
+                    unsafe {
+                        assert!(
+                            IsWindowVisible(compact_hwnd).as_bool(),
+                            "reveal_compact_view must re-show hidden compact view"
+                        );
+                        assert_ne!(
+                            GetForegroundWindow(),
+                            compact_hwnd,
+                            "reveal_compact_view must not steal foreground focus"
+                        );
+                        let ex = GetWindowLongPtrW(compact_hwnd, GWL_EXSTYLE) as u32;
+                        assert_eq!(
+                            ex & WS_EX_TOPMOST.0,
+                            0,
+                            "reveal_compact_view must not alter WindowLayer::Desktop"
+                        );
+                    }
+
+                    h.request_exit();
+                }));
+            },
+            |_| {},
+        );
+
+        if let Some(join) = worker {
+            join.join().expect("worker panicked");
+        }
+        assert!(result.is_ok(), "Desktop layer smoke failed: {result:?}");
+
+        unsafe {
+            assert!(!IsWindow(observed_compact).as_bool());
+            assert!(!IsWindow(observed_host).as_bool());
+            assert!(
+                !IsWindow(observed_anchor).as_bool(),
+                "helper desktop anchor HWND was leaked after exit"
+            );
+        }
+    }
+
+    // 3. AlwaysOnTop startup: WS_EX_TOPMOST set without stealing focus, WM_WINDOWPOSCHANGING
+    //    does NOT force HWND_BOTTOM, TaskbarCreated and reveal_compact_view preserve AlwaysOnTop.
+    {
+        let snap_slot = CountingSlot::new(None);
+        let inv_slot = CountingSlot::new(InventoryState::Loading);
+        let mut worker: Option<thread::JoinHandle<()>> = None;
+        let mut observed_host = HWND(std::ptr::null_mut());
+        let mut observed_compact = HWND(std::ptr::null_mut());
+        let mut observed_anchor = HWND(std::ptr::null_mut());
+
+        let result = DesktopUiHost::run_message_loop(
+            AppConfig {
+                window_layer: WindowLayer::AlwaysOnTop,
+                ..AppConfig::default()
+            },
+            AutostartStatus::Disabled,
+            snap_slot,
+            inv_slot,
+            |handle| {
+                unsafe {
+                    observed_host = FindWindowW(w!("DesktopWidgetsHostWindow"), None)
+                        .expect("host window must exist");
+                    observed_compact = FindWindowW(w!("DesktopWidgetsCompactWindow"), None)
+                        .expect("compact window must exist");
+                    observed_anchor = FindWindowW(w!("DesktopWidgetsDesktopAnchor"), None)
+                        .expect("helper desktop anchor window must exist");
+
+                    let compact_ex = GetWindowLongPtrW(observed_compact, GWL_EXSTYLE) as u32;
+                    assert_ne!(
+                        compact_ex & WS_EX_TOPMOST.0,
+                        0,
+                        "AlwaysOnTop compact view must have WS_EX_TOPMOST"
+                    );
+                    assert_ne!(
+                        GetForegroundWindow(),
+                        observed_compact,
+                        "AlwaysOnTop compact view must still never steal foreground focus"
+                    );
+                }
+
+                let host_raw = observed_host.0 as usize;
+                let compact_raw = observed_compact.0 as usize;
+                let h = handle.clone();
+                worker = Some(thread::spawn(move || {
+                    let host_hwnd = HWND(host_raw as *mut std::ffi::c_void);
+                    let compact_hwnd = HWND(compact_raw as *mut std::ffi::c_void);
+
+                    // WM_WINDOWPOSCHANGING must NOT override hwndInsertAfter in AlwaysOnTop mode.
+                    let mut wp = WINDOWPOS {
+                        hwnd: compact_hwnd,
+                        hwndInsertAfter: HWND_TOP,
+                        ..Default::default()
+                    };
+                    unsafe {
+                        let _ = SendMessageW(
+                            compact_hwnd,
+                            WM_WINDOWPOSCHANGING,
+                            WPARAM(0),
+                            LPARAM((&mut wp as *mut WINDOWPOS) as isize),
+                        );
+                    }
+                    assert_eq!(
+                        wp.hwndInsertAfter, HWND_TOP,
+                        "AlwaysOnTop must not force HWND_BOTTOM in WM_WINDOWPOSCHANGING"
+                    );
+
+                    // TaskbarCreated must preserve AlwaysOnTop.
+                    let taskbar_msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
+                    if taskbar_msg != 0 {
+                        unsafe {
+                            let _ = PostMessageW(host_hwnd, taskbar_msg, WPARAM(0), LPARAM(0));
+                        }
+                        thread::sleep(Duration::from_millis(80));
+                    }
+
+                    h.reveal_compact_view();
+                    thread::sleep(Duration::from_millis(120));
+                    unsafe {
+                        let ex = GetWindowLongPtrW(compact_hwnd, GWL_EXSTYLE) as u32;
+                        assert_ne!(
+                            ex & WS_EX_TOPMOST.0,
+                            0,
+                            "AlwaysOnTop must remain active after TaskbarCreated and reveal"
+                        );
+                        assert_ne!(GetForegroundWindow(), compact_hwnd);
+                    }
+
+                    h.request_exit();
+                }));
+            },
+            |_| {},
+        );
+
+        if let Some(join) = worker {
+            join.join().expect("worker panicked");
+        }
+        assert!(result.is_ok(), "AlwaysOnTop smoke failed: {result:?}");
+
+        unsafe {
+            assert!(!IsWindow(observed_compact).as_bool());
+            assert!(!IsWindow(observed_host).as_bool());
+            assert!(!IsWindow(observed_anchor).as_bool());
+        }
+    }
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+#[ignore = "requires interactive Windows desktop session"]
+fn smoke_desktop_layer_controller_live_switch_and_win_d_recovery() {
+    use desktop_ui::test_support::{
+        DesktopLayerController, DesktopShellTopology, discover_desktop_shell_topology,
+    };
+    use windows::Win32::Foundation::LRESULT;
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassExW, SW_SHOWNOACTIVATE,
+        ShowWindow, WNDCLASSEXW,
+    };
+
+    unsafe extern "system" fn dummy_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+
+    let topology = discover_desktop_shell_topology();
+    assert_ne!(
+        topology,
+        DesktopShellTopology::Unavailable,
+        "live desktop session must discover Progman or WorkerW topology"
+    );
+    let desktop_shell_hwnd = HWND(
+        topology
+            .host_hwnd()
+            .expect("available topology must have host_hwnd") as *mut std::ffi::c_void,
+    );
+
+    let hinstance: windows::Win32::Foundation::HINSTANCE =
+        unsafe { GetModuleHandleW(None).unwrap().into() };
+    let class = w!("DesktopWidgetsLayerSmokeDummy");
+    let wc = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        lpfnWndProc: Some(dummy_wnd_proc),
+        hInstance: hinstance,
+        lpszClassName: class,
+        ..Default::default()
+    };
+    let _ = unsafe { RegisterClassExW(&wc) };
+
+    let host_hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            class,
+            w!("SmokeHost"),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            hinstance,
+            None,
+        )
+        .unwrap()
+    };
+    let compact_hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            class,
+            w!("SmokeCompact"),
+            WS_POPUP,
+            100,
+            100,
+            120,
+            80,
+            None,
+            None,
+            hinstance,
+            None,
+        )
+        .unwrap()
+    };
+    unsafe {
+        let _ = ShowWindow(compact_hwnd, SW_SHOWNOACTIVATE);
+    }
+
+    let mut ctrl = DesktopLayerController::new(host_hwnd, compact_hwnd, WindowLayer::Desktop)
+        .expect("DesktopLayerController::new must succeed");
+    assert!(ctrl.is_hook_installed());
+
+    // Initially Desktop -> WS_EX_TOPMOST == 0.
+    assert_eq!(
+        unsafe { GetWindowLongPtrW(compact_hwnd, GWL_EXSTYLE) as u32 } & WS_EX_TOPMOST.0,
+        0
+    );
+
+    // Switch to AlwaysOnTop -> WS_EX_TOPMOST != 0 without stealing focus.
+    ctrl.apply_layer(WindowLayer::AlwaysOnTop);
+    assert_ne!(
+        unsafe { GetWindowLongPtrW(compact_hwnd, GWL_EXSTYLE) as u32 } & WS_EX_TOPMOST.0,
+        0
+    );
+    assert_ne!(unsafe { GetForegroundWindow() }, compact_hwnd);
+
+    // Switch back to Desktop -> WS_EX_TOPMOST cleanly cleared!
+    ctrl.apply_layer(WindowLayer::Desktop);
+    assert_eq!(
+        unsafe { GetWindowLongPtrW(compact_hwnd, GWL_EXSTYLE) as u32 } & WS_EX_TOPMOST.0,
+        0,
+        "switching AlwaysOnTop -> Desktop must clear WS_EX_TOPMOST"
+    );
+
+    // Simulate Win+D foreground desktop shell event -> raises above desktop shell without
+    // setting WS_EX_TOPMOST or stealing focus; then recheck after TaskbarCreated.
+    ctrl.handle_foreground_hwnd(desktop_shell_hwnd);
+    assert_eq!(
+        unsafe { GetWindowLongPtrW(compact_hwnd, GWL_EXSTYLE) as u32 } & WS_EX_TOPMOST.0,
+        0
+    );
+    assert_ne!(unsafe { GetForegroundWindow() }, compact_hwnd);
+
+    ctrl.recheck_after_taskbar_created();
+    assert_ne!(ctrl.topology(), DesktopShellTopology::Unavailable);
+
+    let anchor = ctrl.helper_hwnd();
+    drop(ctrl);
+    unsafe {
+        assert!(!IsWindow(anchor).as_bool());
+        let _ = DestroyWindow(compact_hwnd);
+        let _ = DestroyWindow(host_hwnd);
     }
 }

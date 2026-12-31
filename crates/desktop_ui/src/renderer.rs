@@ -609,9 +609,25 @@ pub(crate) mod win32 {
 
                 if scene.highlight_alpha > 0.01 {
                     let alpha = scene.highlight_alpha.clamp(0.0, 1.0);
+                    let highlight_stroke = 2.0_f32;
+                    let highlight_inset = highlight_stroke * 0.5;
+                    let highlight_rect = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: highlight_inset,
+                            top: highlight_inset,
+                            right: (scene.width_dip - highlight_inset).max(highlight_inset),
+                            bottom: (scene.height_dip - highlight_inset).max(highlight_inset),
+                        },
+                        radiusX: (scene.corner_radius_dip - 0.5).max(1.0),
+                        radiusY: (scene.corner_radius_dip - 0.5).max(1.0),
+                    };
                     self.set_brush(palette.accent_primary.with_alpha(alpha));
-                    self.d2d_context
-                        .DrawRoundedRectangle(&rounded_rect, &self.brush, 2.0, None);
+                    self.d2d_context.DrawRoundedRectangle(
+                        &highlight_rect,
+                        &self.brush,
+                        highlight_stroke,
+                        None,
+                    );
                 }
             }
         }

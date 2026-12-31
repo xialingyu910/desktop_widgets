@@ -1,5 +1,6 @@
 pub(crate) mod click_through;
 mod compact_layout;
+mod desktop_layer;
 mod format;
 mod host;
 mod icon;
@@ -35,6 +36,16 @@ pub mod test_support {
         IoPillKind, IoPillLayout, RingKind, RingTileLayout, StatusBadgeLayout,
         compute_compact_layout,
     };
+    #[cfg(windows)]
+    pub use crate::desktop_layer::win32::{
+        DesktopLayerController, discover_desktop_shell_topology,
+    };
+    pub use crate::desktop_layer::{
+        DesktopLayerState, DesktopShellTopology, DesktopZOrderCommand, ForegroundWindowKind,
+        REVEAL_HIGHLIGHT_TICK_MS, RawHwnd, RevealHighlight, RevealHighlightTransition,
+        ShellWindowSnapshot, WindowPosChangingAction, decide_window_pos_changing,
+        resolve_desktop_shell_topology,
+    };
     pub use crate::format::{
         UNAVAILABLE_DASH, format_frequency_ghz, format_memory_gb, format_percent,
         format_temperature_celsius, format_throughput_bytes_per_sec, format_vram_gb,
@@ -44,8 +55,9 @@ pub mod test_support {
         CompactWindowHitTest, HostBackend, HostController, WakeupAction, WakeupMessage,
         WakeupPoster, WindowInfo, dispatch_display_change, dispatch_dpi_changed,
         dispatch_end_session, dispatch_enter_size_move, dispatch_exit_size_move,
-        dispatch_menu_command, dispatch_moving, dispatch_setting_change, dispatch_taskbar_created,
-        dispatch_tray_left_click, dispatch_tray_retry_tick, dispatch_wakeup, run_host_with_backend,
+        dispatch_menu_command, dispatch_moving, dispatch_reveal_highlight_tick,
+        dispatch_setting_change, dispatch_taskbar_created, dispatch_tray_left_click,
+        dispatch_tray_retry_tick, dispatch_wakeup, run_host_with_backend,
     };
     pub use crate::icon::{
         EMBEDDED_ICON_SIZES, build_icon_dib_resource, select_embedded_icon_size,

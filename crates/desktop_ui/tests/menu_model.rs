@@ -76,6 +76,7 @@ fn menu_contains_shared_items_in_expected_order() {
         vec![
             MenuCommand::ToggleCompactVisibility,
             MenuCommand::OpenDetailView,
+            MenuCommand::ToggleAlwaysOnTop,
             MenuCommand::ToggleLocked,
             MenuCommand::ResetPositionToPrimary,
             MenuCommand::ToggleAutostart,
@@ -106,6 +107,12 @@ fn menu_contains_shared_items_in_expected_order() {
     assert_eq!(detail_label, "详细信息…");
     assert!(!detail_checked);
     assert!(detail_enabled);
+
+    let (top_label, top_checked, top_enabled) =
+        find_action(&entries, MenuCommand::ToggleAlwaysOnTop);
+    assert_eq!(top_label, "始终置顶");
+    assert!(!top_checked);
+    assert!(top_enabled);
 
     let (lock_label, lock_checked, lock_enabled) =
         find_action(&entries, MenuCommand::ToggleLocked);

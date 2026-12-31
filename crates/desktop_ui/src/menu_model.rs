@@ -1,6 +1,6 @@
 use contracts::{
     AppConfig, AutostartStatus, GpuDescriptor, MetricVisibility, NicDescriptor, OpacityPreset,
-    RefreshInterval, ThemeMode, UiEvent,
+    RefreshInterval, ThemeMode, UiEvent, WindowLayer,
 };
 
 /// One of the 5 toggleable live metric categories in **Compact View**.
@@ -37,6 +37,7 @@ pub enum MenuCommand {
     SelectNic(Option<String>),
     SetTheme(ThemeMode),
     SetOpacity(OpacityPreset),
+    ToggleAlwaysOnTop,
     ToggleLocked,
     ResetPositionToPrimary,
     ToggleAutostart,
@@ -306,6 +307,12 @@ pub fn build_menu(state: &MenuState<'_>) -> Vec<MenuEntry> {
         build_opacity_submenu(state.config.opacity),
         MenuEntry::Separator,
         MenuEntry::Action {
+            id: MenuCommand::ToggleAlwaysOnTop,
+            label: "始终置顶".to_owned(),
+            checked: state.config.window_layer == WindowLayer::AlwaysOnTop,
+            enabled: true,
+        },
+        MenuEntry::Action {
             id: MenuCommand::ToggleLocked,
             label: "锁定位置".to_owned(),
             checked: state.config.locked,
@@ -401,6 +408,14 @@ pub fn apply_menu_command(state: &MenuState<'_>, command: MenuCommand) -> MenuOu
             }
             let mut next = state.config.clone();
             next.opacity = opacity;
+            MenuOutcome::config_changed(next)
+        }
+        MenuCommand::ToggleAlwaysOnTop => {
+            let mut next = state.config.clone();
+            next.window_layer = match next.window_layer {
+                WindowLayer::Desktop => WindowLayer::AlwaysOnTop,
+                WindowLayer::AlwaysOnTop => WindowLayer::Desktop,
+            };
             MenuOutcome::config_changed(next)
         }
         MenuCommand::ToggleLocked => {

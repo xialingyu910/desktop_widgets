@@ -4,9 +4,13 @@ use std::sync::{Arc, Mutex};
 
 use contracts::{
     AppConfig, AutostartStatus, EdgeAnchor, InventoryState, MetricSnapshot, ThemeMode, UiEvent,
+    WindowLayer,
 };
 
 use crate::compact_layout::CompactHitZone;
+use crate::desktop_layer::{
+    REVEAL_HIGHLIGHT_TICK_MS, RevealHighlight, RevealHighlightTransition,
+};
 use crate::menu_model::{MenuCommand, MenuLocalAction, MenuState, apply_menu_command};
 use crate::placement::{
     MonitorDescriptor, SnapResult, anchor_from_rect, resize_preserving_anchor, resolve_placement,
@@ -181,7 +185,7 @@ pub struct HostController {
     dirty_while_hidden: bool,
     system_is_light: bool,
     effective_click_through: bool,
-    highlight_alpha: f32,
+    reveal_highlight: RevealHighlight,
     current_rect_px: PixelRect,
     current_dpi: u32,
     is_fallback: bool,
@@ -231,7 +235,7 @@ impl HostController {
             dirty_while_hidden: false,
             system_is_light,
             effective_click_through,
-            highlight_alpha: 0.0,
+            reveal_highlight: RevealHighlight::new(),
             current_rect_px: PixelRect {
                 x: 0,
                 y: 0,
@@ -438,7 +442,7 @@ impl HostController {
             self.latest_snapshot.as_ref(),
             resolved_theme,
             self.effective_click_through,
-            self.highlight_alpha,
+            self.reveal_highlight.alpha(),
         );
         if next_scene == self.scene {
             return false;
@@ -530,8 +534,21 @@ impl HostController {
         self.on_exit();
     }
 
+    fn handle_reveal_highlight_tick(&mut self) -> RevealHighlightTransition {
+        self.reveal_highlight.on_tick()
+    }
+
+    fn cancel_reveal_highlight(&mut self) -> RevealHighlightTransition {
+        let transition = self.reveal_highlight.cancel();
+        if transition.alpha_changed {
+            self.dirty_while_hidden = true;
+        }
+        transition
+    }
+
     fn on_exit(&mut self) {
         self.ready_notices.clear();
+        let _ = self.reveal_highlight.cancel();
         self.tray_state.on_exit();
     }
 
@@ -584,12 +601,12 @@ impl HostController {
             }
             WakeupMessage::Reveal => {
                 self.shared.reveal_dirty.swap(false, Ordering::AcqRel);
-                let redraw = if !self.compact_visible {
+                if !self.compact_visible {
                     self.compact_visible = true;
-                    self.flush_dirty_scene_for_show()
-                } else {
-                    false
-                };
+                    self.dirty_while_hidden = false;
+                }
+                let _ = self.reveal_highlight.start();
+                let redraw = self.rebuild_scene();
                 WakeupAction {
                     redraw,
                     reveal: true,
@@ -618,6 +635,9 @@ pub trait HostBackend {
     fn show_tray_balloon(&mut self, _notice: &TrayNotice) {}
     fn start_tray_retry_timer(&mut self, _interval_ms: u32) {}
     fn stop_tray_retry_timer(&mut self) {}
+    fn apply_window_layer(&mut self, _layer: WindowLayer) {}
+    fn start_reveal_highlight_timer(&mut self, _interval_ms: u32) {}
+    fn stop_reveal_highlight_timer(&mut self) {}
     fn sync_window_size(&mut self, _width_dip: f32, _height_dip: f32) -> Result<(), UiError> {
         Ok(())
     }
@@ -762,6 +782,10 @@ fn apply_compact_visibility<B: HostBackend + ?Sized>(
     }
     controller.compact_visible = visible;
     if !visible {
+        let transition = controller.cancel_reveal_highlight();
+        if transition.stop_timer {
+            backend.stop_reveal_highlight_timer();
+        }
         backend.hide_compact();
         return false;
     }
@@ -814,8 +838,30 @@ pub fn dispatch_wakeup<B: HostBackend + ?Sized>(
     }
     if action.reveal {
         backend.show_compact_no_activate();
+        backend.start_reveal_highlight_timer(REVEAL_HIGHLIGHT_TICK_MS);
     }
     action.exit
+}
+
+/// Handles one `150 ms` reveal-highlight blink timer tick (`timer::REVEAL_HIGHLIGHT`).
+///
+/// Updates `CompactScene::highlight_alpha`, repaints when visible, and stops the timer cleanly
+/// once the 2-flash sequence settles back to `0.0` (guaranteeing zero idle frames).
+pub fn dispatch_reveal_highlight_tick<B: HostBackend + ?Sized>(
+    backend: &mut B,
+    controller: &mut HostController,
+) -> bool {
+    let transition = controller.handle_reveal_highlight_tick();
+    if transition.stop_timer {
+        backend.stop_reveal_highlight_timer();
+    }
+    if !transition.alpha_changed || !controller.compact_visible() {
+        return false;
+    }
+    if controller.rebuild_scene() {
+        return render_current_scene(backend, controller);
+    }
+    false
 }
 
 /// Executes a chosen context menu command against `controller` and `backend`.
@@ -827,12 +873,17 @@ pub fn dispatch_menu_command<B: HostBackend + ?Sized>(
     controller: &mut HostController,
     command: MenuCommand,
 ) -> bool {
+    let prev_layer = controller.config().window_layer;
     let outcome = apply_menu_command(&controller.menu_state(), command);
-    if let Some(new_config) = outcome.new_config
-        && controller.apply_config(new_config)
-        && render_current_scene(backend, controller)
-    {
-        return true;
+    if let Some(new_config) = outcome.new_config {
+        let next_layer = new_config.window_layer;
+        let needs_redraw = controller.apply_config(new_config);
+        if next_layer != prev_layer {
+            backend.apply_window_layer(next_layer);
+        }
+        if needs_redraw && render_current_scene(backend, controller) {
+            return true;
+        }
     }
     for event in outcome.events {
         controller.emit_event(event);
@@ -1115,6 +1166,7 @@ pub fn run_host_with_backend<B: HostBackend>(
         return Err(err);
     }
 
+    backend.apply_window_layer(controller.config().window_layer);
     backend.show_compact_no_activate();
     on_ready(UiWakeupHandle::from_shared(Arc::clone(&shared)));
 
@@ -1162,7 +1214,7 @@ mod win32 {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 
-    use contracts::AppConfig;
+    use contracts::{AppConfig, WindowLayer};
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, S_FALSE, S_OK, WPARAM};
     use windows::Win32::System::Com::{
         COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
@@ -1177,11 +1229,12 @@ mod win32 {
         CompactWindowHitTest, HostBackend, HostController, WakeupMessage, WakeupPoster, WindowInfo,
         dispatch_display_change, dispatch_dpi_changed, dispatch_end_session,
         dispatch_enter_size_move, dispatch_exit_size_move, dispatch_menu_command, dispatch_moving,
-        dispatch_setting_change, dispatch_taskbar_created, dispatch_tray_left_click,
-        dispatch_tray_retry_tick, dispatch_wakeup,
+        dispatch_reveal_highlight_tick, dispatch_setting_change, dispatch_taskbar_created,
+        dispatch_tray_left_click, dispatch_tray_retry_tick, dispatch_wakeup,
     };
     use crate::UiError;
     use crate::compact_layout::compute_compact_layout;
+    use crate::desktop_layer::win32::DesktopLayerController;
     use crate::menu_model::build_menu;
     use crate::placement::MonitorDescriptor;
     use crate::renderer::CompactScene;
@@ -1537,6 +1590,20 @@ mod win32 {
                         controller,
                     } = &mut *guard;
                     dispatch_tray_retry_tick(*backend, controller);
+                } else if timer_id == timer::REVEAL_HIGHLIGHT {
+                    let should_quit = match state.ctx.try_borrow_mut() {
+                        Ok(mut guard) => {
+                            let LoopContext {
+                                backend,
+                                controller,
+                            } = &mut *guard;
+                            dispatch_reveal_highlight_tick(*backend, controller)
+                        }
+                        Err(_) => false,
+                    };
+                    if should_quit {
+                        signal_quit(state.menu_open.get());
+                    }
                 }
                 None
             }
@@ -1569,6 +1636,7 @@ mod win32 {
     pub(crate) struct Win32HostBackend {
         _com: ComGuard,
         windows: Option<HostWindows>,
+        desktop_layer: Option<DesktopLayerController>,
         renderer: Option<DCompRenderer>,
         tray: Option<Win32Tray>,
         monitors: Vec<MonitorDescriptor>,
@@ -1580,6 +1648,7 @@ mod win32 {
             Self {
                 _com: ComGuard::init_sta(),
                 windows: None,
+                desktop_layer: None,
                 renderer: None,
                 tray: None,
                 monitors: Vec::new(),
@@ -1592,11 +1661,22 @@ mod win32 {
         fn init_windows(&mut self, config: &AppConfig) -> Result<WindowInfo, UiError> {
             let initial_height =
                 compute_compact_layout(config, None, config.click_through).card_height_dip;
-            let (windows, monitors, _resolved) = HostWindows::create(
+            let (mut windows, monitors, _resolved) = HostWindows::create(
                 config.display_anchor.as_ref(),
                 COMPACT_CARD_WIDTH_DIP,
                 initial_height,
             )?;
+            let desktop_layer = match DesktopLayerController::new(
+                windows.host_hwnd(),
+                windows.compact_hwnd(),
+                config.window_layer,
+            ) {
+                Ok(layer) => layer,
+                Err(err) => {
+                    windows.destroy();
+                    return Err(err);
+                }
+            };
             self.poster.set_host_hwnd(windows.host_hwnd());
             let info = WindowInfo {
                 placement: windows.placement(),
@@ -1604,6 +1684,7 @@ mod win32 {
             };
             self.monitors = monitors;
             self.windows = Some(windows);
+            self.desktop_layer = Some(desktop_layer);
             Ok(info)
         }
 
@@ -1678,6 +1759,30 @@ mod win32 {
             }
         }
 
+        fn apply_window_layer(&mut self, layer: WindowLayer) {
+            if let Some(desktop_layer) = self.desktop_layer.as_mut() {
+                desktop_layer.apply_layer(layer);
+            }
+        }
+
+        fn start_reveal_highlight_timer(&mut self, interval_ms: u32) {
+            if let Some(windows) = &self.windows {
+                windows.start_timer(timer::REVEAL_HIGHLIGHT, interval_ms);
+            }
+        }
+
+        fn stop_reveal_highlight_timer(&mut self) {
+            if let Some(windows) = &self.windows {
+                windows.stop_timer(timer::REVEAL_HIGHLIGHT);
+            }
+        }
+
+        fn on_taskbar_created_recheck(&mut self) {
+            if let Some(desktop_layer) = self.desktop_layer.as_mut() {
+                desktop_layer.recheck_after_taskbar_created();
+            }
+        }
+
         fn sync_window_size(&mut self, width_dip: f32, height_dip: f32) -> Result<(), UiError> {
             let Some(windows) = self.windows.as_mut() else {
                 return Ok(());
@@ -1723,6 +1828,9 @@ mod win32 {
         fn show_compact_no_activate(&mut self) {
             if let Some(windows) = &self.windows {
                 windows.show_compact_no_activate();
+            }
+            if let Some(desktop_layer) = self.desktop_layer.as_mut() {
+                desktop_layer.sync_after_show();
             }
         }
 
@@ -1794,6 +1902,8 @@ mod win32 {
         }
 
         fn destroy_windows(&mut self) {
+            self.stop_reveal_highlight_timer();
+            self.desktop_layer = None;
             self.poster.disconnect();
             if let Some(mut windows) = self.windows.take() {
                 windows.destroy();
