@@ -11,11 +11,12 @@ use contracts::{
 use desktop_ui::test_support::{
     COMPACT_CARD_WIDTH_DIP, CompactScene, CompactWindowHitTest, HostBackend, HostController,
     MenuCommand, MenuEntry, MenuLocalAction, MenuOutcome, MenuState, MonitorDescriptor, PixelRect,
-    RenderError, SNAP_THRESHOLD_DIP, WakeupMessage, WakeupPoster, WindowInfo, anchor_from_rect,
-    apply_menu_command, build_menu, dispatch_display_change, dispatch_dpi_changed,
+    RenderError, SNAP_THRESHOLD_DIP, SPI_SETWORKAREA_WPARAM, SettingChangeKind, WakeupMessage,
+    WakeupPoster, WindowInfo, anchor_from_rect, apply_menu_command, build_menu,
+    classify_setting_change, dispatch_display_change, dispatch_dpi_changed,
     dispatch_enter_size_move, dispatch_exit_size_move, dispatch_menu_command, dispatch_moving,
-    dispatch_wakeup, resize_preserving_anchor, resolve_placement, run_host_with_backend,
-    snap_drag_rect,
+    dispatch_tray_left_click, dispatch_wakeup, dispatch_work_area_change,
+    resize_preserving_anchor, resolve_placement, run_host_with_backend, snap_drag_rect,
 };
 use desktop_ui::{StateReadSlot, UiError};
 
@@ -584,6 +585,8 @@ enum PlacementScriptEvent {
         suggested: PixelRect,
     },
     DisplayChange,
+    WorkAreaChange,
+    TrayLeftClick,
     MenuCommand(MenuCommand),
     Inspect(Box<dyn FnOnce(&mut HostController) + Send>),
 }
@@ -600,6 +603,8 @@ struct PlacementFakeBackend {
 
 struct PlacementBackendHandles {
     monitors: Arc<Mutex<Vec<MonitorDescriptor>>>,
+    applied_placements: Arc<Mutex<Vec<(PixelRect, u32)>>>,
+    render_count: Arc<Mutex<usize>>,
 }
 
 impl PlacementFakeBackend {
@@ -613,14 +618,18 @@ impl PlacementFakeBackend {
         (
             Self {
                 monitors: Arc::clone(&monitors),
-                applied_placements,
-                render_count,
+                applied_placements: Arc::clone(&applied_placements),
+                render_count: Arc::clone(&render_count),
                 wakeup_rx: wrx,
                 event_rx: erx,
                 event_tx: etx,
                 poster,
             },
-            PlacementBackendHandles { monitors },
+            PlacementBackendHandles {
+                monitors,
+                applied_placements,
+                render_count,
+            },
         )
     }
 
@@ -704,6 +713,12 @@ impl HostBackend for PlacementFakeBackend {
                     }
                     PlacementScriptEvent::DisplayChange => {
                         dispatch_display_change(self, controller)
+                    }
+                    PlacementScriptEvent::WorkAreaChange => {
+                        dispatch_work_area_change(self, controller)
+                    }
+                    PlacementScriptEvent::TrayLeftClick => {
+                        dispatch_tray_left_click(self, controller)
                     }
                     PlacementScriptEvent::MenuCommand(cmd) => {
                         dispatch_menu_command(self, controller, cmd)
@@ -1148,4 +1163,390 @@ fn host_lock_hit_test_reset_position_dpi_change_and_dynamic_height_resize() {
             .any(|ev| matches!(ev, UiEvent::ResetPositionToPrimary)),
         "must never emit UiEvent::ResetPositionToPrimary"
     );
+}
+
+#[test]
+fn unhiding_compact_view_after_hidden_dpi_or_display_resize_renders_surface() {
+    let (backend, handles) = PlacementFakeBackend::new(vec![primary_1080p_96dpi()]);
+    let monitors = handles.monitors;
+    let render_count = handles.render_count;
+    let tx = backend.sender();
+    let snap_slot = StaticSlot::new(None);
+    let inv_slot = StaticSlot::new(InventoryState::Loading);
+
+    let mut worker: Option<thread::JoinHandle<()>> = None;
+    let res = run_host_with_backend(
+        backend,
+        AppConfig::default(),
+        AutostartStatus::Disabled,
+        snap_slot,
+        inv_slot,
+        |handle| {
+            let h = handle.clone();
+            worker = Some(thread::spawn(move || {
+                // Initial frame rendered once.
+                assert_eq!(*render_count.lock().unwrap(), 1);
+
+                // 1. Hide Compact View via tray left-click.
+                tx.send(PlacementScriptEvent::TrayLeftClick).unwrap();
+                let (vis_tx, vis_rx) = mpsc::channel();
+                tx.send(PlacementScriptEvent::Inspect(Box::new(move |ctrl| {
+                    let _ = vis_tx.send((ctrl.compact_visible(), ctrl.current_rect_px()));
+                })))
+                .unwrap();
+                let (visible, rect_before) = vis_rx.recv().unwrap();
+                assert!(!visible);
+                assert_eq!(*render_count.lock().unwrap(), 1);
+
+                // 2. While hidden, DPI changes 96 -> 144 (swap chain resized, CompactScene DIPs identical).
+                monitors.lock().unwrap()[0].dpi = 144;
+                tx.send(PlacementScriptEvent::DpiChanged {
+                    new_dpi: 144,
+                    suggested: rect_before,
+                })
+                .unwrap();
+                let (sync_tx, sync_rx) = mpsc::channel();
+                tx.send(PlacementScriptEvent::Inspect(Box::new(move |ctrl| {
+                    let _ = sync_tx.send(ctrl.current_dpi());
+                })))
+                .unwrap();
+                assert_eq!(sync_rx.recv().unwrap(), 144);
+                assert_eq!(
+                    *render_count.lock().unwrap(),
+                    1,
+                    "hidden DPI resize must not render while hidden"
+                );
+
+                // 3. Un-hide via tray left-click: MUST render the newly resized swap chain!
+                tx.send(PlacementScriptEvent::TrayLeftClick).unwrap();
+                let (show_tx, show_rx) = mpsc::channel();
+                tx.send(PlacementScriptEvent::Inspect(Box::new(move |ctrl| {
+                    let _ = show_tx.send(ctrl.compact_visible());
+                })))
+                .unwrap();
+                assert!(show_rx.recv().unwrap());
+                assert_eq!(
+                    *render_count.lock().unwrap(),
+                    2,
+                    "un-hiding after hidden DPI swap-chain resize must call render_frame"
+                );
+
+                // 4. Repeat with WM_DISPLAYCHANGE while hidden (144 -> 96 DPI).
+                tx.send(PlacementScriptEvent::TrayLeftClick).unwrap();
+                monitors.lock().unwrap()[0].dpi = 96;
+                tx.send(PlacementScriptEvent::DisplayChange).unwrap();
+                let (d_tx, d_rx) = mpsc::channel();
+                tx.send(PlacementScriptEvent::Inspect(Box::new(move |ctrl| {
+                    let _ = d_tx.send(ctrl.current_dpi());
+                })))
+                .unwrap();
+                assert_eq!(d_rx.recv().unwrap(), 96);
+                assert_eq!(*render_count.lock().unwrap(), 2);
+
+                tx.send(PlacementScriptEvent::TrayLeftClick).unwrap();
+                let (show2_tx, show2_rx) = mpsc::channel();
+                tx.send(PlacementScriptEvent::Inspect(Box::new(move |ctrl| {
+                    let _ = show2_tx.send(ctrl.compact_visible());
+                })))
+                .unwrap();
+                assert!(show2_rx.recv().unwrap());
+                assert_eq!(
+                    *render_count.lock().unwrap(),
+                    3,
+                    "un-hiding after hidden WM_DISPLAYCHANGE resize must call render_frame"
+                );
+
+                h.request_exit();
+            }));
+        },
+        |_| {},
+    );
+
+    if let Some(w) = worker {
+        w.join().unwrap();
+    }
+    assert!(res.is_ok());
+}
+
+#[test]
+fn snapshot_height_change_mid_drag_does_not_teleport_and_resizes_on_exit_size_move() {
+    let external_anchor = DisplayAnchor {
+        monitor_device_path: EXTERNAL_PATH.into(),
+        is_primary: false,
+        offset_x_dip: 0.0,
+        offset_y_dip: 0.0,
+        anchor: EdgeAnchor::BottomRight,
+    };
+    let initial_config = AppConfig {
+        display_anchor: Some(external_anchor),
+        ..AppConfig::default()
+    };
+
+    // Start in Fallback Placement (external monitor absent).
+    let (backend, handles) = PlacementFakeBackend::new(vec![primary_1080p_96dpi()]);
+    let monitors = handles.monitors;
+    let applied_placements = handles.applied_placements;
+    let tx = backend.sender();
+    let snap_slot = StaticSlot::new(None);
+    let snap_bg = Arc::clone(&snap_slot);
+    let inv_slot = StaticSlot::new(InventoryState::Loading);
+
+    let live_snapshot = MetricSnapshot {
+        cpu: MetricValue::Available(CpuMetrics {
+            usage_percent: 45.0,
+            frequency_ghz: MetricValue::Available(4.2),
+        }),
+        memory: MetricValue::Available(MemoryMetrics {
+            usage_percent: 52.0,
+            used_bytes: 16 * 1024 * 1024 * 1024,
+            total_bytes: 32 * 1024 * 1024 * 1024,
+        }),
+        gpu: MetricValue::Available(GpuMetrics {
+            active_gpu_id: Some("gpu-0".into()),
+            active_gpu_name: Some("RTX".into()),
+            usage_percent: MetricValue::Available(30.0),
+            vram_used_bytes: MetricValue::Available(4 * 1024 * 1024 * 1024),
+            vram_total_bytes: MetricValue::Available(12 * 1024 * 1024 * 1024),
+            temperature_celsius: MetricValue::Available(61.0),
+        }),
+        disk: MetricValue::Unsupported,
+        network: MetricValue::Unsupported,
+        available_gpus: Vec::new(),
+        available_nics: Vec::new(),
+    };
+
+    let mut worker: Option<thread::JoinHandle<()>> = None;
+    let res = run_host_with_backend(
+        backend,
+        initial_config,
+        AutostartStatus::Disabled,
+        Arc::clone(&snap_slot) as Arc<dyn StateReadSlot<Option<MetricSnapshot>>>,
+        inv_slot,
+        |handle| {
+            let h = handle.clone();
+            worker = Some(thread::spawn(move || {
+                // Capture fallback start rect.
+                let (s_tx, s_rx) = mpsc::channel();
+                tx.send(PlacementScriptEvent::Inspect(Box::new(move |ctrl| {
+                    let _ = s_tx.send((ctrl.is_fallback_placement(), ctrl.current_rect_px()));
+                })))
+                .unwrap();
+                let (is_fb, start_rect) = s_rx.recv().unwrap();
+                assert!(is_fb);
+
+                // --- Part A: Drag out of Fallback Placement, receive height-growing snapshot mid-drag ---
+                tx.send(PlacementScriptEvent::EnterSizeMove(start_rect))
+                    .unwrap();
+                let dragged = PixelRect {
+                    x: 120,
+                    y: 220,
+                    width: start_rect.width,
+                    height: start_rect.height,
+                };
+                let (m_tx, m_rx) = mpsc::channel();
+                tx.send(PlacementScriptEvent::Moving {
+                    rect: dragged,
+                    alt_pressed: false,
+                    reply: m_tx,
+                })
+                .unwrap();
+                let snapped = m_rx.recv().unwrap();
+                assert_eq!(snapped, dragged);
+
+                let placements_before_snap = applied_placements.lock().unwrap().len();
+                snap_bg.set(Some(live_snapshot));
+                h.notify_snapshot();
+                thread::sleep(Duration::from_millis(25));
+
+                // Must NOT teleport back to top-right fallback or call apply_window_placement mid-drag!
+                let (mid_tx, mid_rx) = mpsc::channel();
+                tx.send(PlacementScriptEvent::Inspect(Box::new(move |ctrl| {
+                    let _ = mid_tx.send(ctrl.current_rect_px());
+                })))
+                .unwrap();
+                let mid_rect = mid_rx.recv().unwrap();
+                assert_eq!(
+                    mid_rect, dragged,
+                    "height-changing snapshot mid-drag must not teleport Compact View"
+                );
+                assert_eq!(
+                    applied_placements.lock().unwrap().len(),
+                    placements_before_snap,
+                    "must not call apply_window_placement during active drag"
+                );
+
+                // Drop at (120, 220) -> WM_EXITSIZEMOVE saves new anchor and resizes cleanly in place!
+                tx.send(PlacementScriptEvent::ExitSizeMove(dragged))
+                    .unwrap();
+                let (after_a_tx, after_a_rx) = mpsc::channel();
+                tx.send(PlacementScriptEvent::Inspect(Box::new(move |ctrl| {
+                    let _ = after_a_tx.send((ctrl.is_fallback_placement(), ctrl.current_rect_px()));
+                })))
+                .unwrap();
+                let (is_fb_after_a, rect_after_a) = after_a_rx.recv().unwrap();
+                assert!(!is_fb_after_a);
+                assert_eq!(rect_after_a.x, 120);
+                assert_eq!(rect_after_a.y, 220);
+                assert!(
+                    rect_after_a.height > start_rect.height,
+                    "WM_EXITSIZEMOVE must apply deferred height growth cleanly at dragged position"
+                );
+
+                // --- Part B: Drag from Monitor A (primary) onto Monitor B (external 144 DPI), height shrinks mid-drag ---
+                *monitors.lock().unwrap() =
+                    vec![primary_1080p_96dpi(), external_1440p_144dpi_right()];
+                tx.send(PlacementScriptEvent::EnterSizeMove(rect_after_a))
+                    .unwrap();
+                let on_monitor_b = PixelRect {
+                    x: 4480 - rect_after_a.width - 4,
+                    y: 1380 - rect_after_a.height - 4,
+                    width: rect_after_a.width,
+                    height: rect_after_a.height,
+                };
+                let (m2_tx, m2_rx) = mpsc::channel();
+                tx.send(PlacementScriptEvent::Moving {
+                    rect: on_monitor_b,
+                    alt_pressed: false,
+                    reply: m2_tx,
+                })
+                .unwrap();
+                let snapped_b = m2_rx.recv().unwrap();
+                assert_eq!(snapped_b.right(), 4480);
+                assert_eq!(snapped_b.bottom(), 1380);
+
+                let placements_before_b = applied_placements.lock().unwrap().len();
+                snap_bg.set(None); // Shrink back to skeleton height mid-drag!
+                h.notify_snapshot();
+                thread::sleep(Duration::from_millis(25));
+
+                let (mid_b_tx, mid_b_rx) = mpsc::channel();
+                tx.send(PlacementScriptEvent::Inspect(Box::new(move |ctrl| {
+                    let _ = mid_b_tx.send(ctrl.current_rect_px());
+                })))
+                .unwrap();
+                assert_eq!(
+                    mid_b_rx.recv().unwrap(),
+                    snapped_b,
+                    "snapshot mid-drag onto Monitor B must not teleport back to Monitor A"
+                );
+                assert_eq!(applied_placements.lock().unwrap().len(), placements_before_b);
+
+                // Drop on Monitor B -> resizes cleanly on Monitor B at 144 DPI, BottomRight pinned!
+                tx.send(PlacementScriptEvent::ExitSizeMove(snapped_b))
+                    .unwrap();
+                let (after_b_tx, after_b_rx) = mpsc::channel();
+                tx.send(PlacementScriptEvent::Inspect(Box::new(move |ctrl| {
+                    let _ = after_b_tx.send((
+                        ctrl.current_dpi(),
+                        ctrl.current_rect_px(),
+                        ctrl.config().display_anchor.clone(),
+                    ));
+                })))
+                .unwrap();
+                let (dpi_b, rect_b, anchor_b) = after_b_rx.recv().unwrap();
+                assert_eq!(dpi_b, 144);
+                assert_eq!(
+                    anchor_b.as_ref().unwrap().monitor_device_path,
+                    EXTERNAL_PATH
+                );
+                assert_eq!(rect_b.right(), 4480);
+                assert_eq!(rect_b.bottom(), 1380);
+                assert_eq!(rect_b.width, 432); // 288 DIP @ 144 DPI
+
+                h.request_exit();
+            }));
+        },
+        |_| {},
+    );
+
+    if let Some(w) = worker {
+        w.join().unwrap();
+    }
+    assert!(res.is_ok());
+}
+
+#[test]
+fn work_area_setting_change_classification_and_anchor_re_resolution() {
+    // SPI_SETWORKAREA routes to WorkArea; wParam == 0 (ImmersiveColorSet) and other actions route to ThemeOrOther.
+    assert_eq!(
+        classify_setting_change(SPI_SETWORKAREA_WPARAM),
+        SettingChangeKind::WorkArea
+    );
+    assert_eq!(classify_setting_change(0), SettingChangeKind::ThemeOrOther);
+    assert_eq!(
+        classify_setting_change(0x0014),
+        SettingChangeKind::ThemeOrOther
+    );
+
+    // BottomRight-anchored Compact View tracks taskbar auto-hide / resize on SPI_SETWORKAREA.
+    let bottom_right_anchor = DisplayAnchor {
+        monitor_device_path: PRIMARY_PATH.into(),
+        is_primary: true,
+        offset_x_dip: 0.0,
+        offset_y_dip: 0.0,
+        anchor: EdgeAnchor::BottomRight,
+    };
+    let (backend, handles) = PlacementFakeBackend::new(vec![primary_1080p_96dpi()]);
+    let monitors = handles.monitors;
+    let tx = backend.sender();
+    let snap_slot = StaticSlot::new(None);
+    let inv_slot = StaticSlot::new(InventoryState::Loading);
+
+    let mut worker: Option<thread::JoinHandle<()>> = None;
+    let res = run_host_with_backend(
+        backend,
+        AppConfig {
+            display_anchor: Some(bottom_right_anchor),
+            ..AppConfig::default()
+        },
+        AutostartStatus::Disabled,
+        snap_slot,
+        inv_slot,
+        |handle| {
+            let h = handle.clone();
+            worker = Some(thread::spawn(move || {
+                // Initially flush with 1920x1040 work area (40px bottom taskbar).
+                let (init_tx, init_rx) = mpsc::channel();
+                tx.send(PlacementScriptEvent::Inspect(Box::new(move |ctrl| {
+                    let _ = init_tx.send(ctrl.current_rect_px());
+                })))
+                .unwrap();
+                let init_rect = init_rx.recv().unwrap();
+                assert_eq!(init_rect.right(), 1920);
+                assert_eq!(init_rect.bottom(), 1040);
+
+                // Taskbar auto-hides (work area expands to 1920x1080) -> SPI_SETWORKAREA moves card down!
+                monitors.lock().unwrap()[0].work_area_px = PixelRect::from_ltrb(0, 0, 1920, 1080);
+                tx.send(PlacementScriptEvent::WorkAreaChange).unwrap();
+                let (exp_tx, exp_rx) = mpsc::channel();
+                tx.send(PlacementScriptEvent::Inspect(Box::new(move |ctrl| {
+                    let _ = exp_tx.send(ctrl.current_rect_px());
+                })))
+                .unwrap();
+                let expanded_rect = exp_rx.recv().unwrap();
+                assert_eq!(expanded_rect.right(), 1920);
+                assert_eq!(expanded_rect.bottom(), 1080);
+
+                // Taskbar docked on right edge (work area shrinks right to 1840) -> moves left!
+                monitors.lock().unwrap()[0].work_area_px = PixelRect::from_ltrb(0, 0, 1840, 1080);
+                tx.send(PlacementScriptEvent::WorkAreaChange).unwrap();
+                let (right_tx, right_rx) = mpsc::channel();
+                tx.send(PlacementScriptEvent::Inspect(Box::new(move |ctrl| {
+                    let _ = right_tx.send(ctrl.current_rect_px());
+                })))
+                .unwrap();
+                let right_rect = right_rx.recv().unwrap();
+                assert_eq!(right_rect.right(), 1840);
+                assert_eq!(right_rect.bottom(), 1080);
+
+                h.request_exit();
+            }));
+        },
+        |_| {},
+    );
+
+    if let Some(w) = worker {
+        w.join().unwrap();
+    }
+    assert!(res.is_ok());
 }

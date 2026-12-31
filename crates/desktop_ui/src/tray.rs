@@ -154,6 +154,25 @@ impl TrayState {
     }
 }
 
+/// Registers or refreshes a tray icon using `NIM_ADD`, falling back to `NIM_MODIFY` when the
+/// `(hWnd, uID)` icon is already registered (e.g. a non-restart `TaskbarCreated` broadcast).
+pub fn add_or_refresh_tray_icon<FAdd, FModify>(
+    mut try_add: FAdd,
+    mut try_modify: FModify,
+) -> Result<(), String>
+where
+    FAdd: FnMut() -> bool,
+    FModify: FnMut() -> bool,
+{
+    if try_add() {
+        return Ok(());
+    }
+    if try_modify() {
+        return Ok(());
+    }
+    Err("Shell_NotifyIconW(NIM_ADD) and fallback NIM_MODIFY returned FALSE".into())
+}
+
 /// Runs startup tray registration with up to `5 × 500 ms` retries.
 ///
 /// If all retries fail, returns [`UiError::TrayInitFailed`].
@@ -220,7 +239,10 @@ pub(crate) mod win32 {
     };
     use windows::core::PCWSTR;
 
-    use super::{TRAY_ICON_ID, TrayNotice, encode_utf16_fixed, init_tray_with_retries};
+    use super::{
+        TRAY_ICON_ID, TrayNotice, add_or_refresh_tray_icon, encode_utf16_fixed,
+        init_tray_with_retries,
+    };
     use crate::UiError;
     use crate::icon::win32::OwnedIcon;
     use crate::menu_model::{MenuCommand, MenuEntry};
@@ -233,6 +255,7 @@ pub(crate) mod win32 {
         host_hwnd: HWND,
         icon: OwnedIcon,
         added: bool,
+        ever_added: bool,
     }
 
     impl Win32Tray {
@@ -242,6 +265,7 @@ pub(crate) mod win32 {
                 host_hwnd,
                 icon,
                 added: false,
+                ever_added: false,
             })
         }
 
@@ -256,14 +280,22 @@ pub(crate) mod win32 {
             nid.hIcon = self.icon.hicon();
             nid.szTip = encode_utf16_fixed::<128>(TRAY_TOOLTIP);
 
-            // SAFETY: `self.host_hwnd` and `self.icon` are valid on the UI thread.
-            let added = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) }.as_bool();
-            if added {
-                self.added = true;
-                Ok(())
-            } else {
-                self.added = false;
-                Err("Shell_NotifyIconW(NIM_ADD) returned FALSE".into())
+            let res = add_or_refresh_tray_icon(
+                // SAFETY: `self.host_hwnd` and `self.icon` are valid on the UI thread.
+                || unsafe { Shell_NotifyIconW(NIM_ADD, &nid) }.as_bool(),
+                // SAFETY: Refreshing an already-registered `(hWnd, uID)` icon on the UI thread.
+                || unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) }.as_bool(),
+            );
+            match res {
+                Ok(()) => {
+                    self.added = true;
+                    self.ever_added = true;
+                    Ok(())
+                }
+                Err(err) => {
+                    self.added = false;
+                    Err(err)
+                }
             }
         }
 
@@ -285,13 +317,14 @@ pub(crate) mod win32 {
         }
 
         pub(crate) fn remove_icon(&mut self) {
-            if !self.added {
+            if !self.added && !self.ever_added {
                 return;
             }
             let nid = self.base_notify_data();
             // SAFETY: Best-effort icon removal on the UI thread before window teardown.
             let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &nid) };
             self.added = false;
+            self.ever_added = false;
         }
 
         fn base_notify_data(&self) -> NOTIFYICONDATAW {

@@ -539,7 +539,7 @@ mod win32_probes {
 
     #[test]
     #[ignore = "requires interactive Windows desktop session"]
-    fn probe_dcomp_click_through_rendering_and_cross_thread_passthrough() {
+    fn probe_dcomp_click_through_rendering_and_cross_thread_click_through() {
         let _com = StaComGuard::init();
         let (x, y, width, height, fallback_dpi) = primary_probe_rect();
         let center = POINT {
@@ -709,7 +709,7 @@ mod win32_probes {
             "live DComp update while click-through ON should reflect P50 (~{expected_p50:?}), got {center_on_p50:?}"
         );
 
-        // Cross-process passthrough check: hide our underlying window so WindowFromPoint hits
+        // Cross-process click-through check: hide our underlying window so WindowFromPoint hits
         // the desktop / another process's window underneath.
         underlying.hide();
         settle_dwm();

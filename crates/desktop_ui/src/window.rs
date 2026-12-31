@@ -14,6 +14,28 @@ pub const COMPACT_CARD_BORDER_WIDTH_DIP: f32 = 1.0;
 /// Inset from the primary monitor work-area top-right corner for **Fallback Placement** in DIPs.
 pub const FALLBACK_INSET_DIP: f32 = 16.0;
 
+/// Win32 `SPI_SETWORKAREA` (`0x002F`) action carried in `WM_SETTINGCHANGE`'s `wParam` when
+/// monitor work areas change (e.g. taskbar resize, move, or auto-hide toggle).
+pub const SPI_SETWORKAREA_WPARAM: usize = 0x002F;
+
+/// Classification of a `WM_SETTINGCHANGE` broadcast.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingChangeKind {
+    /// Monitor work-area change (`SPI_SETWORKAREA`); re-resolve **Display Anchor** placement.
+    WorkArea,
+    /// System theme or other settings change (e.g. `wParam == 0`, `ImmersiveColorSet`).
+    ThemeOrOther,
+}
+
+/// Classifies a `WM_SETTINGCHANGE` `wParam` into [`SettingChangeKind`].
+pub const fn classify_setting_change(wparam: usize) -> SettingChangeKind {
+    if wparam == SPI_SETWORKAREA_WPARAM {
+        SettingChangeKind::WorkArea
+    } else {
+        SettingChangeKind::ThemeOrOther
+    }
+}
+
 /// Reserved custom `WM_APP + N` message table shared across `desktop_ui` slices (#40–#48).
 #[allow(dead_code)]
 pub(crate) mod msg {
@@ -150,22 +172,27 @@ pub(crate) mod win32 {
         DestroyWindow, GWLP_USERDATA, GetCursorPos, GetWindowLongPtrW, GetWindowRect, HTCLIENT,
         IDC_ARROW, IsWindow, KillTimer, LoadCursorW, MA_NOACTIVATE, MSGFLT_ALLOW,
         PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, PBT_POWERSETTINGCHANGE,
-        RegisterClassExW, RegisterWindowMessageW, SC_KEYMENU, SC_MOUSEMENU, SW_HIDE,
-        SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetTimer, SetWindowLongPtrW,
-        SetWindowPos, ShowWindow, WM_CONTEXTMENU, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_DPICHANGED,
-        WM_ENDSESSION, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_LBUTTONUP,
-        WM_MOUSEACTIVATE, WM_MOVING, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCRBUTTONDOWN,
-        WM_NCRBUTTONUP, WM_PAINT, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SYSCOMMAND,
-        WM_TIMER, WM_WINDOWPOSCHANGING, WM_WTSSESSION_CHANGE, WINDOWPOS, WNDCLASSEXW,
-        WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP, WTS_SESSION_LOCK,
-        WTS_SESSION_UNLOCK,
+        RegisterClassExW, RegisterWindowMessageW, SC_KEYMENU, SC_MOUSEMENU, SPI_SETWORKAREA,
+        SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetTimer,
+        SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_CONTEXTMENU, WM_DEVICECHANGE,
+        WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_ENTERSIZEMOVE, WM_ERASEBKGND,
+        WM_EXITSIZEMOVE, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOVING, WM_NCHITTEST,
+        WM_NCLBUTTONDBLCLK, WM_NCRBUTTONDOWN, WM_NCRBUTTONUP, WM_PAINT, WM_POWERBROADCAST,
+        WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SYSCOMMAND, WM_TIMER, WM_WINDOWPOSCHANGING,
+        WM_WTSSESSION_CHANGE, WINDOWPOS, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+        WS_EX_TOOLWINDOW, WS_POPUP, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
     };
     use windows::core::{PCWSTR, w};
 
-    use super::{PixelRect, dip_to_px, msg};
+    use super::{
+        PixelRect, SPI_SETWORKAREA_WPARAM, SettingChangeKind, classify_setting_change, dip_to_px,
+        msg,
+    };
     use crate::UiError;
     use crate::host::WakeupMessage;
     use crate::placement::{MonitorDescriptor, ResolvedPlacement, resolve_placement};
+
+    const _: () = assert!(SPI_SETWORKAREA.0 as usize == SPI_SETWORKAREA_WPARAM);
 
     pub(crate) const HOST_WINDOW_CLASS: PCWSTR = w!("DesktopWidgetsHostWindow");
     pub(crate) const COMPACT_WINDOW_CLASS: PCWSTR = w!("DesktopWidgetsCompactWindow");
@@ -187,6 +214,7 @@ pub(crate) mod win32 {
         ExitSizeMove { rect_px: PixelRect },
         DpiChanged { new_dpi: u32, suggested_rect_px: PixelRect },
         DisplayChange,
+        WorkAreaChange,
         SettingChange,
         TrayLeftClick,
         TrayContextMenu { screen_x: i32, screen_y: i32 },
@@ -462,20 +490,24 @@ pub(crate) mod win32 {
 
         /// Attaches a scoped dispatch trampoline pointer to `host_hwnd` and `compact_hwnd`.
         ///
+        /// Takes raw `Copy` window handles rather than `&self` so callers can move `&mut HostWindows`
+        /// into the loop context without aliasing references.
+        ///
         /// # Safety
         /// `trampoline` must remain valid until the returned guard is dropped.
-        pub(crate) unsafe fn attach_dispatch_trampoline(
-            &self,
+        pub(crate) unsafe fn attach_dispatch_trampoline_for_hwnds(
+            host_hwnd: HWND,
+            compact_hwnd: HWND,
             trampoline: *const HostDispatchTrampoline,
         ) -> DispatchTrampolineGuard {
             // SAFETY: Both HWNDs are valid on this UI thread.
             unsafe {
-                SetWindowLongPtrW(self.host_hwnd, GWLP_USERDATA, trampoline as isize);
-                SetWindowLongPtrW(self.compact_hwnd, GWLP_USERDATA, trampoline as isize);
+                SetWindowLongPtrW(host_hwnd, GWLP_USERDATA, trampoline as isize);
+                SetWindowLongPtrW(compact_hwnd, GWLP_USERDATA, trampoline as isize);
             }
             DispatchTrampolineGuard {
-                host_hwnd: self.host_hwnd,
-                compact_hwnd: self.compact_hwnd,
+                host_hwnd,
+                compact_hwnd,
             }
         }
 
@@ -712,8 +744,12 @@ pub(crate) mod win32 {
                 LRESULT(0)
             }
             WM_SETTINGCHANGE => {
+                let event = match classify_setting_change(wparam.0) {
+                    SettingChangeKind::WorkArea => Win32WindowEvent::WorkAreaChange,
+                    SettingChangeKind::ThemeOrOther => Win32WindowEvent::SettingChange,
+                };
                 unsafe {
-                    let _ = dispatch_trampoline(hwnd, Win32WindowEvent::SettingChange);
+                    let _ = dispatch_trampoline(hwnd, event);
                 }
                 LRESULT(0)
             }

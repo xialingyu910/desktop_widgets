@@ -1169,7 +1169,7 @@ fn smoke_render_pause_wts_power_and_device_change_forwarding() {
 
 #[test]
 #[ignore = "requires interactive Windows desktop session"]
-fn smoke_click_through_startup_passthrough_and_reveal_invariance() {
+fn smoke_click_through_startup_and_reveal_invariance() {
     const WM_TRAY_CALLBACK: u32 = 0x8000 + 20;
     const CLICK_THROUGH_MASK: u32 = WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0;
 
@@ -1259,7 +1259,7 @@ fn smoke_click_through_startup_passthrough_and_reveal_invariance() {
                     );
 
                     // 2. reveal_compact_view() while visible preserves WS_EX_LAYERED | WS_EX_TRANSPARENT
-                    //    and pointer passthrough.
+                    //    and pointer click-through.
                     h.reveal_compact_view();
                     thread::sleep(Duration::from_millis(180));
                     unsafe {
@@ -1272,7 +1272,7 @@ fn smoke_click_through_startup_passthrough_and_reveal_invariance() {
                         assert_ne!(
                             WindowFromPoint(center),
                             compact_hwnd,
-                            "pointer passthrough must remain intact after visible reveal ({window_layer:?})"
+                            "pointer click-through must remain intact after visible reveal ({window_layer:?})"
                         );
                     }
 
@@ -1305,7 +1305,7 @@ fn smoke_click_through_startup_passthrough_and_reveal_invariance() {
                         assert_ne!(
                             WindowFromPoint(center),
                             compact_hwnd,
-                            "pointer passthrough must survive reveal from hidden ({window_layer:?})"
+                            "pointer click-through must survive reveal from hidden ({window_layer:?})"
                         );
                         assert_ne!(
                             GetForegroundWindow(),

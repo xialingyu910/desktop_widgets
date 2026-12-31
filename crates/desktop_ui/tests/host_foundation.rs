@@ -19,7 +19,7 @@ use desktop_ui::test_support::{
     dispatch_end_session, dispatch_menu_command, dispatch_setting_change, dispatch_taskbar_created,
     dispatch_tray_left_click, dispatch_tray_retry_tick, dispatch_wakeup, encode_utf16_fixed,
     fallback_placement_rect, init_tray_with_retries, resolve_theme, run_host_with_backend,
-    select_d3d_device_with_fallback, select_embedded_icon_size,
+    select_d3d_device_with_fallback, select_embedded_icon_size, add_or_refresh_tray_icon,
 };
 use desktop_ui::{StateReadSlot, UiError, UiWakeupHandle};
 
@@ -256,12 +256,14 @@ enum FakeEvent {
     TaskbarCreated,
     TrayRetryTick,
     EndSession { ending: bool },
+    EndSessionThenQueuedSnapshot,
 }
 
 struct FakeBackend {
     fail_window_init: Option<String>,
     fail_renderer_init: Option<String>,
     fail_tray_init: Option<String>,
+    renderer_alive: bool,
     tray_add_outcomes: std::collections::VecDeque<bool>,
     monitors: Vec<MonitorDescriptor>,
     system_is_light: Arc<AtomicBool>,
@@ -287,6 +289,7 @@ impl FakeBackend {
                 fail_window_init: None,
                 fail_renderer_init: None,
                 fail_tray_init: None,
+                renderer_alive: false,
                 tray_add_outcomes: std::collections::VecDeque::new(),
                 monitors: Vec::new(),
                 system_is_light: Arc::new(AtomicBool::new(false)),
@@ -331,6 +334,7 @@ impl HostBackend for FakeBackend {
         if let Some(reason) = &self.fail_renderer_init {
             return Err(UiError::RendererInitFailed(reason.clone()));
         }
+        self.renderer_alive = true;
         Ok(())
     }
 
@@ -382,6 +386,11 @@ impl HostBackend for FakeBackend {
 
     fn render_frame(&mut self, scene: &CompactScene) -> Result<(), RenderError> {
         self.log.steps.lock().unwrap().push("render_frame");
+        if !self.renderer_alive {
+            return Err(RenderError::Fatal(UiError::RendererInitFailed(
+                "renderer unavailable during render_frame".into(),
+            )));
+        }
         self.log.rendered_scenes.lock().unwrap().push(scene.clone());
         Ok(())
     }
@@ -444,6 +453,15 @@ impl HostBackend for FakeBackend {
                     FakeEvent::EndSession { ending } => {
                         dispatch_end_session(self, controller, ending)
                     }
+                    FakeEvent::EndSessionThenQueuedSnapshot => {
+                        let quit = dispatch_end_session(self, controller, true);
+                        assert!(quit);
+                        self.destroy_tray();
+                        self.destroy_renderer();
+                        // Simulate a queued WM_WAKEUP_SNAPSHOT dispatched before WM_QUIT.
+                        let _ = dispatch_wakeup(self, controller, WakeupMessage::Snapshot);
+                        true
+                    }
                 };
                 if should_exit {
                     break;
@@ -460,6 +478,7 @@ impl HostBackend for FakeBackend {
     }
 
     fn destroy_renderer(&mut self) {
+        self.renderer_alive = false;
         self.log.steps.lock().unwrap().push("destroy_renderer");
     }
 
@@ -1913,4 +1932,104 @@ fn all_foreground_tokens_stay_opaque_and_alpha30_preserves_contrast_in_both_them
         assert!(p30.card_border.a > base.card_border.a);
         assert!(p30.ring_track.a > base.ring_track.a);
     }
+}
+
+#[test]
+fn end_session_followed_by_queued_snapshot_returns_ok_without_renderer_init_failed() {
+    let (backend, log) = FakeBackend::new();
+    let events_tx = backend.event_sender();
+    let snap_slot = CountingSlot::new(None);
+    let snap_bg = Arc::clone(&snap_slot);
+    let inv_slot = CountingSlot::new(InventoryState::Loading);
+    let emitted = Arc::new(Mutex::new(Vec::<UiEvent>::new()));
+    let emitted_cb = Arc::clone(&emitted);
+
+    let mut worker: Option<thread::JoinHandle<()>> = None;
+    let res = run_host_with_backend(
+        backend,
+        AppConfig::default(),
+        AutostartStatus::Disabled,
+        Arc::clone(&snap_slot) as Arc<dyn StateReadSlot<Option<MetricSnapshot>>>,
+        inv_slot,
+        |_handle| {
+            worker = Some(thread::spawn(move || {
+                // Stage a newer snapshot so WakeupMessage::Snapshot would trigger a redraw if unguarded.
+                snap_bg.set(Some(sample_snapshot()));
+                events_tx
+                    .send(FakeEvent::EndSessionThenQueuedSnapshot)
+                    .unwrap();
+            }));
+        },
+        move |ev| {
+            emitted_cb.lock().unwrap().push(ev);
+        },
+    );
+
+    if let Some(w) = worker {
+        w.join().unwrap();
+    }
+    assert!(
+        res.is_ok(),
+        "queued snapshot after WM_ENDSESSION(TRUE) must be a clean no-op, got {res:?}"
+    );
+    assert_eq!(*emitted.lock().unwrap(), vec![UiEvent::ExitRequested]);
+    assert_eq!(
+        log.rendered_scenes.lock().unwrap().len(),
+        1,
+        "must not render any frame after WM_ENDSESSION(TRUE)"
+    );
+}
+
+#[test]
+fn tray_add_or_refresh_falls_back_to_modify_when_icon_already_registered() {
+    // 1. NIM_ADD succeeds immediately -> NIM_MODIFY is never called.
+    let mut add_calls = 0;
+    let mut modify_calls = 0;
+    let ok_add = add_or_refresh_tray_icon(
+        || {
+            add_calls += 1;
+            true
+        },
+        || {
+            modify_calls += 1;
+            true
+        },
+    );
+    assert!(ok_add.is_ok());
+    assert_eq!(add_calls, 1);
+    assert_eq!(modify_calls, 0);
+
+    // 2. NIM_ADD returns FALSE (already registered on TaskbarCreated), NIM_MODIFY succeeds -> Ok(()).
+    let mut add_calls = 0;
+    let mut modify_calls = 0;
+    let ok_modify = add_or_refresh_tray_icon(
+        || {
+            add_calls += 1;
+            false
+        },
+        || {
+            modify_calls += 1;
+            true
+        },
+    );
+    assert!(ok_modify.is_ok());
+    assert_eq!(add_calls, 1);
+    assert_eq!(modify_calls, 1);
+
+    // 3. Both NIM_ADD and NIM_MODIFY fail (shell absent) -> Err.
+    let mut add_calls = 0;
+    let mut modify_calls = 0;
+    let err = add_or_refresh_tray_icon(
+        || {
+            add_calls += 1;
+            false
+        },
+        || {
+            modify_calls += 1;
+            false
+        },
+    );
+    assert!(err.is_err());
+    assert_eq!(add_calls, 1);
+    assert_eq!(modify_calls, 1);
 }

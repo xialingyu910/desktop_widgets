@@ -59,7 +59,8 @@ pub mod test_support {
         dispatch_enter_size_move, dispatch_exit_size_move, dispatch_menu_command, dispatch_moving,
         dispatch_power_suspend, dispatch_reveal_highlight_tick, dispatch_session_lock,
         dispatch_setting_change, dispatch_taskbar_created, dispatch_tray_left_click,
-        dispatch_tray_retry_tick, dispatch_wakeup, run_host_with_backend,
+        dispatch_tray_retry_tick, dispatch_wakeup, dispatch_work_area_change,
+        run_host_with_backend,
     };
     pub use crate::host_state::{
         D2DERR_RECREATE_TARGET_CODE, DXGI_ERROR_DEVICE_REMOVED_CODE,
@@ -83,12 +84,13 @@ pub mod test_support {
     pub use crate::theme::{ResolvedTheme, Rgba, ThemePalette, resolve_theme};
     pub use crate::tray::{
         TRAY_ICON_ID, TRAY_RETRY_COUNT, TRAY_RETRY_INTERVAL_MS, TrayNotice, TrayState,
-        TrayTransition, encode_utf16_fixed, init_tray_with_retries,
+        TrayTransition, add_or_refresh_tray_icon, encode_utf16_fixed, init_tray_with_retries,
     };
     pub use crate::window::{
         COMPACT_CARD_BORDER_WIDTH_DIP, COMPACT_CARD_CORNER_RADIUS_DIP,
         COMPACT_CARD_DEFAULT_HEIGHT_DIP, COMPACT_CARD_WIDTH_DIP, FALLBACK_INSET_DIP, PixelRect,
-        WorkAreaRect, dip_to_px, fallback_placement_rect, px_to_dip,
+        SPI_SETWORKAREA_WPARAM, SettingChangeKind, WorkAreaRect, classify_setting_change,
+        dip_to_px, fallback_placement_rect, px_to_dip,
     };
 }
 

@@ -185,6 +185,7 @@ pub struct HostController {
     autostart: AutostartStatus,
     compact_visible: bool,
     dirty_while_hidden: bool,
+    surface_dirty_while_hidden: bool,
     system_is_light: bool,
     effective_click_through: bool,
     reveal_highlight: RevealHighlight,
@@ -192,6 +193,7 @@ pub struct HostController {
     current_dpi: u32,
     is_fallback: bool,
     drag_session: Option<DragSession>,
+    pending_size_sync_after_drag: bool,
     latest_snapshot: Option<MetricSnapshot>,
     latest_inventory: InventoryState,
     tray_state: TrayState,
@@ -238,6 +240,7 @@ impl HostController {
             autostart,
             compact_visible: true,
             dirty_while_hidden: false,
+            surface_dirty_while_hidden: false,
             system_is_light,
             effective_click_through,
             reveal_highlight: RevealHighlight::new(),
@@ -250,6 +253,7 @@ impl HostController {
             current_dpi: 96,
             is_fallback,
             drag_session: None,
+            pending_size_sync_after_drag: false,
             latest_snapshot,
             latest_inventory,
             tray_state,
@@ -438,6 +442,11 @@ impl HostController {
         self.fatal_error = Some(err);
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn has_fatal_error(&self) -> bool {
+        self.fatal_error.is_some()
+    }
+
     fn take_fatal_error(&mut self) -> Option<UiError> {
         self.fatal_error.take()
     }
@@ -466,11 +475,13 @@ impl HostController {
     }
 
     fn flush_dirty_scene_for_show(&mut self) -> bool {
-        if !self.dirty_while_hidden {
+        let surface_dirty = std::mem::take(&mut self.surface_dirty_while_hidden);
+        let logical_dirty = std::mem::take(&mut self.dirty_while_hidden);
+        if !surface_dirty && !logical_dirty {
             return false;
         }
-        self.dirty_while_hidden = false;
-        self.rebuild_scene()
+        let scene_changed = self.rebuild_scene();
+        surface_dirty || scene_changed
     }
 
     /// Updates the observed OS light-theme preference.
@@ -568,6 +579,7 @@ impl HostController {
     }
 
     fn handle_end_session(&mut self) {
+        self.shared.mark_closed();
         if !self.end_session_handled {
             self.end_session_handled = true;
             self.emit_event(UiEvent::ExitRequested);
@@ -645,15 +657,21 @@ impl HostController {
             }
             WakeupMessage::Reveal => {
                 self.shared.reveal_dirty.swap(false, Ordering::AcqRel);
-                if !self.compact_visible {
+                let surface_dirty = if !self.compact_visible {
                     self.compact_visible = true;
                     self.dirty_while_hidden = false;
-                }
+                    std::mem::take(&mut self.surface_dirty_while_hidden)
+                } else {
+                    false
+                };
                 let _ = self.reveal_highlight.start();
                 let redraw = if self.render_pause.is_paused() {
+                    if surface_dirty {
+                        self.surface_dirty_while_hidden = true;
+                    }
                     false
                 } else {
-                    self.rebuild_scene()
+                    self.rebuild_scene() || surface_dirty
                 };
                 WakeupAction {
                     redraw,
@@ -791,6 +809,15 @@ fn sync_placement_for_scene_size<B: HostBackend + ?Sized>(
     let expected_w = dip_to_px(width_dip, controller.current_dpi).max(1);
     let expected_h = dip_to_px(height_dip, controller.current_dpi).max(1);
 
+    if controller.is_dragging() {
+        if expected_w != controller.current_rect_px.width
+            || expected_h != controller.current_rect_px.height
+        {
+            controller.pending_size_sync_after_drag = true;
+        }
+        return Ok(());
+    }
+
     let monitors = backend.cached_monitors();
     if monitors.is_empty() {
         return backend.sync_window_size(width_dip, height_dip);
@@ -817,6 +844,9 @@ fn render_current_scene<B: HostBackend + ?Sized>(
     backend: &mut B,
     controller: &mut HostController,
 ) -> bool {
+    if controller.end_session_handled {
+        return false;
+    }
     let result = run_with_device_recovery(backend, controller, |backend, controller, _recovered| {
         sync_placement_for_scene_size(backend, controller)?;
         backend.render_frame(controller.scene())
@@ -836,6 +866,9 @@ fn apply_resolved_placement<B: HostBackend + ?Sized>(
     is_fallback: bool,
     force_redraw: bool,
 ) -> bool {
+    if controller.end_session_handled {
+        return false;
+    }
     let prev_rect = controller.current_rect_px;
     let prev_dpi = controller.current_dpi;
     controller.set_placement_state(rect_px, dpi, is_fallback);
@@ -848,9 +881,9 @@ fn apply_resolved_placement<B: HostBackend + ?Sized>(
     let result = run_with_device_recovery(backend, controller, |backend, controller, recovered| {
         backend.apply_window_placement(rect_px, dpi)?;
         if needs_redraw || recovered {
-            if !controller.compact_visible {
-                controller.dirty_while_hidden = true;
-            } else if !controller.is_render_paused() {
+            if !controller.compact_visible || controller.is_render_paused() {
+                controller.surface_dirty_while_hidden = true;
+            } else {
                 backend.render_frame(controller.scene())?;
             }
         }
@@ -955,6 +988,9 @@ pub fn dispatch_wakeup<B: HostBackend + ?Sized>(
     controller: &mut HostController,
     msg: WakeupMessage,
 ) -> bool {
+    if controller.end_session_handled {
+        return matches!(msg, WakeupMessage::Exit);
+    }
     let action = controller.handle_wakeup(msg);
     for notice in controller.drain_ready_notices() {
         backend.show_tray_balloon(&notice);
@@ -1058,13 +1094,33 @@ pub fn dispatch_moving<B: HostBackend + ?Sized>(
 /// Handles `WM_EXITSIZEMOVE` on the **Compact View** window: computes the inverse `DisplayAnchor`,
 /// overwrites `config.display_anchor` (even when dragging out of **Fallback Placement**), and emits
 /// **exactly one** `UiEvent::ConfigChanged` if the window actually moved.
+///
+/// Any snapshot-driven size change deferred during the active drag is applied cleanly here at the
+/// final dragged monitor/anchor.
 pub fn dispatch_exit_size_move<B: HostBackend + ?Sized>(
     backend: &mut B,
     controller: &mut HostController,
     final_rect_px: PixelRect,
 ) -> bool {
     let monitors = backend.cached_monitors();
-    controller.handle_exit_size_move(&monitors, final_rect_px)
+    let moved = controller.handle_exit_size_move(&monitors, final_rect_px);
+    if std::mem::take(&mut controller.pending_size_sync_after_drag) && !controller.end_session_handled
+    {
+        if controller.compact_visible && !controller.is_render_paused() {
+            let _ = render_current_scene(backend, controller);
+        } else {
+            let res =
+                run_with_device_recovery(backend, controller, |backend, controller, _recovered| {
+                    sync_placement_for_scene_size(backend, controller)?;
+                    controller.surface_dirty_while_hidden = true;
+                    Ok(())
+                });
+            if let Err(err) = res {
+                controller.set_fatal_error(err);
+            }
+        }
+    }
+    moved
 }
 
 /// Handles `WM_DPICHANGED` on the **Compact View** window.
@@ -1175,6 +1231,15 @@ pub fn dispatch_display_change<B: HostBackend + ?Sized>(
     )
 }
 
+/// Handles `WM_SETTINGCHANGE(SPI_SETWORKAREA)`: re-enumerates monitor work areas and
+/// re-resolves edge-anchored placement when the taskbar resizes, moves, or toggles auto-hide.
+pub fn dispatch_work_area_change<B: HostBackend + ?Sized>(
+    backend: &mut B,
+    controller: &mut HostController,
+) -> bool {
+    dispatch_display_change(backend, controller)
+}
+
 /// Handles a system tray left-click by toggling **Compact View** visibility.
 pub fn dispatch_tray_left_click<B: HostBackend + ?Sized>(
     backend: &mut B,
@@ -1252,6 +1317,7 @@ fn apply_pause_transition<B: HostBackend + ?Sized>(
     if controller.compact_visible {
         let _ = controller.rebuild_scene();
         controller.dirty_while_hidden = false;
+        controller.surface_dirty_while_hidden = false;
         render_current_scene(backend, controller)
     } else {
         controller.dirty_while_hidden = true;
@@ -1447,7 +1513,7 @@ mod win32 {
         dispatch_exit_size_move, dispatch_menu_command, dispatch_moving, dispatch_power_suspend,
         dispatch_reveal_highlight_tick, dispatch_session_lock, dispatch_setting_change,
         dispatch_taskbar_created, dispatch_tray_left_click, dispatch_tray_retry_tick,
-        dispatch_wakeup,
+        dispatch_wakeup, dispatch_work_area_change,
     };
     use crate::UiError;
     use crate::click_through::win32::Win32ClickThroughController;
@@ -1569,7 +1635,9 @@ mod win32 {
 
     struct LoopState<'a> {
         ctx: RefCell<LoopContext<'a>>,
+        host_hwnd: HWND,
         menu_open: Cell<bool>,
+        end_session_handled: Cell<bool>,
     }
 
     struct MenuOpenGuard<'a>(&'a Cell<bool>);
@@ -1590,8 +1658,30 @@ mod win32 {
         unsafe { PostQuitMessage(0) };
     }
 
+    fn dispatch_mut<F>(state: &LoopState<'_>, f: F)
+    where
+        F: FnOnce(&mut Win32HostBackend, &mut HostController) -> bool,
+    {
+        let should_quit = match state.ctx.try_borrow_mut() {
+            Ok(mut guard) => {
+                let LoopContext {
+                    backend,
+                    controller,
+                } = &mut *guard;
+                f(backend, controller)
+            }
+            Err(_) => false,
+        };
+        if should_quit {
+            signal_quit(state.menu_open.get());
+        }
+    }
+
     unsafe fn on_win32_window_event(ctx: *const (), event: Win32WindowEvent) -> Option<LRESULT> {
         let state = unsafe { &*(ctx as *const LoopState<'_>) };
+        if state.end_session_handled.get() {
+            return None;
+        }
         match event {
             Win32WindowEvent::Wakeup(msg) => {
                 let should_quit = match state.ctx.try_borrow_mut() {
@@ -1603,7 +1693,21 @@ mod win32 {
                         dispatch_wakeup(*backend, controller, msg)
                     }
                     Err(_) => {
-                        log::warn!("re-entrant wakeup {msg:?} skipped while host context is borrowed");
+                        if !state.end_session_handled.get() && !state.host_hwnd.0.is_null() {
+                            log::debug!(
+                                "re-entrant wakeup {msg:?} deferred via PostMessageW while host context is borrowed"
+                            );
+                            // SAFETY: Re-posting our custom wakeup message to our own UI thread
+                            // HWND guarantees the outer message loop drains it once the borrow ends.
+                            let _ = unsafe {
+                                PostMessageW(
+                                    state.host_hwnd,
+                                    wakeup_to_win32_msg(msg),
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                )
+                            };
+                        }
                         false
                     }
                 };
@@ -1613,9 +1717,10 @@ mod win32 {
                 None
             }
             Win32WindowEvent::CompactLeftClick { x_dip, y_dip } => {
-                if let Ok(mut guard) = state.ctx.try_borrow_mut() {
-                    let _ = guard.controller.handle_compact_click(x_dip, y_dip);
-                }
+                dispatch_mut(state, |_, controller| {
+                    let _ = controller.handle_compact_click(x_dip, y_dip);
+                    false
+                });
                 None
             }
             Win32WindowEvent::CompactHitTest { x_dip, y_dip } => {
@@ -1630,16 +1735,13 @@ mod win32 {
                 Some(LRESULT(code as isize))
             }
             Win32WindowEvent::EnterSizeMove { rect_px } => {
-                if let Ok(mut guard) = state.ctx.try_borrow_mut() {
-                    let LoopContext {
-                        backend,
-                        controller,
-                    } = &mut *guard;
+                dispatch_mut(state, |backend, controller| {
                     if let Some(windows) = backend.windows.as_mut() {
                         windows.sync_observed_rect(rect_px);
                     }
-                    dispatch_enter_size_move(*backend, controller, rect_px);
-                }
+                    dispatch_enter_size_move(backend, controller, rect_px);
+                    false
+                });
                 None
             }
             Win32WindowEvent::Moving {
@@ -1672,83 +1774,38 @@ mod win32 {
                 None
             }
             Win32WindowEvent::ExitSizeMove { rect_px } => {
-                if let Ok(mut guard) = state.ctx.try_borrow_mut() {
-                    let LoopContext {
-                        backend,
-                        controller,
-                    } = &mut *guard;
+                dispatch_mut(state, |backend, controller| {
                     if let Some(windows) = backend.windows.as_mut() {
                         windows.sync_observed_rect(rect_px);
                     }
-                    let _ = dispatch_exit_size_move(*backend, controller, rect_px);
-                }
+                    let _ = dispatch_exit_size_move(backend, controller, rect_px);
+                    controller.has_fatal_error()
+                });
                 None
             }
             Win32WindowEvent::DpiChanged {
                 new_dpi,
                 suggested_rect_px,
             } => {
-                let should_quit = match state.ctx.try_borrow_mut() {
-                    Ok(mut guard) => {
-                        let LoopContext {
-                            backend,
-                            controller,
-                        } = &mut *guard;
-                        dispatch_dpi_changed(*backend, controller, new_dpi, suggested_rect_px)
-                    }
-                    Err(_) => false,
-                };
-                if should_quit {
-                    signal_quit(state.menu_open.get());
-                }
+                dispatch_mut(state, |backend, controller| {
+                    dispatch_dpi_changed(backend, controller, new_dpi, suggested_rect_px)
+                });
                 None
             }
             Win32WindowEvent::DisplayChange => {
-                let should_quit = match state.ctx.try_borrow_mut() {
-                    Ok(mut guard) => {
-                        let LoopContext {
-                            backend,
-                            controller,
-                        } = &mut *guard;
-                        dispatch_display_change(*backend, controller)
-                    }
-                    Err(_) => false,
-                };
-                if should_quit {
-                    signal_quit(state.menu_open.get());
-                }
+                dispatch_mut(state, dispatch_display_change);
+                None
+            }
+            Win32WindowEvent::WorkAreaChange => {
+                dispatch_mut(state, dispatch_work_area_change);
                 None
             }
             Win32WindowEvent::SettingChange => {
-                let should_quit = match state.ctx.try_borrow_mut() {
-                    Ok(mut guard) => {
-                        let LoopContext {
-                            backend,
-                            controller,
-                        } = &mut *guard;
-                        dispatch_setting_change(*backend, controller)
-                    }
-                    Err(_) => false,
-                };
-                if should_quit {
-                    signal_quit(state.menu_open.get());
-                }
+                dispatch_mut(state, dispatch_setting_change);
                 None
             }
             Win32WindowEvent::TrayLeftClick => {
-                let should_quit = match state.ctx.try_borrow_mut() {
-                    Ok(mut guard) => {
-                        let LoopContext {
-                            backend,
-                            controller,
-                        } = &mut *guard;
-                        dispatch_tray_left_click(*backend, controller)
-                    }
-                    Err(_) => false,
-                };
-                if should_quit {
-                    signal_quit(state.menu_open.get());
-                }
+                dispatch_mut(state, dispatch_tray_left_click);
                 None
             }
             Win32WindowEvent::TrayContextMenu { screen_x, screen_y }
@@ -1756,162 +1813,92 @@ mod win32 {
                 if state.menu_open.get() {
                     return None;
                 }
-                state.menu_open.set(true);
-                let _guard = MenuOpenGuard(&state.menu_open);
 
-                // Materialize menu entries during a short borrow, then release the RefCell
-                // BEFORE entering Win32's nested modal loop (`TrackPopupMenuEx`) so background
-                // wakeups and `WM_ENDSESSION` still execute cleanly while the menu is open.
-                let menu_snapshot = match state.ctx.try_borrow() {
-                    Ok(guard) => {
-                        let host_hwnd = guard.backend.windows.as_ref().map(HostWindows::host_hwnd);
-                        host_hwnd.map(|hwnd| (hwnd, build_menu(&guard.controller.menu_state())))
-                    }
-                    Err(_) => None,
+                let chosen_command = {
+                    state.menu_open.set(true);
+                    let _guard = MenuOpenGuard(&state.menu_open);
+
+                    // Materialize menu entries during a short borrow, then release the RefCell
+                    // BEFORE entering Win32's nested modal loop (`TrackPopupMenuEx`) so background
+                    // wakeups and `WM_ENDSESSION` still execute cleanly while the menu is open.
+                    let menu_snapshot = match state.ctx.try_borrow() {
+                        Ok(guard) => {
+                            let host_hwnd =
+                                guard.backend.windows.as_ref().map(HostWindows::host_hwnd);
+                            host_hwnd.map(|hwnd| (hwnd, build_menu(&guard.controller.menu_state())))
+                        }
+                        Err(_) => None,
+                    };
+
+                    menu_snapshot.and_then(|(host_hwnd, entries)| {
+                        show_popup_menu(host_hwnd, screen_x, screen_y, &entries)
+                    })
                 };
 
-                if let Some((host_hwnd, entries)) = menu_snapshot
-                    && let Some(command) = show_popup_menu(host_hwnd, screen_x, screen_y, &entries)
+                if !state.end_session_handled.get()
+                    && let Some(command) = chosen_command
                 {
-                    let should_quit = match state.ctx.try_borrow_mut() {
-                        Ok(mut guard) => {
-                            let LoopContext {
-                                backend,
-                                controller,
-                            } = &mut *guard;
-                            dispatch_menu_command(*backend, controller, command)
-                        }
-                        Err(_) => false,
-                    };
-                    if should_quit {
-                        signal_quit(false);
-                    }
+                    dispatch_mut(state, |backend, controller| {
+                        dispatch_menu_command(backend, controller, command)
+                    });
                 }
                 None
             }
             Win32WindowEvent::TaskbarCreated => {
-                let should_quit = match state.ctx.try_borrow_mut() {
-                    Ok(mut guard) => {
-                        let LoopContext {
-                            backend,
-                            controller,
-                        } = &mut *guard;
-                        dispatch_taskbar_created(*backend, controller)
-                    }
-                    Err(_) => false,
-                };
-                if should_quit {
-                    signal_quit(state.menu_open.get());
-                }
+                dispatch_mut(state, dispatch_taskbar_created);
                 None
             }
             Win32WindowEvent::Timer { timer_id } => {
                 if timer_id == timer::TRAY_RETRY {
-                    let should_quit = match state.ctx.try_borrow_mut() {
-                        Ok(mut guard) => {
-                            let LoopContext {
-                                backend,
-                                controller,
-                            } = &mut *guard;
-                            dispatch_tray_retry_tick(*backend, controller)
-                        }
-                        Err(_) => false,
-                    };
-                    if should_quit {
-                        signal_quit(state.menu_open.get());
-                    }
+                    dispatch_mut(state, dispatch_tray_retry_tick);
                 } else if timer_id == timer::REVEAL_HIGHLIGHT {
-                    let should_quit = match state.ctx.try_borrow_mut() {
-                        Ok(mut guard) => {
-                            let LoopContext {
-                                backend,
-                                controller,
-                            } = &mut *guard;
-                            dispatch_reveal_highlight_tick(*backend, controller)
-                        }
-                        Err(_) => false,
-                    };
-                    if should_quit {
-                        signal_quit(state.menu_open.get());
-                    }
+                    dispatch_mut(state, dispatch_reveal_highlight_tick);
                 }
                 None
             }
             Win32WindowEvent::EndSession { ending } => {
-                let should_quit = match state.ctx.try_borrow_mut() {
-                    Ok(mut guard) => {
-                        let LoopContext {
-                            backend,
-                            controller,
-                        } = &mut *guard;
-                        let quit = dispatch_end_session(*backend, controller, ending);
-                        if quit {
-                            // Eagerly release tray and GPU resources in case Windows terminates
-                            // the process right after WM_ENDSESSION returns.
-                            backend.destroy_tray();
-                            backend.destroy_renderer();
-                        }
-                        quit
-                    }
-                    Err(_) => ending,
-                };
-                if should_quit {
-                    signal_quit(state.menu_open.get());
+                if !ending {
+                    return None;
                 }
+                state.end_session_handled.set(true);
+                if let Ok(mut guard) = state.ctx.try_borrow_mut() {
+                    let LoopContext {
+                        backend,
+                        controller,
+                    } = &mut *guard;
+                    if dispatch_end_session(*backend, controller, true) {
+                        // Eagerly release tray and GPU resources in case Windows terminates
+                        // the process right after WM_ENDSESSION returns.
+                        backend.destroy_tray();
+                        backend.destroy_renderer();
+                    }
+                }
+                signal_quit(state.menu_open.get());
                 None
             }
             Win32WindowEvent::SessionLockChanged { locked } => {
-                let should_quit = match state.ctx.try_borrow_mut() {
-                    Ok(mut guard) => {
-                        let LoopContext {
-                            backend,
-                            controller,
-                        } = &mut *guard;
-                        dispatch_session_lock(*backend, controller, locked)
-                    }
-                    Err(_) => false,
-                };
-                if should_quit {
-                    signal_quit(state.menu_open.get());
-                }
+                dispatch_mut(state, |backend, controller| {
+                    dispatch_session_lock(backend, controller, locked)
+                });
                 None
             }
             Win32WindowEvent::PowerSuspendChanged { suspended } => {
-                let should_quit = match state.ctx.try_borrow_mut() {
-                    Ok(mut guard) => {
-                        let LoopContext {
-                            backend,
-                            controller,
-                        } = &mut *guard;
-                        dispatch_power_suspend(*backend, controller, suspended)
-                    }
-                    Err(_) => false,
-                };
-                if should_quit {
-                    signal_quit(state.menu_open.get());
-                }
+                dispatch_mut(state, |backend, controller| {
+                    dispatch_power_suspend(backend, controller, suspended)
+                });
                 None
             }
             Win32WindowEvent::DisplayPowerChanged { off } => {
-                let should_quit = match state.ctx.try_borrow_mut() {
-                    Ok(mut guard) => {
-                        let LoopContext {
-                            backend,
-                            controller,
-                        } = &mut *guard;
-                        dispatch_display_power(*backend, controller, off)
-                    }
-                    Err(_) => false,
-                };
-                if should_quit {
-                    signal_quit(state.menu_open.get());
-                }
+                dispatch_mut(state, |backend, controller| {
+                    dispatch_display_power(backend, controller, off)
+                });
                 None
             }
             Win32WindowEvent::DeviceChange => {
-                if let Ok(mut guard) = state.ctx.try_borrow_mut() {
-                    dispatch_device_change(guard.controller);
-                }
+                dispatch_mut(state, |_, controller| {
+                    dispatch_device_change(controller);
+                    false
+                });
                 None
             }
         }
@@ -2165,9 +2152,12 @@ mod win32 {
         }
 
         fn run_event_loop(&mut self, controller: &mut HostController) {
-            let host_windows_ptr = match self.windows.as_ref() {
-                Some(w) => w as *const HostWindows,
-                None => return,
+            let Some((host_hwnd, compact_hwnd)) = self
+                .windows
+                .as_ref()
+                .map(|w| (w.host_hwnd(), w.compact_hwnd()))
+            else {
+                return;
             };
 
             let state = LoopState {
@@ -2175,7 +2165,9 @@ mod win32 {
                     backend: self,
                     controller,
                 }),
+                host_hwnd,
                 menu_open: Cell::new(false),
+                end_session_handled: Cell::new(false),
             };
             let trampoline = HostDispatchTrampoline {
                 on_event: on_win32_window_event,
@@ -2183,9 +2175,14 @@ mod win32 {
             };
 
             // SAFETY: `trampoline` and `state` live on this stack frame until `_guard` drops;
-            // `host_windows_ptr` remains valid for the entire loop (windows are destroyed after
-            // `run_event_loop` returns).
-            let _guard = unsafe { (&*host_windows_ptr).attach_dispatch_trampoline(&trampoline) };
+            // `host_hwnd` and `compact_hwnd` are `Copy` Win32 handles (no aliasing references).
+            let _guard = unsafe {
+                HostWindows::attach_dispatch_trampoline_for_hwnds(
+                    host_hwnd,
+                    compact_hwnd,
+                    &trampoline,
+                )
+            };
 
             let mut msg = MSG::default();
             loop {
