@@ -1,0 +1,233 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use contracts::{MetricSnapshot, MetricsSelection, RefreshInterval};
+
+use crate::ports::{
+    Clock, CommandReceiver, MetricsSamplerFactory, MetricsSampling, MpscCommandReceiver,
+    RecvOutcome, TryRecvOutcome, UiNotifier,
+};
+use crate::slot::OverwriteSlot;
+
+/// Bounded control-channel capacity for the metrics worker thread.
+pub const METRICS_COMMAND_CHANNEL_BOUND: usize = 32;
+
+const METRICS_INIT_FAILED_TITLE: &str = "实时监控初始化失败";
+
+/// Control commands dispatched to the metrics worker thread.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MetricsCommand {
+    Stop,
+}
+
+/// Waiting mode returned by [`MetricsWorkerState::next_wait`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitStrategy {
+    Timeout(Duration),
+    Forever,
+}
+
+/// Control flow signal returned after handling a [`MetricsCommand`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkerFlow {
+    Continue,
+    Stop,
+}
+
+/// Pure scheduling state machine for the metrics worker thread.
+pub struct MetricsWorkerState {
+    interval: RefreshInterval,
+    last_sample_at: Option<Instant>,
+    next_sample_at: Option<Instant>,
+}
+
+impl MetricsWorkerState {
+    /// Creates a new state machine scheduled to collect its first sample
+    /// immediately at `start_at`, then every `interval`.
+    pub fn new(interval: RefreshInterval, start_at: Instant) -> Self {
+        Self {
+            interval,
+            last_sample_at: None,
+            next_sample_at: Some(start_at),
+        }
+    }
+
+    pub fn last_sample_at(&self) -> Option<Instant> {
+        self.last_sample_at
+    }
+
+    pub fn next_wait(&self, now: Instant) -> WaitStrategy {
+        match self.next_sample_at {
+            Some(deadline) => WaitStrategy::Timeout(deadline.saturating_duration_since(now)),
+            None => WaitStrategy::Forever,
+        }
+    }
+
+    pub fn on_command(&mut self, cmd: MetricsCommand) -> WorkerFlow {
+        match cmd {
+            MetricsCommand::Stop => WorkerFlow::Stop,
+        }
+    }
+
+    pub fn on_timeout<S, U>(
+        &mut self,
+        now: Instant,
+        sampler: &mut S,
+        slot: &OverwriteSlot<Option<MetricSnapshot>>,
+        ui: &U,
+    ) where
+        S: MetricsSampling,
+        U: UiNotifier,
+    {
+        let snapshot = sampler.sample(now);
+        self.last_sample_at = Some(now);
+        self.next_sample_at = Some(now + self.interval.as_duration());
+        slot.publish(Some(snapshot), || ui.notify_snapshot());
+    }
+}
+
+/// Runs the `recv_timeout`-driven metrics sampling loop until stopped or
+/// disconnected.
+pub fn run_metrics_loop<R, S, U, C>(
+    rx: &R,
+    stop_flag: &AtomicBool,
+    initial_interval: RefreshInterval,
+    clock: &C,
+    sampler: &mut S,
+    slot: &OverwriteSlot<Option<MetricSnapshot>>,
+    ui: &U,
+) where
+    R: CommandReceiver<MetricsCommand>,
+    S: MetricsSampling,
+    U: UiNotifier,
+    C: Clock,
+{
+    let mut state = MetricsWorkerState::new(initial_interval, clock.now());
+
+    loop {
+        if stop_flag.load(Ordering::Acquire) {
+            break;
+        }
+
+        let now = clock.now();
+        match state.next_wait(now) {
+            WaitStrategy::Timeout(dur) if dur.is_zero() => match rx.try_recv() {
+                TryRecvOutcome::Message(cmd) => {
+                    if state.on_command(cmd) == WorkerFlow::Stop {
+                        break;
+                    }
+                }
+                TryRecvOutcome::Disconnected => break,
+                TryRecvOutcome::Empty => {
+                    state.on_timeout(now, sampler, slot, ui);
+                }
+            },
+            WaitStrategy::Timeout(dur) => match rx.recv_timeout(dur) {
+                RecvOutcome::Message(cmd) => {
+                    if state.on_command(cmd) == WorkerFlow::Stop {
+                        break;
+                    }
+                }
+                RecvOutcome::Timeout => {
+                    if stop_flag.load(Ordering::Acquire) {
+                        break;
+                    }
+                    state.on_timeout(clock.now(), sampler, slot, ui);
+                }
+                RecvOutcome::Disconnected => break,
+            },
+            WaitStrategy::Forever => match rx.recv() {
+                Some(cmd) => {
+                    if state.on_command(cmd) == WorkerFlow::Stop {
+                        break;
+                    }
+                }
+                None => break,
+            },
+        }
+    }
+}
+
+/// Owns the spawned metrics worker thread and its bounded control channel.
+pub struct MetricsWorkerHandle {
+    tx: Option<mpsc::SyncSender<MetricsCommand>>,
+    stop_flag: Arc<AtomicBool>,
+    join_handle: Option<JoinHandle<()>>,
+}
+
+impl MetricsWorkerHandle {
+    /// Spawns the metrics worker thread.
+    ///
+    /// If `factory.create(selection)` fails, the worker logs the error, shows a
+    /// single tray notice, leaves `slot` unchanged (`None`), and exits without
+    /// retrying.
+    pub fn spawn<F, U, C>(
+        factory: F,
+        selection: MetricsSelection,
+        interval: RefreshInterval,
+        clock: C,
+        slot: Arc<OverwriteSlot<Option<MetricSnapshot>>>,
+        ui: U,
+    ) -> Self
+    where
+        F: MetricsSamplerFactory,
+        U: UiNotifier,
+        C: Clock,
+    {
+        let (tx, rx) = mpsc::sync_channel(METRICS_COMMAND_CHANNEL_BOUND);
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let worker_stop_flag = Arc::clone(&stop_flag);
+
+        let join_handle = thread::Builder::new()
+            .name("metrics-worker".to_owned())
+            .spawn(move || match factory.create(selection) {
+                Ok(mut sampler) => {
+                    let receiver = MpscCommandReceiver(rx);
+                    run_metrics_loop(
+                        &receiver,
+                        &worker_stop_flag,
+                        interval,
+                        &clock,
+                        &mut sampler,
+                        &slot,
+                        &ui,
+                    );
+                }
+                Err(err) => {
+                    log::error!("metrics sampler initialization failed: {err}");
+                    ui.show_tray_notice(
+                        METRICS_INIT_FAILED_TITLE,
+                        "无法初始化系统指标采集通道，紧凑视图将暂不显示实时数据。",
+                    );
+                }
+            })
+            .expect("failed to spawn metrics-worker thread");
+
+        Self {
+            tx: Some(tx),
+            stop_flag,
+            join_handle: Some(join_handle),
+        }
+    }
+
+    /// Signals the worker to stop and joins its thread. Idempotent.
+    pub fn stop(&mut self) {
+        self.stop_flag.store(true, Ordering::Release);
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.try_send(MetricsCommand::Stop);
+            drop(tx);
+        }
+        if let Some(handle) = self.join_handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for MetricsWorkerHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}

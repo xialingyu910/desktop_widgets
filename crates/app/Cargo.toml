@@ -8,3 +8,17 @@ name = "desktop_widgets"
 path = "src/main.rs"
 
 [dependencies]
+config = { path = "../config" }
+contracts.workspace = true
+desktop_ui = { path = "../desktop_ui" }
+log = "0.4"
+metrics = { path = "../metrics" }
+
+[dev-dependencies]
+tempfile = "3"
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+] }

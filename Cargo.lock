@@ -5,6 +5,15 @@ version = 4
 [[package]]
 name = "app"
 version = "0.1.0"
+dependencies = [
+ "config",
+ "contracts",
+ "desktop_ui",
+ "log",
+ "metrics",
+ "tempfile",
+ "windows-sys",
+]
 
 [[package]]
 name = "bitflags"
