@@ -1521,8 +1521,8 @@ mod win32 {
     use crate::desktop_layer::win32::DesktopLayerController;
     use crate::menu_model::build_menu;
     use crate::placement::MonitorDescriptor;
-    use crate::renderer::{CompactScene, RenderError};
-    use crate::renderer::win32::DCompRenderer;
+    use crate::renderer::win32::{DCompRenderer, SharedGpuDevices};
+    use crate::renderer::{CompactScene, RenderError, SharedGpuStack};
     use crate::theme::query_system_apps_use_light_theme;
     use crate::tray::win32::{Win32Tray, show_popup_menu};
     use crate::tray::{TRAY_ICON_ID, TrayNotice};
@@ -1905,27 +1905,30 @@ mod win32 {
     }
 
     pub(crate) struct Win32HostBackend {
-        _com: ComGuard,
-        windows: Option<HostWindows>,
-        desktop_layer: Option<DesktopLayerController>,
-        click_through: Option<Win32ClickThroughController>,
-        renderer: Option<DCompRenderer>,
+        // Drop order is significant:
+        // 1. Tray and GPU stack (per-window renderers before shared devices) drop before windows.
+        // 2. `_com` drops last so COM remains initialized while all D3D/DXGI/D2D/DComp objects drop.
         tray: Option<Win32Tray>,
+        gpu: SharedGpuStack<SharedGpuDevices, DCompRenderer>,
+        click_through: Option<Win32ClickThroughController>,
+        desktop_layer: Option<DesktopLayerController>,
+        windows: Option<HostWindows>,
         monitors: Vec<MonitorDescriptor>,
         poster: Arc<Win32WakeupPoster>,
+        _com: ComGuard,
     }
 
     impl Win32HostBackend {
         pub(crate) fn new() -> Self {
             Self {
-                _com: ComGuard::init_sta(),
-                windows: None,
-                desktop_layer: None,
-                click_through: None,
-                renderer: None,
                 tray: None,
+                gpu: SharedGpuStack::new(),
+                click_through: None,
+                desktop_layer: None,
+                windows: None,
                 monitors: Vec::new(),
                 poster: Arc::new(Win32WakeupPoster::new()),
+                _com: ComGuard::init_sta(),
             }
         }
     }
@@ -1974,32 +1977,44 @@ mod win32 {
                     )
                 })?;
 
-            let renderer = DCompRenderer::new(
-                compact_hwnd,
-                window.placement.width.max(1) as u32,
-                window.placement.height.max(1) as u32,
-                window.dpi,
-            )?;
-            self.renderer = Some(renderer);
-            Ok(())
+            self.gpu.init(SharedGpuDevices::new, |devices| {
+                DCompRenderer::new(
+                    devices,
+                    compact_hwnd,
+                    window.placement.width.max(1) as u32,
+                    window.placement.height.max(1) as u32,
+                    window.dpi,
+                )
+            })
         }
 
         fn recreate_renderer(&mut self) -> Result<(), UiError> {
-            // Drop the previous DCompRenderer FIRST so its IDCompositionTarget detaches cleanly
-            // from `compact_hwnd` before creating a fresh target and D3D11/D2D1/DXGI stack.
-            self.renderer = None;
-            let windows = self.windows.as_ref().ok_or_else(|| {
-                UiError::RendererInitFailed("compact window missing during renderer recreate".into())
-            })?;
+            // Drop per-window renderer(s) FIRST, commit DComp detach, then drop SharedGpuDevices
+            // before rebuilding SharedGpuDevices (hardware -> WARP fallback) and per-window
+            // renderer(s).
+            let Some(windows) = self.windows.as_ref() else {
+                self.gpu.destroy(SharedGpuDevices::commit_dcomp_best_effort);
+                return Err(UiError::RendererInitFailed(
+                    "compact window missing during renderer recreate".into(),
+                ));
+            };
+            let compact_hwnd = windows.compact_hwnd();
             let placement = windows.placement();
-            let renderer = DCompRenderer::new(
-                windows.compact_hwnd(),
-                placement.width.max(1) as u32,
-                placement.height.max(1) as u32,
-                windows.dpi(),
-            )?;
-            self.renderer = Some(renderer);
-            Ok(())
+            let dpi = windows.dpi();
+
+            self.gpu.recreate(
+                SharedGpuDevices::commit_dcomp_best_effort,
+                SharedGpuDevices::new,
+                |devices| {
+                    DCompRenderer::new(
+                        devices,
+                        compact_hwnd,
+                        placement.width.max(1) as u32,
+                        placement.height.max(1) as u32,
+                        dpi,
+                    )
+                },
+            )
         }
 
         fn init_tray(&mut self) -> Result<(), UiError> {
@@ -2089,7 +2104,7 @@ mod win32 {
                 return Ok(());
             };
             let (width_px, height_px, dpi) = windows.resize_compact(width_dip, height_dip);
-            if let Some(renderer) = self.renderer.as_mut() {
+            if let Some(renderer) = self.gpu.windows_mut() {
                 renderer.resize(width_px, height_px, dpi)?;
             }
             Ok(())
@@ -2113,19 +2128,19 @@ mod win32 {
                 return Ok(());
             };
             let (width_px, height_px, effective_dpi) = windows.apply_placement(rect, dpi);
-            if let Some(renderer) = self.renderer.as_mut() {
+            if let Some(renderer) = self.gpu.windows_mut() {
                 renderer.resize(width_px, height_px, effective_dpi)?;
             }
             Ok(())
         }
 
         fn render_frame(&mut self, scene: &CompactScene) -> Result<(), RenderError> {
-            let renderer = self.renderer.as_mut().ok_or_else(|| {
+            let (devices, renderer) = self.gpu.parts_mut().ok_or_else(|| {
                 RenderError::Fatal(UiError::RendererInitFailed(
                     "renderer unavailable during render_frame".into(),
                 ))
             })?;
-            renderer.render(scene)
+            renderer.render(devices, scene)
         }
 
         fn show_compact_no_activate(&mut self) {
@@ -2211,7 +2226,7 @@ mod win32 {
         }
 
         fn destroy_renderer(&mut self) {
-            self.renderer = None;
+            self.gpu.destroy(SharedGpuDevices::commit_dcomp_best_effort);
         }
 
         fn destroy_desktop_layer(&mut self) {

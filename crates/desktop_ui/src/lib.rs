@@ -79,7 +79,8 @@ pub mod test_support {
         resize_preserving_anchor, resolve_placement, snap_drag_rect,
     };
     pub use crate::renderer::{
-        CompactScene, RenderError, RendererBackendKind, select_d3d_device_with_fallback,
+        CompactScene, RenderError, RendererBackendKind, SharedGpuStack,
+        select_d3d_device_with_fallback,
     };
     pub use crate::theme::{ResolvedTheme, Rgba, ThemePalette, resolve_theme};
     pub use crate::tray::{
