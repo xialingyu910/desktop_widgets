@@ -148,10 +148,11 @@ use contracts::{
 };
 use desktop_ui::test_support::{
     CompactScene, HostBackend, HostController, MenuCommand, MonitorDescriptor, PixelRect,
-    RenderError, ResolvedTheme, WakeupMessage, WakeupPoster, WindowInfo,
-    dispatch_device_change, dispatch_display_change, dispatch_display_power, dispatch_dpi_changed,
-    dispatch_menu_command, dispatch_power_suspend, dispatch_reveal_highlight_tick,
-    dispatch_session_lock, dispatch_setting_change, dispatch_wakeup, run_host_with_backend,
+    RenderError, RendererBackendKind, ResolvedTheme, SharedGpuStack, WakeupMessage, WakeupPoster,
+    WindowInfo, dispatch_device_change, dispatch_display_change, dispatch_display_power,
+    dispatch_dpi_changed, dispatch_menu_command, dispatch_power_suspend,
+    dispatch_reveal_highlight_tick, dispatch_session_lock, dispatch_setting_change,
+    dispatch_wakeup, run_host_with_backend, select_d3d_device_with_fallback,
 };
 use desktop_ui::{StateReadSlot, UiError};
 
@@ -996,4 +997,530 @@ fn non_device_lost_fatal_render_error_exits_without_retrying_recreate() {
     assert!(log.destroyed_renderer.load(Ordering::SeqCst));
     assert!(log.destroyed_desktop_layer.load(Ordering::SeqCst));
     assert!(log.destroyed_windows.load(Ordering::SeqCst));
+}
+
+// ---------------------------------------------------------------------------
+// Slice 4 (#52): Shared GPU device stack ownership, drop order, and recovery
+// ---------------------------------------------------------------------------
+
+struct TrackedSharedDevices {
+    generation: usize,
+    backend_kind: RendererBackendKind,
+    events: Arc<Mutex<Vec<String>>>,
+}
+
+impl Drop for TrackedSharedDevices {
+    fn drop(&mut self) {
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("drop_shared:{}", self.generation));
+    }
+}
+
+struct TrackedWindowRenderer {
+    generation: usize,
+    events: Arc<Mutex<Vec<String>>>,
+}
+
+impl Drop for TrackedWindowRenderer {
+    fn drop(&mut self) {
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("drop_window:{}", self.generation));
+    }
+}
+
+#[test]
+fn shared_gpu_stack_creates_shared_before_window_and_drops_window_before_shared() {
+    let events = Arc::new(Mutex::new(Vec::<String>::new()));
+    let mut stack: SharedGpuStack<TrackedSharedDevices, TrackedWindowRenderer> =
+        SharedGpuStack::new();
+    assert!(!stack.is_initialized());
+    assert!(stack.shared().is_none());
+    assert!(stack.parts_mut().is_none());
+
+    let ev_shared = Arc::clone(&events);
+    let ev_window = Arc::clone(&events);
+    stack
+        .init(
+            move || {
+                let (generation, kind) = select_d3d_device_with_fallback(|kind| match kind {
+                    RendererBackendKind::Hardware => Err("hw unavailable"),
+                    RendererBackendKind::Warp => Ok(1usize),
+                })?;
+                ev_shared
+                    .lock()
+                    .unwrap()
+                    .push(format!("create_shared:{generation}:{kind:?}"));
+                Ok(TrackedSharedDevices {
+                    generation,
+                    backend_kind: kind,
+                    events: Arc::clone(&ev_shared),
+                })
+            },
+            move |shared| {
+                ev_window
+                    .lock()
+                    .unwrap()
+                    .push(format!("create_window:{}", shared.generation));
+                Ok(TrackedWindowRenderer {
+                    generation: shared.generation,
+                    events: Arc::clone(&ev_window),
+                })
+            },
+        )
+        .expect("init with WARP fallback should succeed");
+
+    assert!(stack.is_initialized());
+    assert_eq!(stack.shared().unwrap().backend_kind, RendererBackendKind::Warp);
+    let (shared, window) = stack.parts_mut().expect("parts_mut should be Some");
+    assert_eq!(shared.generation, 1);
+    assert_eq!(window.generation, 1);
+
+    let ev_flush = Arc::clone(&events);
+    stack.destroy(move |shared| {
+        ev_flush
+            .lock()
+            .unwrap()
+            .push(format!("flush_shared:{}", shared.generation));
+    });
+    assert!(!stack.is_initialized());
+
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![
+            "create_shared:1:Warp",
+            "create_window:1",
+            "drop_window:1",
+            "flush_shared:1",
+            "drop_shared:1",
+        ]
+    );
+}
+
+#[test]
+fn shared_gpu_stack_implicit_drop_also_drops_window_before_shared() {
+    let events = Arc::new(Mutex::new(Vec::<String>::new()));
+    {
+        let mut stack: SharedGpuStack<TrackedSharedDevices, TrackedWindowRenderer> =
+            SharedGpuStack::new();
+        let ev_s = Arc::clone(&events);
+        let ev_w = Arc::clone(&events);
+        stack
+            .init(
+                move || {
+                    ev_s.lock().unwrap().push("create_shared:1".into());
+                    Ok(TrackedSharedDevices {
+                        generation: 1,
+                        backend_kind: RendererBackendKind::Hardware,
+                        events: Arc::clone(&ev_s),
+                    })
+                },
+                move |shared| {
+                    ev_w.lock()
+                        .unwrap()
+                        .push(format!("create_window:{}", shared.generation));
+                    Ok(TrackedWindowRenderer {
+                        generation: shared.generation,
+                        events: Arc::clone(&ev_w),
+                    })
+                },
+            )
+            .unwrap();
+    }
+
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![
+            "create_shared:1",
+            "create_window:1",
+            "drop_window:1",
+            "drop_shared:1",
+        ]
+    );
+}
+
+#[test]
+fn shared_gpu_stack_rolls_back_shared_devices_if_window_init_fails() {
+    let events = Arc::new(Mutex::new(Vec::<String>::new()));
+    let mut stack: SharedGpuStack<TrackedSharedDevices, TrackedWindowRenderer> =
+        SharedGpuStack::new();
+
+    let ev_s = Arc::clone(&events);
+    let err = stack
+        .init(
+            move || {
+                ev_s.lock().unwrap().push("create_shared:1".into());
+                Ok(TrackedSharedDevices {
+                    generation: 1,
+                    backend_kind: RendererBackendKind::Hardware,
+                    events: Arc::clone(&ev_s),
+                })
+            },
+            |_shared| Err(UiError::RendererInitFailed("swap chain failed".into())),
+        )
+        .expect_err("window init failure must propagate");
+
+    assert!(matches!(err, UiError::RendererInitFailed(ref s) if s.contains("swap chain failed")));
+    assert!(
+        !stack.is_initialized(),
+        "failed window init must not retain orphaned shared devices"
+    );
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec!["create_shared:1", "drop_shared:1"]
+    );
+}
+
+#[test]
+fn shared_gpu_stack_recreate_tears_down_old_stack_then_rebuilds_shared_before_window() {
+    let events = Arc::new(Mutex::new(Vec::<String>::new()));
+    let mut stack: SharedGpuStack<TrackedSharedDevices, TrackedWindowRenderer> =
+        SharedGpuStack::new();
+
+    let make_shared = |generation: usize, events: Arc<Mutex<Vec<String>>>| {
+        move || {
+            events
+                .lock()
+                .unwrap()
+                .push(format!("create_shared:{generation}"));
+            Ok(TrackedSharedDevices {
+                generation,
+                backend_kind: RendererBackendKind::Hardware,
+                events: Arc::clone(&events),
+            })
+        }
+    };
+    let make_window = |events: Arc<Mutex<Vec<String>>>| {
+        move |shared: &TrackedSharedDevices| {
+            events
+                .lock()
+                .unwrap()
+                .push(format!("create_window:{}", shared.generation));
+            Ok(TrackedWindowRenderer {
+                generation: shared.generation,
+                events: Arc::clone(&events),
+            })
+        }
+    };
+
+    stack
+        .init(make_shared(1, Arc::clone(&events)), make_window(Arc::clone(&events)))
+        .unwrap();
+
+    // Recreate generation 1 -> generation 2: old window must drop, flush runs, old shared drops,
+    // then new shared creates, then new window creates.
+    let ev_flush = Arc::clone(&events);
+    stack
+        .recreate(
+            move |shared| {
+                ev_flush
+                    .lock()
+                    .unwrap()
+                    .push(format!("flush_shared:{}", shared.generation));
+            },
+            make_shared(2, Arc::clone(&events)),
+            make_window(Arc::clone(&events)),
+        )
+        .unwrap();
+
+    assert_eq!(stack.shared().unwrap().generation, 2);
+
+    // Failed recreate on shared device creation (both Hardware & WARP fail) leaves stack empty
+    // and preserves RendererInitFailed semantics.
+    let ev_flush2 = Arc::clone(&events);
+    let err = stack
+        .recreate(
+            move |shared| {
+                ev_flush2
+                    .lock()
+                    .unwrap()
+                    .push(format!("flush_shared:{}", shared.generation));
+            },
+            || {
+                select_d3d_device_with_fallback::<TrackedSharedDevices, _, _>(|kind| match kind {
+                    RendererBackendKind::Hardware => Err("hw lost"),
+                    RendererBackendKind::Warp => Err("warp lost"),
+                })
+                .map(|(d, _)| d)
+            },
+            make_window(Arc::clone(&events)),
+        )
+        .expect_err("both hardware and WARP failing must return RendererInitFailed");
+
+    assert!(
+        matches!(err, UiError::RendererInitFailed(ref msg) if msg.contains("hw lost") && msg.contains("warp lost"))
+    );
+    assert!(!stack.is_initialized());
+
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![
+            "create_shared:1",
+            "create_window:1",
+            "drop_window:1",
+            "flush_shared:1",
+            "drop_shared:1",
+            "create_shared:2",
+            "create_window:2",
+            "drop_window:2",
+            "flush_shared:2",
+            "drop_shared:2",
+        ]
+    );
+}
+
+#[test]
+fn host_recovery_with_shared_gpu_stack_rebuilds_shared_before_window_and_exhausts_at_three() {
+    struct SharedStackBackend {
+        rx: mpsc::Receiver<ScriptStep>,
+        poster: Arc<TestPoster>,
+        gpu: SharedGpuStack<TrackedSharedDevices, TrackedWindowRenderer>,
+        next_gen: usize,
+        shared_failures: Arc<Mutex<VecDeque<Result<(), UiError>>>>,
+        render_failures: Arc<Mutex<VecDeque<Result<(), RenderError>>>>,
+        events: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl HostBackend for SharedStackBackend {
+        fn init_windows(&mut self, _config: &AppConfig) -> Result<WindowInfo, UiError> {
+            Ok(WindowInfo {
+                placement: PixelRect {
+                    x: 1616,
+                    y: 16,
+                    width: 288,
+                    height: 160,
+                },
+                dpi: 96,
+            })
+        }
+
+        fn init_renderer(&mut self, _window: &WindowInfo) -> Result<(), UiError> {
+            let gen_id = self.next_gen;
+            self.next_gen += 1;
+            let events_s = Arc::clone(&self.events);
+            let events_w = Arc::clone(&self.events);
+            self.gpu.init(
+                move || {
+                    events_s
+                        .lock()
+                        .unwrap()
+                        .push(format!("create_shared:{gen_id}"));
+                    Ok(TrackedSharedDevices {
+                        generation: gen_id,
+                        backend_kind: RendererBackendKind::Hardware,
+                        events: Arc::clone(&events_s),
+                    })
+                },
+                move |shared| {
+                    events_w
+                        .lock()
+                        .unwrap()
+                        .push(format!("create_window:{}", shared.generation));
+                    Ok(TrackedWindowRenderer {
+                        generation: shared.generation,
+                        events: Arc::clone(&events_w),
+                    })
+                },
+            )
+        }
+
+        fn recreate_renderer(&mut self) -> Result<(), UiError> {
+            let gen_id = self.next_gen;
+            self.next_gen += 1;
+            let next_shared_outcome = self.shared_failures.lock().unwrap().pop_front();
+            let events_f = Arc::clone(&self.events);
+            let events_s = Arc::clone(&self.events);
+            let events_w = Arc::clone(&self.events);
+            self.gpu.recreate(
+                move |shared| {
+                    events_f
+                        .lock()
+                        .unwrap()
+                        .push(format!("flush_shared:{}", shared.generation));
+                },
+                move || {
+                    if let Some(Err(err)) = next_shared_outcome {
+                        events_s
+                            .lock()
+                            .unwrap()
+                            .push(format!("create_shared_failed:{gen_id}"));
+                        return Err(err);
+                    }
+                    events_s
+                        .lock()
+                        .unwrap()
+                        .push(format!("create_shared:{gen_id}"));
+                    Ok(TrackedSharedDevices {
+                        generation: gen_id,
+                        backend_kind: RendererBackendKind::Hardware,
+                        events: Arc::clone(&events_s),
+                    })
+                },
+                move |shared| {
+                    events_w
+                        .lock()
+                        .unwrap()
+                        .push(format!("create_window:{}", shared.generation));
+                    Ok(TrackedWindowRenderer {
+                        generation: shared.generation,
+                        events: Arc::clone(&events_w),
+                    })
+                },
+            )
+        }
+
+        fn render_frame(&mut self, _scene: &CompactScene) -> Result<(), RenderError> {
+            let (shared, window) = self.gpu.parts_mut().ok_or_else(|| {
+                RenderError::Fatal(UiError::RendererInitFailed("gpu stack missing".into()))
+            })?;
+            assert_eq!(shared.generation, window.generation);
+            if let Some(outcome) = self.render_failures.lock().unwrap().pop_front() {
+                return outcome;
+            }
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("render:{}", shared.generation));
+            Ok(())
+        }
+
+        fn show_compact_no_activate(&mut self) {}
+        fn system_is_light_theme(&self) -> bool {
+            false
+        }
+        fn wakeup_poster(&self) -> Arc<dyn WakeupPoster> {
+            self.poster.clone()
+        }
+        fn run_event_loop(&mut self, controller: &mut HostController) {
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while std::time::Instant::now() < deadline {
+                match self.rx.recv_timeout(Duration::from_millis(50)) {
+                    Ok(ScriptStep::Wakeup(msg)) => {
+                        if dispatch_wakeup(self, controller, msg) {
+                            break;
+                        }
+                    }
+                    Ok(ScriptStep::Barrier(done)) => {
+                        let _ = done.send(());
+                    }
+                    Ok(_) => {}
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        }
+        fn destroy_renderer(&mut self) {
+            let events_f = Arc::clone(&self.events);
+            self.gpu.destroy(move |shared| {
+                events_f
+                    .lock()
+                    .unwrap()
+                    .push(format!("flush_shared:{}", shared.generation));
+            });
+        }
+        fn destroy_windows(&mut self) {}
+    }
+
+    let (tx, rx) = mpsc::channel();
+    let poster = Arc::new(TestPoster {
+        tx: Mutex::new(tx.clone()),
+    });
+    let shared_failures = Arc::new(Mutex::new(VecDeque::new()));
+    let render_failures = Arc::new(Mutex::new(VecDeque::new()));
+    let events = Arc::new(Mutex::new(Vec::new()));
+
+    let backend = SharedStackBackend {
+        rx,
+        poster,
+        gpu: SharedGpuStack::new(),
+        next_gen: 1,
+        shared_failures: Arc::clone(&shared_failures),
+        render_failures: Arc::clone(&render_failures),
+        events: Arc::clone(&events),
+    };
+
+    let snap_slot = TestSlot::new(None);
+    let inv_slot = TestSlot::new(InventoryState::Loading);
+    let snap_bg = Arc::clone(&snap_slot);
+    let sf_bg = Arc::clone(&shared_failures);
+    let rf_bg = Arc::clone(&render_failures);
+
+    let mut worker: Option<thread::JoinHandle<()>> = None;
+    let err = run_host_with_backend(
+        backend,
+        AppConfig::default(),
+        AutostartStatus::Disabled,
+        Arc::clone(&snap_slot) as Arc<dyn StateReadSlot<Option<MetricSnapshot>>>,
+        inv_slot,
+        |handle| {
+            let h = handle.clone();
+            worker = Some(thread::spawn(move || {
+                // Burst 1: DeviceLost -> 1 shared rebuild failure -> 2nd succeeds & renders gen 3.
+                rf_bg
+                    .lock()
+                    .unwrap()
+                    .push_back(Err(RenderError::DeviceLost(
+                        "D2DERR_RECREATE_TARGET".into(),
+                    )));
+                sf_bg
+                    .lock()
+                    .unwrap()
+                    .push_back(Err(UiError::RendererInitFailed("transient".into())));
+                sf_bg.lock().unwrap().push_back(Ok(()));
+                snap_bg.set(Some(snapshot_with_cpu(40.0)));
+                h.notify_snapshot();
+                sync_barrier(&tx);
+
+                // Burst 2: DeviceLost -> 3 consecutive shared rebuild failures -> DeviceLostExhausted.
+                rf_bg
+                    .lock()
+                    .unwrap()
+                    .push_back(Err(RenderError::DeviceLost(
+                        "DXGI_ERROR_DEVICE_REMOVED".into(),
+                    )));
+                {
+                    let mut sf = sf_bg.lock().unwrap();
+                    sf.push_back(Err(UiError::RendererInitFailed("fail 1".into())));
+                    sf.push_back(Err(UiError::RendererInitFailed("fail 2".into())));
+                    sf.push_back(Err(UiError::RendererInitFailed("fail 3".into())));
+                }
+                snap_bg.set(Some(snapshot_with_cpu(80.0)));
+                h.notify_snapshot();
+            }));
+        },
+        |_| {},
+    )
+    .expect_err("3 consecutive shared rebuild failures must return DeviceLostExhausted");
+
+    if let Some(w) = worker {
+        w.join().unwrap();
+    }
+
+    assert!(matches!(err, UiError::DeviceLostExhausted));
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![
+            "create_shared:1",
+            "create_window:1",
+            "render:1",
+            // Burst 1: old gen 1 tears down cleanly before attempting gen 2 (fails) and gen 3 (succeeds).
+            "drop_window:1",
+            "flush_shared:1",
+            "drop_shared:1",
+            "create_shared_failed:2",
+            "create_shared:3",
+            "create_window:3",
+            "render:3",
+            // Burst 2: old gen 3 tears down cleanly before 3 consecutive shared rebuild failures.
+            "drop_window:3",
+            "flush_shared:3",
+            "drop_shared:3",
+            "create_shared_failed:4",
+            "create_shared_failed:5",
+            "create_shared_failed:6",
+        ]
+    );
 }

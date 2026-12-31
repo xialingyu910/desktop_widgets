@@ -232,12 +232,24 @@ pub(crate) mod win32 {
         }
     }
 
-    /// Test-only probe harness wrapping the real `DCompRenderer` so `tests/click_through_probe.rs`
-    /// can verify DComp rendering and runtime **Click-Through** toggling without editing `renderer.rs`.
+    /// Test-only probe harness wrapping the real `SharedGpuDevices` + `DCompRenderer` so
+    /// `tests/click_through_probe.rs` can verify DComp rendering and runtime **Click-Through**
+    /// toggling.
     #[cfg(feature = "test-support")]
     pub struct DCompClickThroughProbe {
-        renderer: crate::renderer::win32::DCompRenderer,
+        gpu: crate::renderer::SharedGpuStack<
+            crate::renderer::win32::SharedGpuDevices,
+            crate::renderer::win32::DCompRenderer,
+        >,
         controller: Win32ClickThroughController,
+    }
+
+    #[cfg(feature = "test-support")]
+    impl Drop for DCompClickThroughProbe {
+        fn drop(&mut self) {
+            self.gpu
+                .destroy(crate::renderer::win32::SharedGpuDevices::commit_dcomp_best_effort);
+        }
     }
 
     #[cfg(feature = "test-support")]
@@ -248,17 +260,20 @@ pub(crate) mod win32 {
             height_px: u32,
             dpi: u32,
         ) -> Result<Self, UiError> {
-            let renderer = crate::renderer::win32::DCompRenderer::new(hwnd, width_px, height_px, dpi)?;
+            let mut gpu = crate::renderer::SharedGpuStack::new();
+            gpu.init(crate::renderer::win32::SharedGpuDevices::new, |devices| {
+                crate::renderer::win32::DCompRenderer::new(devices, hwnd, width_px, height_px, dpi)
+            })?;
             let controller = Win32ClickThroughController::for_hwnd(hwnd);
-            Ok(Self {
-                renderer,
-                controller,
-            })
+            Ok(Self { gpu, controller })
         }
 
         pub fn render(&mut self, scene: &crate::renderer::CompactScene) -> Result<(), UiError> {
-            self.renderer
-                .render(scene)
+            let (devices, renderer) = self.gpu.parts_mut().ok_or_else(|| {
+                UiError::RendererInitFailed("probe renderer unavailable".into())
+            })?;
+            renderer
+                .render(devices, scene)
                 .map_err(crate::renderer::RenderError::into_ui_error)
         }
 
@@ -275,7 +290,10 @@ pub(crate) mod win32 {
         }
 
         pub fn backend_kind(&self) -> crate::renderer::RendererBackendKind {
-            self.renderer.backend_kind()
+            self.gpu
+                .shared()
+                .expect("probe SharedGpuDevices initialized")
+                .backend_kind()
         }
     }
 }

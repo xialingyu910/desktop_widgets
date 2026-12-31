@@ -112,6 +112,102 @@ where
     }
 }
 
+struct SharedGpuPair<D, W> {
+    // Field drop order is critical (ADR-0002): per-window renderers MUST drop before the
+    // host-owned shared GPU devices so all per-window D2D/DXGI/DComp resources detach first.
+    windows: W,
+    shared: D,
+}
+
+/// Host-owned pairing of the shared GPU device stack (`D`) and per-window renderers (`W`).
+///
+/// Enforces ADR-0002 invariants by construction:
+/// - Per-window renderers cannot exist without live shared GPU devices.
+/// - Per-window renderers always drop before `before_drop_shared` runs and before `D` drops
+///   (including on implicit `Drop`).
+/// - On init/recreate, `D` is constructed first; if creating `W` fails, `D` is dropped
+///   immediately so partial GPU state is never retained.
+pub struct SharedGpuStack<D, W> {
+    pair: Option<SharedGpuPair<D, W>>,
+}
+
+impl<D, W> Default for SharedGpuStack<D, W> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<D, W> SharedGpuStack<D, W> {
+    pub const fn new() -> Self {
+        Self { pair: None }
+    }
+
+    #[cfg_attr(not(feature = "test-support"), allow(dead_code))]
+    pub const fn is_initialized(&self) -> bool {
+        self.pair.is_some()
+    }
+
+    #[cfg_attr(not(feature = "test-support"), allow(dead_code))]
+    pub fn shared(&self) -> Option<&D> {
+        self.pair.as_ref().map(|p| &p.shared)
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn windows_mut(&mut self) -> Option<&mut W> {
+        self.pair.as_mut().map(|p| &mut p.windows)
+    }
+
+    pub fn parts_mut(&mut self) -> Option<(&D, &mut W)> {
+        self.pair.as_mut().map(|p| (&p.shared, &mut p.windows))
+    }
+
+    /// Initializes shared GPU devices first, then per-window renderer(s) borrowing `&D`.
+    ///
+    /// If `create_windows` fails, the newly created `D` is dropped immediately and the stack
+    /// remains empty.
+    pub fn init<FD, FW>(&mut self, create_shared: FD, create_windows: FW) -> Result<(), UiError>
+    where
+        FD: FnOnce() -> Result<D, UiError>,
+        FW: FnOnce(&D) -> Result<W, UiError>,
+    {
+        self.pair = None;
+        let shared = create_shared()?;
+        let windows = create_windows(&shared)?;
+        self.pair = Some(SharedGpuPair { windows, shared });
+        Ok(())
+    }
+
+    /// Drops per-window renderers first, runs `before_drop_shared(&D)` (e.g., `DComp::Commit`)
+    /// while `D` is still alive, and then drops `D`.
+    pub fn destroy<FF>(&mut self, before_drop_shared: FF)
+    where
+        FF: FnOnce(&D),
+    {
+        if let Some(SharedGpuPair { windows, shared }) = self.pair.take() {
+            drop(windows);
+            before_drop_shared(&shared);
+            drop(shared);
+        }
+    }
+
+    /// Tears down the existing stack in safe drop order and rebuilds shared devices before
+    /// per-window renderers.
+    pub fn recreate<FF, FD, FW>(
+        &mut self,
+        before_drop_shared: FF,
+        create_shared: FD,
+        create_windows: FW,
+    ) -> Result<(), UiError>
+    where
+        FF: FnOnce(&D),
+        FD: FnOnce() -> Result<D, UiError>,
+        FW: FnOnce(&D) -> Result<W, UiError>,
+    {
+        self.destroy(before_drop_shared);
+        self.init(create_shared, create_windows)
+    }
+}
+
 #[cfg(windows)]
 pub(crate) mod win32 {
     use std::f32::consts::TAU;
@@ -169,34 +265,65 @@ pub(crate) mod win32 {
     };
     use crate::theme::{Rgba, ThemePalette};
 
-    const UI_FONT_FAMILY: PCWSTR = w!("Segoe UI Variable");
-    const MONO_FONT_FAMILY: PCWSTR = w!("Cascadia Mono");
-    const LOCALE_EMPTY: PCWSTR = w!("");
+    pub(crate) const UI_FONT_FAMILY: PCWSTR = w!("Segoe UI Variable");
+    pub(crate) const MONO_FONT_FAMILY: PCWSTR = w!("Cascadia Mono");
+    pub(crate) const LOCALE_EMPTY: PCWSTR = w!("");
 
-    struct TextResources {
-        dwrite_factory: IDWriteFactory,
+    /// Host-owned GPU device and factory stack shared across **Compact View** and **Detail View**
+    /// (see `crates/desktop_ui/docs/adr/0002-detail-view-shares-gpu-devices.md`).
+    ///
+    /// All per-window renderers MUST be dropped (followed by [`Self::commit_dcomp_best_effort`])
+    /// before dropping `SharedGpuDevices`.
+    pub(crate) struct SharedGpuDevices {
+        // Field drop order is significant: release dependent DWrite/DComp/D2D/DXGI objects
+        // before the underlying factories and D3D11 device.
         tabular_typography: IDWriteTypography,
-        ring_pct: IDWriteTextFormat,
-        ring_label: IDWriteTextFormat,
-        ring_sub: IDWriteTextFormat,
-        io_label: IDWriteTextFormat,
-        io_value_right: IDWriteTextFormat,
-        io_value_left: IDWriteTextFormat,
-        io_reason_right: IDWriteTextFormat,
-        io_reason_left: IDWriteTextFormat,
-        badge: IDWriteTextFormat,
-        detail_btn: IDWriteTextFormat,
+        dwrite_factory: IDWriteFactory,
+        dcomp_device: IDCompositionDevice,
+        d2d_device: ID2D1Device,
+        d2d_factory: ID2D1Factory1,
+        dxgi_factory: IDXGIFactory2,
+        dxgi_device: IDXGIDevice,
+        _d3d_device: ID3D11Device,
+        backend_kind: RendererBackendKind,
     }
 
-    impl TextResources {
-        fn new() -> Result<Self, UiError> {
+    impl SharedGpuDevices {
+        pub(crate) fn new() -> Result<Self, UiError> {
+            let (d3d_device, backend_kind) =
+                select_d3d_device_with_fallback(create_d3d11_device)?;
+            let dxgi_device: IDXGIDevice = d3d_device.cast().map_err(|e| {
+                UiError::RendererInitFailed(format!("failed to query IDXGIDevice: {e}"))
+            })?;
+
+            // SAFETY: Creating DXGI factory on the UI thread.
+            let dxgi_factory: IDXGIFactory2 =
+                unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }.map_err(|e| {
+                    UiError::RendererInitFailed(format!("CreateDXGIFactory2 failed: {e}"))
+                })?;
+
+            // SAFETY: Single-threaded D2D1 factory and D2D1 device bound to our DXGI device.
+            let d2d_factory: ID2D1Factory1 =
+                unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }.map_err(
+                    |e| UiError::RendererInitFailed(format!("D2D1CreateFactory failed: {e}")),
+                )?;
+            let d2d_device = unsafe { d2d_factory.CreateDevice(&dxgi_device) }.map_err(|e| {
+                UiError::RendererInitFailed(format!("ID2D1Factory1::CreateDevice failed: {e}"))
+            })?;
+
+            // SAFETY: DirectComposition device bound to the shared DXGI device.
+            let dcomp_device: IDCompositionDevice =
+                unsafe { DCompositionCreateDevice(&dxgi_device) }.map_err(|e| {
+                    UiError::RendererInitFailed(format!("DCompositionCreateDevice failed: {e}"))
+                })?;
+
             // SAFETY: Shared DirectWrite factory is lightweight and valid for the process lifetime.
             let dwrite_factory: IDWriteFactory =
                 unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }.map_err(|e| {
                     UiError::RendererInitFailed(format!("DWriteCreateFactory failed: {e}"))
                 })?;
 
-            // SAFETY: Configuring OpenType `tnum` (tabular figures) typography applied to all numeric text.
+            // SAFETY: Configuring OpenType `tnum` (tabular figures) typography shared by all views.
             let tabular_typography = unsafe { dwrite_factory.CreateTypography() }.map_err(|e| {
                 UiError::RendererInitFailed(format!("CreateTypography failed: {e}"))
             })?;
@@ -211,9 +338,140 @@ pub(crate) mod win32 {
                     })?;
             }
 
+            log::info!("desktop_ui shared GPU devices initialized ({backend_kind:?})");
+
+            Ok(Self {
+                tabular_typography,
+                dwrite_factory,
+                dcomp_device,
+                d2d_device,
+                d2d_factory,
+                dxgi_factory,
+                dxgi_device,
+                _d3d_device: d3d_device,
+                backend_kind,
+            })
+        }
+
+        #[cfg_attr(not(feature = "test-support"), allow(dead_code))]
+        pub(crate) fn backend_kind(&self) -> RendererBackendKind {
+            self.backend_kind
+        }
+
+        pub(crate) fn d2d_factory(&self) -> &ID2D1Factory1 {
+            &self.d2d_factory
+        }
+
+        pub(crate) fn dwrite_factory(&self) -> &IDWriteFactory {
+            &self.dwrite_factory
+        }
+
+        pub(crate) fn tabular_typography(&self) -> &IDWriteTypography {
+            &self.tabular_typography
+        }
+
+        /// Creates a premultiplied BGRA8 DirectComposition swap chain for a single window,
+        /// preserving recoverable DXGI device-lost HRESULTs.
+        pub(crate) fn create_swap_chain_for_composition(
+            &self,
+            width_px: u32,
+            height_px: u32,
+        ) -> Result<IDXGISwapChain1, RenderError> {
+            let swap_desc = DXGI_SWAP_CHAIN_DESC1 {
+                Width: width_px.max(1),
+                Height: height_px.max(1),
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                Stereo: false.into(),
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: 2,
+                Scaling: DXGI_SCALING_STRETCH,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+                Flags: 0,
+            };
+
+            // SAFETY: `self.dxgi_device` and `swap_desc` are valid on the UI thread.
+            unsafe {
+                self.dxgi_factory
+                    .CreateSwapChainForComposition(&self.dxgi_device, &swap_desc, None)
+            }
+            .map_err(|e| classify_render_error("CreateSwapChainForComposition", e))
+        }
+
+        /// Creates a per-window Direct2D device context from the shared `ID2D1Device`,
+        /// preserving recoverable Direct2D/DXGI device-lost HRESULTs.
+        pub(crate) fn create_d2d_context(&self) -> Result<ID2D1DeviceContext, RenderError> {
+            // SAFETY: Single-threaded D2D device context creation on the UI thread.
+            unsafe {
+                self.d2d_device
+                    .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
+            }
+            .map_err(|e| classify_render_error("ID2D1Device::CreateDeviceContext", e))
+        }
+
+        /// Creates and binds a per-window `IDCompositionTarget` and root `IDCompositionVisual`
+        /// backed by `swap_chain`, then commits the visual tree.
+        pub(crate) fn create_dcomp_target_and_visual(
+            &self,
+            hwnd: HWND,
+            swap_chain: &IDXGISwapChain1,
+        ) -> Result<(IDCompositionTarget, IDCompositionVisual), RenderError> {
+            // SAFETY: DirectComposition HWND target and root visual binding on the UI thread.
+            let dcomp_target = unsafe { self.dcomp_device.CreateTargetForHwnd(hwnd, true) }
+                .map_err(|e| classify_render_error("CreateTargetForHwnd", e))?;
+            let dcomp_visual = unsafe { self.dcomp_device.CreateVisual() }
+                .map_err(|e| classify_render_error("CreateVisual", e))?;
+            unsafe {
+                dcomp_visual
+                    .SetContent(swap_chain)
+                    .map_err(|e| classify_render_error("SetContent(swap_chain)", e))?;
+                dcomp_target
+                    .SetRoot(&dcomp_visual)
+                    .map_err(|e| classify_render_error("SetRoot(visual)", e))?;
+            }
+            self.commit_dcomp()?;
+            Ok((dcomp_target, dcomp_visual))
+        }
+
+        /// Commits pending DirectComposition updates, classifying device-lost HRESULTs for recovery.
+        pub(crate) fn commit_dcomp(&self) -> Result<(), RenderError> {
+            // SAFETY: `self.dcomp_device` lives on this UI thread.
+            unsafe { self.dcomp_device.Commit() }
+                .map_err(|e| classify_render_error("IDCompositionDevice::Commit", e))
+        }
+
+        /// Best-effort commit used after dropping a per-window renderer so visual/target
+        /// detachments flush to DWM immediately (even when errors are ignored during teardown).
+        pub(crate) fn commit_dcomp_best_effort(&self) {
+            // SAFETY: `self.dcomp_device` lives on this UI thread.
+            unsafe {
+                let _ = self.dcomp_device.Commit();
+            }
+        }
+    }
+
+    struct CompactTextFormats {
+        ring_pct: IDWriteTextFormat,
+        ring_label: IDWriteTextFormat,
+        ring_sub: IDWriteTextFormat,
+        io_label: IDWriteTextFormat,
+        io_value_right: IDWriteTextFormat,
+        io_value_left: IDWriteTextFormat,
+        io_reason_right: IDWriteTextFormat,
+        io_reason_left: IDWriteTextFormat,
+        badge: IDWriteTextFormat,
+        detail_btn: IDWriteTextFormat,
+    }
+
+    impl CompactTextFormats {
+        fn new(dwrite_factory: &IDWriteFactory) -> Result<Self, UiError> {
             Ok(Self {
                 ring_pct: create_text_format(
-                    &dwrite_factory,
+                    dwrite_factory,
                     MONO_FONT_FAMILY,
                     DWRITE_FONT_WEIGHT_BOLD,
                     13.0,
@@ -221,7 +479,7 @@ pub(crate) mod win32 {
                     true,
                 )?,
                 ring_label: create_text_format(
-                    &dwrite_factory,
+                    dwrite_factory,
                     UI_FONT_FAMILY,
                     DWRITE_FONT_WEIGHT_SEMI_BOLD,
                     10.0,
@@ -229,7 +487,7 @@ pub(crate) mod win32 {
                     false,
                 )?,
                 ring_sub: create_text_format(
-                    &dwrite_factory,
+                    dwrite_factory,
                     UI_FONT_FAMILY,
                     DWRITE_FONT_WEIGHT_NORMAL,
                     10.0,
@@ -237,7 +495,7 @@ pub(crate) mod win32 {
                     true,
                 )?,
                 io_label: create_text_format(
-                    &dwrite_factory,
+                    dwrite_factory,
                     UI_FONT_FAMILY,
                     DWRITE_FONT_WEIGHT_SEMI_BOLD,
                     11.5,
@@ -245,7 +503,7 @@ pub(crate) mod win32 {
                     false,
                 )?,
                 io_value_right: create_text_format(
-                    &dwrite_factory,
+                    dwrite_factory,
                     MONO_FONT_FAMILY,
                     DWRITE_FONT_WEIGHT_NORMAL,
                     11.0,
@@ -253,7 +511,7 @@ pub(crate) mod win32 {
                     true,
                 )?,
                 io_value_left: create_text_format(
-                    &dwrite_factory,
+                    dwrite_factory,
                     MONO_FONT_FAMILY,
                     DWRITE_FONT_WEIGHT_NORMAL,
                     10.5,
@@ -261,7 +519,7 @@ pub(crate) mod win32 {
                     true,
                 )?,
                 io_reason_right: create_text_format(
-                    &dwrite_factory,
+                    dwrite_factory,
                     UI_FONT_FAMILY,
                     DWRITE_FONT_WEIGHT_NORMAL,
                     10.0,
@@ -269,7 +527,7 @@ pub(crate) mod win32 {
                     true,
                 )?,
                 io_reason_left: create_text_format(
-                    &dwrite_factory,
+                    dwrite_factory,
                     UI_FONT_FAMILY,
                     DWRITE_FONT_WEIGHT_NORMAL,
                     10.0,
@@ -277,7 +535,7 @@ pub(crate) mod win32 {
                     true,
                 )?,
                 badge: create_text_format(
-                    &dwrite_factory,
+                    dwrite_factory,
                     UI_FONT_FAMILY,
                     DWRITE_FONT_WEIGHT_NORMAL,
                     10.0,
@@ -285,20 +543,18 @@ pub(crate) mod win32 {
                     false,
                 )?,
                 detail_btn: create_text_format(
-                    &dwrite_factory,
+                    dwrite_factory,
                     UI_FONT_FAMILY,
                     DWRITE_FONT_WEIGHT_NORMAL,
                     11.5,
                     DWRITE_TEXT_ALIGNMENT_CENTER,
                     false,
                 )?,
-                dwrite_factory,
-                tabular_typography,
             })
         }
     }
 
-    fn create_text_format(
+    pub(crate) fn create_text_format(
         factory: &IDWriteFactory,
         family: PCWSTR,
         weight: windows::Win32::Graphics::DirectWrite::DWRITE_FONT_WEIGHT,
@@ -336,24 +592,22 @@ pub(crate) mod win32 {
         Ok(fmt)
     }
 
-    /// Direct3D 11 + DXGI composition swap chain + Direct2D + DirectWrite + DirectComposition
-    /// renderer bound to the **Compact View** window on the UI main thread.
+    /// Per-window Direct2D + DirectComposition renderer bound to the **Compact View** window.
+    ///
+    /// Owns only per-window resources (swap chain, DComp target/visual, D2D device context,
+    /// target bitmap, brush, stroke style, and text formats); shared GPU devices live in
+    /// host-owned [`SharedGpuDevices`].
     pub(crate) struct DCompRenderer {
-        // Field drop order is significant: release brushes, target bitmap, DWrite, and D2D/DComp
-        // resources before dropping the swap chain and D3D11 device.
+        // Field drop order is significant: release brush, stroke style, text formats, target
+        // bitmap, and D2D/DComp window resources before dropping the swap chain.
         brush: ID2D1SolidColorBrush,
         round_stroke_style: ID2D1StrokeStyle1,
-        text: TextResources,
+        text: CompactTextFormats,
         target_bitmap: Option<ID2D1Bitmap1>,
         d2d_context: ID2D1DeviceContext,
-        _d2d_device: ID2D1Device,
-        d2d_factory: ID2D1Factory1,
         dcomp_visual: IDCompositionVisual,
         dcomp_target: IDCompositionTarget,
-        dcomp_device: IDCompositionDevice,
         swap_chain: IDXGISwapChain1,
-        _d3d_device: ID3D11Device,
-        backend_kind: RendererBackendKind,
         width_px: u32,
         height_px: u32,
         dpi: u32,
@@ -361,6 +615,7 @@ pub(crate) mod win32 {
 
     impl DCompRenderer {
         pub(crate) fn new(
+            devices: &SharedGpuDevices,
             compact_hwnd: HWND,
             width_px: u32,
             height_px: u32,
@@ -368,70 +623,25 @@ pub(crate) mod win32 {
         ) -> Result<Self, UiError> {
             let clamped_w = width_px.max(1);
             let clamped_h = height_px.max(1);
-            let (d3d_device, backend_kind) =
-                select_d3d_device_with_fallback(create_d3d11_device)?;
-            let dxgi_device: IDXGIDevice = d3d_device.cast().map_err(|e| {
-                UiError::RendererInitFailed(format!("failed to query IDXGIDevice: {e}"))
-            })?;
+            let effective_dpi = dpi.max(96);
 
-            // SAFETY: Creating DXGI factory and composition swap chain on the UI thread.
-            let dxgi_factory: IDXGIFactory2 =
-                unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }.map_err(|e| {
-                    UiError::RendererInitFailed(format!("CreateDXGIFactory2 failed: {e}"))
-                })?;
-
-            let swap_desc = DXGI_SWAP_CHAIN_DESC1 {
-                Width: clamped_w,
-                Height: clamped_h,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                Stereo: false.into(),
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: 2,
-                Scaling: DXGI_SCALING_STRETCH,
-                SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-                AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
-                Flags: 0,
-            };
-
-            // SAFETY: `dxgi_device` and `swap_desc` are valid.
-            let swap_chain = unsafe {
-                dxgi_factory.CreateSwapChainForComposition(&dxgi_device, &swap_desc, None)
-            }
-            .map_err(|e| {
-                UiError::RendererInitFailed(format!("CreateSwapChainForComposition failed: {e}"))
-            })?;
-
-            // SAFETY: Single-threaded D2D1 factory + device + device context on the UI thread.
-            let d2d_factory: ID2D1Factory1 =
-                unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }.map_err(
-                    |e| UiError::RendererInitFailed(format!("D2D1CreateFactory failed: {e}")),
-                )?;
-            let d2d_device = unsafe { d2d_factory.CreateDevice(&dxgi_device) }.map_err(|e| {
-                UiError::RendererInitFailed(format!("ID2D1Factory1::CreateDevice failed: {e}"))
-            })?;
-            let d2d_context = unsafe {
-                d2d_device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
-            }
-            .map_err(|e| {
-                UiError::RendererInitFailed(format!(
-                    "ID2D1Device::CreateDeviceContext failed: {e}"
-                ))
-            })?;
+            let swap_chain = devices
+                .create_swap_chain_for_composition(clamped_w, clamped_h)
+                .map_err(RenderError::into_ui_error)?;
+            let d2d_context = devices
+                .create_d2d_context()
+                .map_err(RenderError::into_ui_error)?;
 
             let stroke_props = D2D1_STROKE_STYLE_PROPERTIES1 {
                 startCap: D2D1_CAP_STYLE_ROUND,
                 endCap: D2D1_CAP_STYLE_ROUND,
                 ..Default::default()
             };
-            // SAFETY: Valid stroke style properties on our D2D1 factory.
+            // SAFETY: Valid stroke style properties on our shared D2D1 factory.
             let round_stroke_style =
-                unsafe { d2d_factory.CreateStrokeStyle(&stroke_props, None) }.map_err(|e| {
-                    UiError::RendererInitFailed(format!("CreateStrokeStyle failed: {e}"))
-                })?;
+                unsafe { devices.d2d_factory().CreateStrokeStyle(&stroke_props, None) }.map_err(
+                    |e| UiError::RendererInitFailed(format!("CreateStrokeStyle failed: {e}")),
+                )?;
 
             let initial_color = D2D1_COLOR_F {
                 r: 1.0,
@@ -445,33 +655,8 @@ pub(crate) mod win32 {
                     UiError::RendererInitFailed(format!("CreateSolidColorBrush failed: {e}"))
                 })?;
 
-            let text = TextResources::new()?;
+            let text = CompactTextFormats::new(devices.dwrite_factory())?;
 
-            // SAFETY: DirectComposition device, HWND target, and root visual binding.
-            let dcomp_device: IDCompositionDevice =
-                unsafe { DCompositionCreateDevice(&dxgi_device) }.map_err(|e| {
-                    UiError::RendererInitFailed(format!("DCompositionCreateDevice failed: {e}"))
-                })?;
-            let dcomp_target = unsafe { dcomp_device.CreateTargetForHwnd(compact_hwnd, true) }
-                .map_err(|e| {
-                    UiError::RendererInitFailed(format!("CreateTargetForHwnd failed: {e}"))
-                })?;
-            let dcomp_visual = unsafe { dcomp_device.CreateVisual() }.map_err(|e| {
-                UiError::RendererInitFailed(format!("CreateVisual failed: {e}"))
-            })?;
-            unsafe {
-                dcomp_visual.SetContent(&swap_chain).map_err(|e| {
-                    UiError::RendererInitFailed(format!("SetContent(swap_chain) failed: {e}"))
-                })?;
-                dcomp_target.SetRoot(&dcomp_visual).map_err(|e| {
-                    UiError::RendererInitFailed(format!("SetRoot(visual) failed: {e}"))
-                })?;
-                dcomp_device.Commit().map_err(|e| {
-                    UiError::RendererInitFailed(format!("IDCompositionDevice::Commit failed: {e}"))
-                })?;
-            }
-
-            let effective_dpi = dpi.max(96);
             let target_bitmap = create_target_bitmap(&d2d_context, &swap_chain, effective_dpi)
                 .map_err(RenderError::into_ui_error)?;
             // SAFETY: `target_bitmap` was just created from `swap_chain` on `d2d_context`.
@@ -480,8 +665,13 @@ pub(crate) mod win32 {
                 d2d_context.SetDpi(effective_dpi as f32, effective_dpi as f32);
             }
 
+            let (dcomp_target, dcomp_visual) = devices
+                .create_dcomp_target_and_visual(compact_hwnd, &swap_chain)
+                .map_err(RenderError::into_ui_error)?;
+
             log::info!(
-                "desktop_ui DComp renderer initialized ({backend_kind:?}, {clamped_w}x{clamped_h}px, dpi={effective_dpi})"
+                "desktop_ui compact renderer initialized ({:?}, {clamped_w}x{clamped_h}px, dpi={effective_dpi})",
+                devices.backend_kind
             );
 
             Ok(Self {
@@ -490,23 +680,13 @@ pub(crate) mod win32 {
                 text,
                 target_bitmap: Some(target_bitmap),
                 d2d_context,
-                _d2d_device: d2d_device,
-                d2d_factory,
                 dcomp_visual,
                 dcomp_target,
-                dcomp_device,
                 swap_chain,
-                _d3d_device: d3d_device,
-                backend_kind,
                 width_px: clamped_w,
                 height_px: clamped_h,
                 dpi: effective_dpi,
             })
-        }
-
-        #[allow(dead_code)]
-        pub(crate) fn backend_kind(&self) -> RendererBackendKind {
-            self.backend_kind
         }
 
         /// Resizes the DXGI composition swap chain and recreates the bound Direct2D target bitmap.
@@ -559,7 +739,11 @@ pub(crate) mod win32 {
             Ok(())
         }
 
-        pub(crate) fn render(&mut self, scene: &CompactScene) -> Result<(), RenderError> {
+        pub(crate) fn render(
+            &mut self,
+            devices: &SharedGpuDevices,
+            scene: &CompactScene,
+        ) -> Result<(), RenderError> {
             let palette = ThemePalette::for_theme_and_opacity(scene.theme, scene.opacity);
 
             // SAFETY: All D2D1/DWrite/DXGI/DComp resources live on this UI thread and target bitmap is bound.
@@ -577,12 +761,12 @@ pub(crate) mod win32 {
 
                 self.draw_card_backdrop(scene, &palette);
                 for ring in &scene.layout.rings {
-                    self.draw_ring_tile(ring, &palette);
+                    self.draw_ring_tile(devices, ring, &palette);
                 }
                 for pill in &scene.layout.io_pills {
-                    self.draw_io_pill(pill, &palette);
+                    self.draw_io_pill(devices, pill, &palette);
                 }
-                self.draw_footer(scene, &palette);
+                self.draw_footer(devices, scene, &palette);
 
                 self.d2d_context
                     .EndDraw(None, None)
@@ -592,11 +776,9 @@ pub(crate) mod win32 {
                     .Present(0, DXGI_PRESENT(0))
                     .ok()
                     .map_err(|e| classify_render_error("IDXGISwapChain1::Present", e))?;
-
-                self.dcomp_device
-                    .Commit()
-                    .map_err(|e| classify_render_error("IDCompositionDevice::Commit", e))?;
             }
+
+            devices.commit_dcomp()?;
 
             Ok(())
         }
@@ -660,7 +842,12 @@ pub(crate) mod win32 {
             }
         }
 
-        unsafe fn draw_ring_tile(&self, tile: &RingTileLayout, palette: &ThemePalette) {
+        unsafe fn draw_ring_tile(
+            &self,
+            devices: &SharedGpuDevices,
+            tile: &RingTileLayout,
+            palette: &ThemePalette,
+        ) {
             let tile_rr = rounded_rect(tile.tile_rect, RING_TILE_CORNER_RADIUS_DIP, 0.5);
             unsafe {
                 self.set_brush(palette.subtle_surface);
@@ -699,6 +886,7 @@ pub(crate) mod win32 {
                         );
                     } else {
                         self.draw_ring_arc(
+                            devices,
                             tile.ring_center_x,
                             tile.ring_center_y,
                             tile.ring_radius,
@@ -717,6 +905,7 @@ pub(crate) mod win32 {
                     16.0,
                 );
                 self.draw_text(
+                    devices,
                     &tile.primary_text,
                     &self.text.ring_pct,
                     pct_rect,
@@ -732,6 +921,7 @@ pub(crate) mod win32 {
                     13.0,
                 );
                 self.draw_text(
+                    devices,
                     tile.label,
                     &self.text.ring_label,
                     lbl_rect,
@@ -753,6 +943,7 @@ pub(crate) mod win32 {
                 let sub_w = (tile.tile_rect.width - 6.0).max(1.0);
                 for line in &tile.sub_lines {
                     self.draw_text(
+                        devices,
                         line,
                         &self.text.ring_sub,
                         DipRect::new(sub_x, sub_y, sub_w, RING_SUB_LINE_HEIGHT_DIP),
@@ -766,13 +957,14 @@ pub(crate) mod win32 {
 
         unsafe fn draw_ring_arc(
             &self,
+            devices: &SharedGpuDevices,
             cx: f32,
             cy: f32,
             radius: f32,
             stroke_width: f32,
             progress: f32,
         ) {
-            let Ok(geometry) = (unsafe { self.d2d_factory.CreatePathGeometry() }) else {
+            let Ok(geometry) = (unsafe { devices.d2d_factory().CreatePathGeometry() }) else {
                 return;
             };
             let Ok(sink) = (unsafe { geometry.Open() }) else {
@@ -818,7 +1010,12 @@ pub(crate) mod win32 {
             }
         }
 
-        unsafe fn draw_io_pill(&self, pill: &IoPillLayout, palette: &ThemePalette) {
+        unsafe fn draw_io_pill(
+            &self,
+            devices: &SharedGpuDevices,
+            pill: &IoPillLayout,
+            palette: &ThemePalette,
+        ) {
             let pill_rr = rounded_rect(pill.rect, IO_PILL_CORNER_RADIUS_DIP, 0.5);
             let accent = match pill.kind {
                 IoPillKind::Disk => palette.accent_disk,
@@ -846,6 +1043,7 @@ pub(crate) mod win32 {
                     self.d2d_context.FillEllipse(&dot, &self.brush);
 
                     self.draw_text(
+                        devices,
                         pill.label,
                         &self.text.io_label,
                         DipRect::new(pill.rect.x + 20.0, pill.rect.y, 44.0, pill.rect.height),
@@ -866,6 +1064,7 @@ pub(crate) mod win32 {
                                 "{first_prefix} {first_value} · {second_prefix} {second_value}"
                             );
                             self.draw_text(
+                                devices,
                                 &combined,
                                 &self.text.io_value_right,
                                 DipRect::new(val_x, pill.rect.y, val_w, pill.rect.height),
@@ -876,6 +1075,7 @@ pub(crate) mod win32 {
                         IoPillContent::Unavailable { primary, reason } => match reason {
                             Some(reason_text) => {
                                 self.draw_text(
+                                    devices,
                                     primary,
                                     &self.text.io_value_right,
                                     DipRect::new(val_x, pill.rect.y + 5.0, val_w, 16.0),
@@ -883,6 +1083,7 @@ pub(crate) mod win32 {
                                     true,
                                 );
                                 self.draw_text(
+                                    devices,
                                     reason_text,
                                     &self.text.io_reason_right,
                                     DipRect::new(val_x, pill.rect.y + 22.0, val_w, 14.0),
@@ -892,6 +1093,7 @@ pub(crate) mod win32 {
                             }
                             None => {
                                 self.draw_text(
+                                    devices,
                                     primary,
                                     &self.text.io_value_right,
                                     DipRect::new(val_x, pill.rect.y, val_w, pill.rect.height),
@@ -917,6 +1119,7 @@ pub(crate) mod win32 {
                     self.d2d_context.FillEllipse(&dot, &self.brush);
 
                     self.draw_text(
+                        devices,
                         pill.label,
                         &self.text.io_label,
                         DipRect::new(
@@ -944,6 +1147,7 @@ pub(crate) mod win32 {
                             let line1 = format!("{first_prefix} {first_value}");
                             let line2 = format!("{second_prefix} {second_value}");
                             self.draw_text(
+                                devices,
                                 &line1,
                                 &self.text.io_value_left,
                                 DipRect::new(body_x, row1_y, body_w, 14.0),
@@ -951,6 +1155,7 @@ pub(crate) mod win32 {
                                 true,
                             );
                             self.draw_text(
+                                devices,
                                 &line2,
                                 &self.text.io_value_left,
                                 DipRect::new(body_x, row2_y, body_w, 14.0),
@@ -960,6 +1165,7 @@ pub(crate) mod win32 {
                         }
                         IoPillContent::Unavailable { primary, reason } => {
                             self.draw_text(
+                                devices,
                                 primary,
                                 &self.text.io_value_left,
                                 DipRect::new(body_x, row1_y, body_w, 14.0),
@@ -968,6 +1174,7 @@ pub(crate) mod win32 {
                             );
                             if let Some(reason_text) = reason {
                                 self.draw_text(
+                                    devices,
                                     reason_text,
                                     &self.text.io_reason_left,
                                     DipRect::new(body_x, row2_y, body_w, 14.0),
@@ -981,7 +1188,12 @@ pub(crate) mod win32 {
             }
         }
 
-        unsafe fn draw_footer(&self, scene: &CompactScene, palette: &ThemePalette) {
+        unsafe fn draw_footer(
+            &self,
+            devices: &SharedGpuDevices,
+            scene: &CompactScene,
+            palette: &ThemePalette,
+        ) {
             let footer = &scene.layout.footer;
             unsafe {
                 if let Some(div_y) = footer.divider_y {
@@ -1013,7 +1225,14 @@ pub(crate) mod win32 {
                     self.set_brush(border_color);
                     self.d2d_context
                         .DrawRoundedRectangle(&rr, &self.brush, 1.0, None);
-                    self.draw_text(badge.label, &self.text.badge, badge.rect, text_color, false);
+                    self.draw_text(
+                        devices,
+                        badge.label,
+                        &self.text.badge,
+                        badge.rect,
+                        text_color,
+                        false,
+                    );
                 }
 
                 let btn = &footer.detail_button;
@@ -1025,6 +1244,7 @@ pub(crate) mod win32 {
                     self.d2d_context
                         .DrawRoundedRectangle(&btn_rr, &self.brush, 1.0, None);
                     self.draw_text(
+                        devices,
                         btn.label,
                         &self.text.detail_btn,
                         btn.rect,
@@ -1037,6 +1257,7 @@ pub(crate) mod win32 {
 
         unsafe fn draw_text(
             &self,
+            devices: &SharedGpuDevices,
             text: &str,
             format: &IDWriteTextFormat,
             rect: DipRect,
@@ -1048,8 +1269,8 @@ pub(crate) mod win32 {
             }
             let wide: Vec<u16> = text.encode_utf16().collect();
             let Ok(layout) = (unsafe {
-                self.text
-                    .dwrite_factory
+                devices
+                    .dwrite_factory()
                     .CreateTextLayout(&wide, format, rect.width, rect.height)
             }) else {
                 return;
@@ -1061,7 +1282,7 @@ pub(crate) mod win32 {
                     length: wide.len() as u32,
                 };
                 unsafe {
-                    let _ = layout.SetTypography(&self.text.tabular_typography, range);
+                    let _ = layout.SetTypography(devices.tabular_typography(), range);
                 }
             }
 
@@ -1080,7 +1301,7 @@ pub(crate) mod win32 {
         }
     }
 
-    fn rounded_rect(rect: DipRect, radius: f32, stroke_inset: f32) -> D2D1_ROUNDED_RECT {
+    pub(crate) fn rounded_rect(rect: DipRect, radius: f32, stroke_inset: f32) -> D2D1_ROUNDED_RECT {
         D2D1_ROUNDED_RECT {
             rect: D2D_RECT_F {
                 left: rect.x + stroke_inset,
@@ -1095,13 +1316,13 @@ pub(crate) mod win32 {
 
     impl Drop for DCompRenderer {
         fn drop(&mut self) {
-            // SAFETY: Unbind target bitmap and detach DComp visual before COM pointers drop.
+            // SAFETY: Unbind target bitmap and detach DComp visual/target before COM pointers
+            // drop. The host flushes the detachment via `SharedGpuDevices::commit_dcomp_best_effort()`.
             unsafe {
                 self.d2d_context.SetTarget(None);
                 self.target_bitmap = None;
                 let _ = self.dcomp_visual.SetContent(None);
                 let _ = self.dcomp_target.SetRoot(None);
-                let _ = self.dcomp_device.Commit();
             }
         }
     }
@@ -1141,7 +1362,7 @@ pub(crate) mod win32 {
         })
     }
 
-    fn classify_render_error(op: &str, err: windows::core::Error) -> RenderError {
+    pub(crate) fn classify_render_error(op: &str, err: windows::core::Error) -> RenderError {
         let msg = format!("{op} failed: {err}");
         if is_device_lost_hresult(err.code().0) {
             RenderError::DeviceLost(msg)
@@ -1150,7 +1371,7 @@ pub(crate) mod win32 {
         }
     }
 
-    fn create_target_bitmap(
+    pub(crate) fn create_target_bitmap(
         d2d_context: &ID2D1DeviceContext,
         swap_chain: &IDXGISwapChain1,
         dpi: u32,
@@ -1173,5 +1394,163 @@ pub(crate) mod win32 {
         // SAFETY: `surface` and `props` match the swap chain format and alpha mode.
         unsafe { d2d_context.CreateBitmapFromDxgiSurface(&surface, Some(&props)) }
             .map_err(|e| classify_render_error("CreateBitmapFromDxgiSurface", e))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use contracts::OpacityPreset;
+        use windows::Win32::Foundation::{
+            ERROR_CLASS_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, S_FALSE,
+            S_OK, WPARAM,
+        };
+        use windows::Win32::System::Com::{
+            COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+        };
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassExW, WNDCLASSEXW,
+            WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP,
+        };
+        use windows::core::w;
+
+        use super::*;
+        use crate::renderer::SharedGpuStack;
+        use crate::theme::ResolvedTheme;
+
+        struct StaComGuard(bool);
+        impl StaComGuard {
+            fn init() -> Self {
+                let hr = unsafe {
+                    CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
+                };
+                Self(hr == S_OK || hr == S_FALSE)
+            }
+        }
+        impl Drop for StaComGuard {
+            fn drop(&mut self) {
+                if self.0 {
+                    unsafe { CoUninitialize() };
+                }
+            }
+        }
+
+        struct ScopedHwnd(HWND);
+        impl Drop for ScopedHwnd {
+            fn drop(&mut self) {
+                if !self.0.0.is_null() {
+                    unsafe {
+                        let _ = DestroyWindow(self.0);
+                    }
+                }
+            }
+        }
+
+        unsafe extern "system" fn noop_wnd_proc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+
+        fn create_test_hwnd() -> ScopedHwnd {
+            const CLASS: PCWSTR = w!("DesktopWidgetsSharedGpuUnitTestWindow");
+            unsafe {
+                let hinstance: HINSTANCE = GetModuleHandleW(None).unwrap().into();
+                let wc = WNDCLASSEXW {
+                    cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                    lpfnWndProc: Some(noop_wnd_proc),
+                    hInstance: hinstance,
+                    lpszClassName: CLASS,
+                    ..Default::default()
+                };
+                if RegisterClassExW(&wc) == 0 {
+                    assert_eq!(GetLastError(), ERROR_CLASS_ALREADY_EXISTS);
+                }
+                let hwnd = CreateWindowExW(
+                    WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP,
+                    CLASS,
+                    w!("SharedGpuTest"),
+                    WS_POPUP,
+                    0,
+                    0,
+                    288,
+                    160,
+                    None,
+                    None,
+                    hinstance,
+                    None,
+                )
+                .expect("CreateWindowExW failed");
+                ScopedHwnd(hwnd)
+            }
+        }
+
+        #[test]
+        #[ignore = "requires interactive Windows desktop session"]
+        fn win32_shared_gpu_devices_backs_multiple_windows_and_recreates_cleanly() {
+            let _com = StaComGuard::init();
+            let hwnd_a = create_test_hwnd();
+            let hwnd_b = create_test_hwnd();
+
+            let mut stack: SharedGpuStack<SharedGpuDevices, (DCompRenderer, Option<DCompRenderer>)> =
+                SharedGpuStack::new();
+
+            stack
+                .init(SharedGpuDevices::new, |devices| {
+                    let renderer_a = DCompRenderer::new(devices, hwnd_a.0, 288, 160, 96)?;
+                    let renderer_b = DCompRenderer::new(devices, hwnd_b.0, 288, 160, 96)?;
+                    Ok((renderer_a, Some(renderer_b)))
+                })
+                .expect("initializing two per-window renderers on one SharedGpuDevices failed");
+
+            let scene = CompactScene::empty_card(ResolvedTheme::Dark, OpacityPreset::Alpha85);
+
+            // Both windows render through the same SharedGpuDevices.
+            {
+                let (devices, (renderer_a, renderer_b)) = stack.parts_mut().unwrap();
+                renderer_a
+                    .render(devices, &scene)
+                    .expect("window A render failed");
+                renderer_b
+                    .as_mut()
+                    .unwrap()
+                    .render(devices, &scene)
+                    .expect("window B render failed");
+
+                // Drop window B's per-window renderer while SharedGpuDevices stays alive
+                // (mirrors closing Detail View while Compact View keeps running).
+                *renderer_b = None;
+                devices.commit_dcomp_best_effort();
+
+                // Window A must keep rendering cleanly on the surviving SharedGpuDevices.
+                renderer_a
+                    .render(devices, &scene)
+                    .expect("window A render after dropping window B failed");
+            }
+
+            // Full device-lost style recreate rebuilds SharedGpuDevices first, then window A.
+            stack
+                .recreate(
+                    SharedGpuDevices::commit_dcomp_best_effort,
+                    SharedGpuDevices::new,
+                    |devices| {
+                        let renderer_a = DCompRenderer::new(devices, hwnd_a.0, 288, 160, 96)?;
+                        Ok((renderer_a, None))
+                    },
+                )
+                .expect("recreating SharedGpuDevices + window A failed");
+
+            {
+                let (devices, (renderer_a, _)) = stack.parts_mut().unwrap();
+                renderer_a
+                    .render(devices, &scene)
+                    .expect("window A render after recreate failed");
+            }
+
+            stack.destroy(SharedGpuDevices::commit_dcomp_best_effort);
+            assert!(!stack.is_initialized());
+        }
     }
 }

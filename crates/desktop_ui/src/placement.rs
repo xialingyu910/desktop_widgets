@@ -1,6 +1,9 @@
 use contracts::{DisplayAnchor, EdgeAnchor};
 
-use crate::window::{PixelRect, dip_to_px, fallback_placement_rect, px_to_dip};
+use crate::window::{
+    DETAIL_WINDOW_HEIGHT_DIP, DETAIL_WINDOW_WIDTH_DIP, PixelRect, WorkAreaRect,
+    center_rect_in_work_area, dip_to_px, fallback_placement_rect, px_to_dip,
+};
 
 /// Work-area edge snapping distance threshold in logical DIPs.
 pub const SNAP_THRESHOLD_DIP: f32 = 14.0;
@@ -160,6 +163,54 @@ pub fn resolve_placement(
         dpi,
         is_fallback: false,
         monitor_device_path: monitor.device_path.clone(),
+    }
+}
+
+/// Computes the centered physical pixel rectangle and target DPI for opening the **Detail View**
+/// (`600×430 DIP`).
+///
+/// - When **Compact View** is visible, centers on the monitor work area containing `compact_rect_px`.
+/// - When **Compact View** is hidden, centers on the primary monitor's work area.
+/// - Position is never persisted; every open recomputes this centered placement from live monitors.
+pub fn resolve_detail_placement(
+    monitors: &[MonitorDescriptor],
+    compact_rect_px: PixelRect,
+    compact_visible: bool,
+) -> (PixelRect, u32) {
+    let target = if compact_visible {
+        if monitors.is_empty() {
+            None
+        } else {
+            Some(&monitors[find_monitor_for_rect(monitors, compact_rect_px)])
+        }
+    } else {
+        select_primary_monitor(monitors)
+    };
+
+    if let Some(monitor) = target {
+        let dpi = monitor.dpi.max(96);
+        let rect = center_rect_in_work_area(
+            monitor.work_area_px.to_work_area(),
+            DETAIL_WINDOW_WIDTH_DIP,
+            DETAIL_WINDOW_HEIGHT_DIP,
+            dpi,
+        );
+        (rect, dpi)
+    } else {
+        let default_wa = WorkAreaRect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        let dpi = 96;
+        let rect = center_rect_in_work_area(
+            default_wa,
+            DETAIL_WINDOW_WIDTH_DIP,
+            DETAIL_WINDOW_HEIGHT_DIP,
+            dpi,
+        );
+        (rect, dpi)
     }
 }
 

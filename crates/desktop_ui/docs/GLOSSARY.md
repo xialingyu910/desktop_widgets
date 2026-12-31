@@ -15,3 +15,11 @@ _Avoid_: Sleep mode, idle state, power state
 **Click-Through Suspension**:
 A temporary, unpersisted override that disables **Click-Through** while no system tray icon exists, so the user is never left without a way to interact with the **Compact View**; it ends when the tray icon returns.
 _Avoid_: Click-Through reset, safe mode
+
+**Detail Category**:
+One of the seven fixed navigation pages of the **Detail View** (CPU, 内存, GPU, 主板与 BIOS, 存储与卷, 网络, 系统), each presenting one slice of the **Hardware Inventory**; CPU is selected whenever the **Detail View** opens.
+_Avoid_: Tab, section, page
+
+**Displayed Inventory**:
+The **Hardware Inventory** the **Detail View** is currently presenting; it is kept while a refresh is loading or after it fails, so it may be older than the latest inventory state, and it is what makes copying and the stale-data badge possible.
+_Avoid_: Current inventory, cached data, last state

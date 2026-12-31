@@ -3,8 +3,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use contracts::{
-    AppConfig, AutostartStatus, EdgeAnchor, InventoryState, MetricSnapshot, ThemeMode, UiEvent,
-    WindowLayer,
+    AppConfig, AutostartStatus, EdgeAnchor, HardwareInventory, InventoryState, MetricSnapshot,
+    ThemeMode, UiEvent, WindowLayer,
 };
 
 use crate::click_through::effective_click_through;
@@ -12,18 +12,24 @@ use crate::compact_layout::CompactHitZone;
 use crate::desktop_layer::{
     REVEAL_HIGHLIGHT_TICK_MS, RevealHighlight, RevealHighlightTransition,
 };
+use crate::detail_layout::{clamp_scroll_offset, scroll_delta_from_wheel, scroll_page_step};
+use crate::detail_model::{DetailCategory, next_displayed_inventory};
+use crate::detail_renderer::{DetailHitZone, DetailScene, DetailWindowHitTest, detail_hit_test};
 use crate::host_state::{DeviceRecoveryTracker, RenderPauseState};
 use crate::menu_model::{MenuCommand, MenuLocalAction, MenuState, apply_menu_command};
 use crate::placement::{
-    MonitorDescriptor, SnapResult, anchor_from_rect, resize_preserving_anchor, resolve_placement,
-    snap_drag_rect,
+    MonitorDescriptor, SnapResult, anchor_from_rect, resize_preserving_anchor,
+    resolve_detail_placement, resolve_placement, snap_drag_rect,
 };
 use crate::renderer::{CompactScene, RenderError};
 use crate::theme::resolve_theme;
 use crate::tray::{
     TRAY_RETRY_COUNT, TRAY_RETRY_INTERVAL_MS, TrayNotice, TrayState, TrayTransition,
 };
-use crate::window::{PixelRect, dip_to_px};
+use crate::window::{
+    DETAIL_WINDOW_HEIGHT_DIP, DETAIL_WINDOW_WIDTH_DIP, PixelRect, VK_DOWN_CODE, VK_ESCAPE_CODE,
+    VK_NEXT_CODE, VK_PRIOR_CODE, VK_UP_CODE, dip_to_px,
+};
 use crate::{StateReadSlot, UiError, UiWakeupHandle};
 
 const MAX_QUEUED_TRAY_NOTICES: usize = 16;
@@ -162,6 +168,7 @@ pub struct WindowInfo {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WakeupAction {
     pub redraw: bool,
+    pub detail_redraw: bool,
     pub reveal: bool,
     pub exit: bool,
 }
@@ -177,6 +184,15 @@ pub enum CompactWindowHitTest {
 struct DragSession {
     start_rect_px: PixelRect,
     last_snapped_anchor: EdgeAnchor,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct DetailViewState {
+    selected_category: DetailCategory,
+    scroll_offset_dip: f32,
+    scene: DetailScene,
+    rect_px: PixelRect,
+    dpi: u32,
 }
 
 /// Single-threaded UI state controller owned by the host message loop.
@@ -196,6 +212,7 @@ pub struct HostController {
     pending_size_sync_after_drag: bool,
     latest_snapshot: Option<MetricSnapshot>,
     latest_inventory: InventoryState,
+    displayed_inventory: Option<HardwareInventory>,
     tray_state: TrayState,
     render_pause: RenderPauseState,
     device_recovery: DeviceRecoveryTracker,
@@ -206,6 +223,7 @@ pub struct HostController {
     on_event: Box<dyn FnMut(UiEvent) + 'static>,
     shared: Arc<WakeupShared>,
     scene: CompactScene,
+    detail_view: Option<DetailViewState>,
     fatal_error: Option<UiError>,
 }
 
@@ -221,6 +239,7 @@ impl HostController {
     ) -> Self {
         let latest_snapshot = snapshot_slot.read_latest();
         let latest_inventory = inventory_slot.read_latest();
+        let displayed_inventory = next_displayed_inventory(None, &latest_inventory);
         let mut tray_state = TrayState::new();
         tray_state.mark_startup_ready();
         let effective_click_through =
@@ -256,6 +275,7 @@ impl HostController {
             pending_size_sync_after_drag: false,
             latest_snapshot,
             latest_inventory,
+            displayed_inventory,
             tray_state,
             render_pause: RenderPauseState::new(),
             device_recovery: DeviceRecoveryTracker::new(),
@@ -266,12 +286,161 @@ impl HostController {
             on_event,
             shared,
             scene,
+            detail_view: None,
             fatal_error: None,
         }
     }
 
     pub fn scene(&self) -> &CompactScene {
         &self.scene
+    }
+
+    /// Returns whether the **Detail View** floating window is currently open (`Some`).
+    pub fn is_detail_open(&self) -> bool {
+        self.detail_view.is_some()
+    }
+
+    /// Returns the active **Detail View** render scene when open (`None` when closed).
+    pub fn detail_scene(&self) -> Option<&DetailScene> {
+        self.detail_view.as_ref().map(|d| &d.scene)
+    }
+
+    /// Returns the active **Detail Category** when **Detail View** is open (`None` when closed).
+    #[cfg_attr(not(feature = "test-support"), allow(dead_code))]
+    pub fn detail_selected_category(&self) -> Option<DetailCategory> {
+        self.detail_view.as_ref().map(|d| d.selected_category)
+    }
+
+    /// Returns the active right-pane vertical scroll offset in DIPs when **Detail View** is open
+    /// (`None` when closed).
+    #[cfg_attr(not(feature = "test-support"), allow(dead_code))]
+    pub fn detail_scroll_offset_dip(&self) -> Option<f32> {
+        self.detail_view.as_ref().map(|d| d.scroll_offset_dip)
+    }
+
+    /// Returns the tracked **Detail View** physical rectangle when open.
+    #[cfg_attr(not(feature = "test-support"), allow(dead_code))]
+    pub fn detail_rect_px(&self) -> Option<PixelRect> {
+        self.detail_view.as_ref().map(|d| d.rect_px)
+    }
+
+    /// Returns the tracked **Detail View** monitor DPI when open.
+    #[cfg_attr(not(feature = "test-support"), allow(dead_code))]
+    pub fn detail_dpi(&self) -> Option<u32> {
+        self.detail_view.as_ref().map(|d| d.dpi)
+    }
+
+    /// Classifies a client-area DIP point inside the **Detail View** window.
+    pub fn detail_hit_test(&self, x_dip: f32, y_dip: f32) -> DetailHitZone {
+        match &self.detail_view {
+            Some(detail) => detail.scene.layout.hit_test(x_dip, y_dip),
+            None => detail_hit_test(x_dip, y_dip),
+        }
+    }
+
+    /// Classifies a client-area DIP point for **Detail View** `WM_NCHITTEST`.
+    ///
+    /// Always independent of **Compact View**'s `locked` and **Click-Through** settings.
+    #[cfg_attr(not(any(windows, feature = "test-support")), allow(dead_code))]
+    pub fn detail_window_hit_test(&self, x_dip: f32, y_dip: f32) -> DetailWindowHitTest {
+        self.detail_hit_test(x_dip, y_dip).window_hit_test()
+    }
+
+    fn detail_can_copy(&self) -> bool {
+        self.detail_view
+            .as_ref()
+            .is_some_and(|d| d.scene.layout.copy_button.enabled)
+    }
+
+    fn detail_can_refresh(&self) -> bool {
+        self.detail_view
+            .as_ref()
+            .is_some_and(|d| d.scene.layout.refresh_button.enabled)
+    }
+
+    fn update_inventory_state(&mut self, next_inventory: InventoryState) -> bool {
+        if next_inventory == self.latest_inventory {
+            return false;
+        }
+        self.displayed_inventory =
+            next_displayed_inventory(self.displayed_inventory.take(), &next_inventory);
+        self.latest_inventory = next_inventory;
+        true
+    }
+
+    fn sync_detail_theme_if_open(&mut self) -> bool {
+        let resolved_theme = resolve_theme(self.config.theme, self.system_is_light);
+        let Some(detail) = self.detail_view.as_mut() else {
+            return false;
+        };
+        if detail.scene.theme == resolved_theme {
+            return false;
+        }
+        detail.scene.theme = resolved_theme;
+        !self.render_pause.is_paused()
+    }
+
+    /// Rebuilds the open **Detail View** scene from `latest_inventory`, retained
+    /// `displayed_inventory`, `selected_category`, `scroll_offset_dip` (clamped into the new
+    /// `0.0..=max_scroll_dip`), and the resolved theme. Returns `true` only when the visible scene
+    /// changed and **Render Pause** is not active.
+    fn rebuild_detail_scene(&mut self) -> bool {
+        let resolved_theme = resolve_theme(self.config.theme, self.system_is_light);
+        let Some(detail) = self.detail_view.as_mut() else {
+            return false;
+        };
+        let next_scene = DetailScene::from_state_with_scroll(
+            resolved_theme,
+            &self.latest_inventory,
+            self.displayed_inventory.as_ref(),
+            detail.selected_category,
+            detail.scroll_offset_dip,
+        );
+        detail.scroll_offset_dip = next_scene.layout.scroll_offset_dip;
+        if next_scene == detail.scene {
+            return false;
+        }
+        detail.scene = next_scene;
+        !self.render_pause.is_paused()
+    }
+
+    /// Switches the active **Detail Category** when **Detail View** is open and resets the right
+    /// pane scroll offset to `0.0`.
+    ///
+    /// Returns `true` only when the category actually changed and **Render Pause** is inactive.
+    fn select_detail_category(&mut self, category: DetailCategory) -> bool {
+        let Some(detail) = self.detail_view.as_mut() else {
+            return false;
+        };
+        if detail.selected_category == category {
+            return false;
+        }
+        detail.selected_category = category;
+        detail.scroll_offset_dip = 0.0;
+        self.rebuild_detail_scene()
+    }
+
+    /// Adjusts the open **Detail View** right-pane scroll offset by `delta_dip`, clamping strictly
+    /// within `0.0..=max_scroll_dip`.
+    ///
+    /// Returns `true` only when the clamped offset actually changed and **Render Pause** is
+    /// inactive (so boundary hits and paused updates skip redundant redraws).
+    fn scroll_detail_by(&mut self, delta_dip: f32) -> bool {
+        if !delta_dip.is_finite() || delta_dip == 0.0 {
+            return false;
+        }
+        let Some(detail) = self.detail_view.as_mut() else {
+            return false;
+        };
+        let next_offset = clamp_scroll_offset(
+            detail.scroll_offset_dip + delta_dip,
+            detail.scene.layout.max_scroll_dip,
+        );
+        if (next_offset - detail.scroll_offset_dip).abs() <= f32::EPSILON {
+            return false;
+        }
+        detail.scroll_offset_dip = next_offset;
+        self.rebuild_detail_scene()
     }
 
     /// Returns whether the system tray icon is currently present.
@@ -545,21 +714,13 @@ impl HostController {
 
     /// Handles a left-click inside the **Compact View** client area (in logical DIPs).
     ///
-    /// Returns `true` when the click hit the `详细 ↗` button and invoked the Part 1 internal
-    /// no-op detail hook (replaced with Detail View toggle in Part 2 #17).
+    /// Returns `true` when the click hit the `详细 ↗` button. Production and lifecycle callers
+    /// should use [`dispatch_compact_click`] so hitting `详细 ↗` opens or focuses **Detail View**.
     pub fn handle_compact_click(&mut self, x_dip: f32, y_dip: f32) -> bool {
-        match self.scene.layout.hit_test(x_dip, y_dip) {
-            CompactHitZone::DetailButton => {
-                self.on_detail_button_clicked();
-                true
-            }
-            CompactHitZone::CardBody | CompactHitZone::Outside => false,
-        }
-    }
-
-    /// Part 1 internal hook for the `详细 ↗` button and `详细信息…` menu item (no-op until Part 2 #17).
-    fn on_detail_button_clicked(&mut self) {
-        log::debug!("Compact View detail action invoked (Part 1 internal no-op hook)");
+        matches!(
+            self.scene.layout.hit_test(x_dip, y_dip),
+            CompactHitZone::DetailButton
+        )
     }
 
     fn emit_event(&mut self, event: UiEvent) {
@@ -629,14 +790,24 @@ impl HostController {
                 let redraw = self.rebuild_scene();
                 WakeupAction {
                     redraw,
+                    detail_redraw: false,
                     reveal: false,
                     exit: false,
                 }
             }
             WakeupMessage::Inventory => {
                 self.shared.inventory_dirty.swap(false, Ordering::AcqRel);
-                self.latest_inventory = self.inventory_slot.read_latest();
-                WakeupAction::default()
+                let next_inventory = self.inventory_slot.read_latest();
+                if !self.update_inventory_state(next_inventory) {
+                    return WakeupAction::default();
+                }
+                let detail_redraw = self.rebuild_detail_scene();
+                WakeupAction {
+                    redraw: false,
+                    detail_redraw,
+                    reveal: false,
+                    exit: false,
+                }
             }
             WakeupMessage::Autostart => {
                 self.shared.autostart_dirty.swap(false, Ordering::AcqRel);
@@ -675,12 +846,14 @@ impl HostController {
                 };
                 WakeupAction {
                     redraw,
+                    detail_redraw: false,
                     reveal: true,
                     exit: false,
                 }
             }
             WakeupMessage::Exit => WakeupAction {
                 redraw: false,
+                detail_redraw: false,
                 reveal: false,
                 exit: true,
             },
@@ -731,6 +904,29 @@ pub trait HostBackend {
     fn render_frame(&mut self, scene: &CompactScene) -> Result<(), RenderError>;
     fn show_compact_no_activate(&mut self);
     fn hide_compact(&mut self) {}
+    /// Opens a fresh **Detail View** floating window (hidden until first frame renders) and
+    /// initializes its per-window renderer bound to the shared GPU devices.
+    ///
+    /// Returns [`RenderError::DeviceLost`] when the shared GPU device was lost before opening so
+    /// the host can run unified device-lost recovery and retry cleanly.
+    fn open_detail_window(&mut self, _rect: PixelRect, _dpi: u32) -> Result<(), RenderError> {
+        Ok(())
+    }
+    /// Restores (if minimized), shows, and attempts a single `SetForegroundWindow` focus on the
+    /// open **Detail View** window without using `AttachThreadInput`.
+    fn focus_detail_window(&mut self) {}
+    /// Renders one frame of the open **Detail View** window.
+    fn render_detail(&mut self, _scene: &DetailScene) -> Result<(), RenderError> {
+        Ok(())
+    }
+    /// Applies a `WM_DPICHANGED` placement/DPI update to the open **Detail View** window and
+    /// resizes its per-window swap chain.
+    fn apply_detail_placement(&mut self, _rect: PixelRect, _dpi: u32) -> Result<(), RenderError> {
+        Ok(())
+    }
+    /// Immediately drops the **Detail View** per-window renderer (flushing DComp) and destroys
+    /// its `HWND`, keeping shared GPU devices alive.
+    fn close_detail_window(&mut self) {}
     fn system_is_light_theme(&self) -> bool;
     fn wakeup_poster(&self) -> Arc<dyn WakeupPoster>;
     fn run_event_loop(&mut self, controller: &mut HostController);
@@ -840,16 +1036,364 @@ fn sync_placement_for_scene_size<B: HostBackend + ?Sized>(
     backend.apply_window_placement(resolved.rect_px, resolved.dpi)
 }
 
+/// Restores **Compact View** after a unified device-lost recovery initiated by **Detail View**
+/// (deferring repaint via `surface_dirty_while_hidden` while hidden or paused so neither view
+/// is left blank).
+fn rerender_compact_after_recovery<B: HostBackend + ?Sized>(
+    backend: &mut B,
+    controller: &mut HostController,
+) -> Result<(), RenderError> {
+    if !controller.compact_visible || controller.is_render_paused() {
+        controller.surface_dirty_while_hidden = true;
+        return Ok(());
+    }
+    sync_placement_for_scene_size(backend, controller)?;
+    backend.render_frame(controller.scene())
+}
+
+/// Restores open **Detail View** after a unified device-lost recovery initiated by **Compact View**
+/// (skipping draw while in **Render Pause**, since resume repaints unconditionally).
+fn rerender_detail_after_recovery<B: HostBackend + ?Sized>(
+    backend: &mut B,
+    controller: &mut HostController,
+) -> Result<(), RenderError> {
+    if !controller.is_detail_open() || controller.is_render_paused() {
+        return Ok(());
+    }
+    let Some(scene) = controller.detail_scene() else {
+        return Ok(());
+    };
+    backend.render_detail(scene)
+}
+
+/// Renders **Compact View** through unified device-lost recovery.
+///
+/// Returns `(fatal_error, detail_rendered_during_recovery)` so callers that also plan to repaint
+/// **Detail View** (e.g. theme switch or unpause) avoid redundant double-renders after recovery.
+fn render_current_scene_with_status<B: HostBackend + ?Sized>(
+    backend: &mut B,
+    controller: &mut HostController,
+) -> (bool, bool) {
+    if controller.end_session_handled {
+        return (false, false);
+    }
+    let mut detail_rendered_on_recovery = false;
+    let result = run_with_device_recovery(backend, controller, |backend, controller, recovered| {
+        detail_rendered_on_recovery = false;
+        sync_placement_for_scene_size(backend, controller)?;
+        backend.render_frame(controller.scene())?;
+        if recovered && controller.is_detail_open() && !controller.is_render_paused() {
+            rerender_detail_after_recovery(backend, controller)?;
+            detail_rendered_on_recovery = true;
+        }
+        Ok(())
+    });
+    if let Err(err) = result {
+        controller.set_fatal_error(err);
+        return (true, false);
+    }
+    (false, detail_rendered_on_recovery)
+}
+
 fn render_current_scene<B: HostBackend + ?Sized>(
+    backend: &mut B,
+    controller: &mut HostController,
+) -> bool {
+    render_current_scene_with_status(backend, controller).0
+}
+
+fn render_current_detail_scene<B: HostBackend + ?Sized>(
+    backend: &mut B,
+    controller: &mut HostController,
+) -> bool {
+    if controller.end_session_handled || !controller.is_detail_open() {
+        return false;
+    }
+    let result = run_with_device_recovery(backend, controller, |backend, controller, recovered| {
+        let Some(scene) = controller.detail_scene() else {
+            return Ok(());
+        };
+        backend.render_detail(scene)?;
+        if recovered {
+            rerender_compact_after_recovery(backend, controller)?;
+        }
+        Ok(())
+    });
+    if let Err(err) = result {
+        controller.set_fatal_error(err);
+        return true;
+    }
+    false
+}
+
+fn open_or_focus_detail_view<B: HostBackend + ?Sized>(
     backend: &mut B,
     controller: &mut HostController,
 ) -> bool {
     if controller.end_session_handled {
         return false;
     }
-    let result = run_with_device_recovery(backend, controller, |backend, controller, _recovered| {
-        sync_placement_for_scene_size(backend, controller)?;
-        backend.render_frame(controller.scene())
+    if controller.detail_view.is_some() {
+        backend.focus_detail_window();
+        return false;
+    }
+
+    let monitors = backend.enumerate_monitors();
+    let (rect_px, dpi) = resolve_detail_placement(
+        &monitors,
+        controller.current_rect_px,
+        controller.compact_visible,
+    );
+    let theme = resolve_theme(controller.config.theme, controller.system_is_light);
+    let selected_category = DetailCategory::Cpu;
+    let scene = DetailScene::from_state_with_scroll(
+        theme,
+        &controller.latest_inventory,
+        controller.displayed_inventory.as_ref(),
+        selected_category,
+        0.0,
+    );
+
+    let mut window_opened = false;
+    let mut any_recovered = false;
+    let result = run_with_device_recovery(backend, controller, |backend, controller, recovered| {
+        if recovered {
+            any_recovered = true;
+        }
+        if !window_opened {
+            backend.open_detail_window(rect_px, dpi)?;
+            window_opened = true;
+            controller.detail_view = Some(DetailViewState {
+                selected_category,
+                scroll_offset_dip: 0.0,
+                scene: scene.clone(),
+                rect_px,
+                dpi,
+            });
+        }
+        if !controller.is_render_paused()
+            && let Some(active_scene) = controller.detail_scene()
+        {
+            backend.render_detail(active_scene)?;
+        }
+        if recovered {
+            rerender_compact_after_recovery(backend, controller)?;
+        }
+        Ok(())
+    });
+
+    match result {
+        Ok(()) => {
+            backend.focus_detail_window();
+            controller.emit_event(UiEvent::RequestVolumeRefresh);
+            false
+        }
+        Err(UiError::DeviceLostExhausted) => {
+            if controller.detail_view.take().is_some() {
+                backend.close_detail_window();
+            }
+            controller.set_fatal_error(UiError::DeviceLostExhausted);
+            true
+        }
+        Err(err) => {
+            if !window_opened {
+                log::warn!("failed to open Detail View window: {err}");
+                if any_recovered {
+                    if !controller.compact_visible || controller.is_render_paused() {
+                        controller.surface_dirty_while_hidden = true;
+                    } else {
+                        return render_current_scene(backend, controller);
+                    }
+                }
+                false
+            } else {
+                if controller.detail_view.take().is_some() {
+                    backend.close_detail_window();
+                }
+                controller.set_fatal_error(err);
+                true
+            }
+        }
+    }
+}
+
+/// Handles a left-click inside the **Compact View** client area (in logical DIPs).
+///
+/// Clicking `详细 ↗` opens **Detail View** (emitting `UiEvent::RequestVolumeRefresh` once) or
+/// focuses the existing instance without emitting a duplicate refresh event.
+pub fn dispatch_compact_click<B: HostBackend + ?Sized>(
+    backend: &mut B,
+    controller: &mut HostController,
+    x_dip: f32,
+    y_dip: f32,
+) -> bool {
+    if !controller.handle_compact_click(x_dip, y_dip) {
+        return false;
+    }
+    open_or_focus_detail_view(backend, controller)
+}
+
+/// Handles a left-click inside the **Detail View** client area (in logical DIPs).
+pub fn dispatch_detail_left_click<B: HostBackend + ?Sized>(
+    backend: &mut B,
+    controller: &mut HostController,
+    x_dip: f32,
+    y_dip: f32,
+) -> bool {
+    if !controller.is_detail_open() {
+        return false;
+    }
+    match controller.detail_hit_test(x_dip, y_dip) {
+        DetailHitZone::CloseButton => dispatch_detail_close(backend, controller),
+        DetailHitZone::CopySummaryButton => {
+            if controller.detail_can_copy() {
+                controller.emit_event(UiEvent::CopyInventorySummary);
+            }
+            false
+        }
+        DetailHitZone::RefreshButton => {
+            if controller.detail_can_refresh() {
+                controller.emit_event(UiEvent::RequestInventoryRefresh);
+            }
+            false
+        }
+        DetailHitZone::NavItem(category) => {
+            if controller.select_detail_category(category) {
+                render_current_detail_scene(backend, controller)
+            } else {
+                false
+            }
+        }
+        DetailHitZone::HeaderDrag | DetailHitZone::Body | DetailHitZone::Outside => false,
+    }
+}
+
+/// Handles `WM_KEYDOWN` on the **Detail View** window (`Esc` closes immediately; `↑/↓` switches
+/// the active **Detail Category**; `PageUp`/`PageDown` scrolls the right-pane detail viewport).
+pub fn dispatch_detail_key_down<B: HostBackend + ?Sized>(
+    backend: &mut B,
+    controller: &mut HostController,
+    vkey: u16,
+) -> bool {
+    if !controller.is_detail_open() {
+        return false;
+    }
+    match vkey {
+        VK_ESCAPE_CODE => dispatch_detail_close(backend, controller),
+        VK_UP_CODE => {
+            let Some(current) = controller.detail_selected_category() else {
+                return false;
+            };
+            if controller.select_detail_category(current.prev()) {
+                render_current_detail_scene(backend, controller)
+            } else {
+                false
+            }
+        }
+        VK_DOWN_CODE => {
+            let Some(current) = controller.detail_selected_category() else {
+                return false;
+            };
+            if controller.select_detail_category(current.next()) {
+                render_current_detail_scene(backend, controller)
+            } else {
+                false
+            }
+        }
+        VK_PRIOR_CODE => {
+            let step = controller
+                .detail_scene()
+                .map(|s| scroll_page_step(s.layout.content_viewport_rect.height))
+                .unwrap_or(0.0);
+            if controller.scroll_detail_by(-step) {
+                render_current_detail_scene(backend, controller)
+            } else {
+                false
+            }
+        }
+        VK_NEXT_CODE => {
+            let step = controller
+                .detail_scene()
+                .map(|s| scroll_page_step(s.layout.content_viewport_rect.height))
+                .unwrap_or(0.0);
+            if controller.scroll_detail_by(step) {
+                render_current_detail_scene(backend, controller)
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Handles `WM_MOUSEWHEEL` on the **Detail View** window, scrolling the right-pane content
+/// clamped to `0.0..=max_scroll_dip` and redrawing only when the clamped offset changes.
+pub fn dispatch_detail_mouse_wheel<B: HostBackend + ?Sized>(
+    backend: &mut B,
+    controller: &mut HostController,
+    delta: i16,
+) -> bool {
+    if !controller.is_detail_open() {
+        return false;
+    }
+    let delta_dip = scroll_delta_from_wheel(delta);
+    if controller.scroll_detail_by(delta_dip) {
+        render_current_detail_scene(backend, controller)
+    } else {
+        false
+    }
+}
+
+/// Immediately closes the **Detail View** window and drops its per-window rendering resources.
+///
+/// Idempotent: calling when already closed is a safe no-op.
+pub fn dispatch_detail_close<B: HostBackend + ?Sized>(
+    backend: &mut B,
+    controller: &mut HostController,
+) -> bool {
+    if controller.detail_view.take().is_none() {
+        return false;
+    }
+    backend.close_detail_window();
+    false
+}
+
+/// Handles `WM_DPICHANGED` on the **Detail View** window, preserving the drag-anchored
+/// `suggested_rect_px` origin while recomputing exact `600×430 DIP` dimensions at `effective_dpi`
+/// and rebuilding DPI-dependent swap-chain/D2D target resources.
+pub fn dispatch_detail_dpi_changed<B: HostBackend + ?Sized>(
+    backend: &mut B,
+    controller: &mut HostController,
+    new_dpi: u32,
+    suggested_rect_px: PixelRect,
+) -> bool {
+    if controller.end_session_handled {
+        return false;
+    }
+    let effective_dpi = new_dpi.max(96);
+    let rect_px = PixelRect {
+        x: suggested_rect_px.x,
+        y: suggested_rect_px.y,
+        width: dip_to_px(DETAIL_WINDOW_WIDTH_DIP, effective_dpi).max(1),
+        height: dip_to_px(DETAIL_WINDOW_HEIGHT_DIP, effective_dpi).max(1),
+    };
+    let Some(detail) = controller.detail_view.as_mut() else {
+        return false;
+    };
+    detail.rect_px = rect_px;
+    detail.dpi = effective_dpi;
+
+    let result = run_with_device_recovery(backend, controller, |backend, controller, recovered| {
+        backend.apply_detail_placement(rect_px, effective_dpi)?;
+        if !controller.is_render_paused()
+            && let Some(scene) = controller.detail_scene()
+        {
+            backend.render_detail(scene)?;
+        }
+        if recovered {
+            rerender_compact_after_recovery(backend, controller)?;
+        }
+        Ok(())
     });
     if let Err(err) = result {
         controller.set_fatal_error(err);
@@ -886,6 +1430,9 @@ fn apply_resolved_placement<B: HostBackend + ?Sized>(
             } else {
                 backend.render_frame(controller.scene())?;
             }
+        }
+        if recovered {
+            rerender_detail_after_recovery(backend, controller)?;
         }
         Ok(())
     });
@@ -998,6 +1545,9 @@ pub fn dispatch_wakeup<B: HostBackend + ?Sized>(
     if action.redraw && render_current_scene(backend, controller) {
         return true;
     }
+    if action.detail_redraw && render_current_detail_scene(backend, controller) {
+        return true;
+    }
     if action.reveal {
         backend.show_compact_no_activate();
         backend.start_reveal_highlight_timer(REVEAL_HIGHLIGHT_TICK_MS);
@@ -1037,10 +1587,12 @@ pub fn dispatch_menu_command<B: HostBackend + ?Sized>(
 ) -> bool {
     let prev_layer = controller.config().window_layer;
     let prev_effective_click_through = controller.effective_click_through();
+    let is_exit = command == MenuCommand::Exit;
     let outcome = apply_menu_command(&controller.menu_state(), command);
     if let Some(new_config) = outcome.new_config {
         let next_layer = new_config.window_layer;
         let needs_redraw = controller.apply_config(new_config);
+        let detail_needs_redraw = controller.sync_detail_theme_if_open();
         let next_effective_click_through = controller.effective_click_through();
         if next_layer != prev_layer {
             backend.apply_window_layer(next_layer);
@@ -1048,9 +1600,23 @@ pub fn dispatch_menu_command<B: HostBackend + ?Sized>(
         if next_effective_click_through != prev_effective_click_through {
             backend.apply_click_through(next_effective_click_through);
         }
-        if needs_redraw && render_current_scene(backend, controller) {
+        let mut detail_already_rendered = false;
+        if needs_redraw {
+            let (fatal, detail_rendered) = render_current_scene_with_status(backend, controller);
+            if fatal {
+                return true;
+            }
+            detail_already_rendered = detail_rendered;
+        }
+        if detail_needs_redraw
+            && !detail_already_rendered
+            && render_current_detail_scene(backend, controller)
+        {
             return true;
         }
+    }
+    if is_exit {
+        let _ = dispatch_detail_close(backend, controller);
     }
     for event in outcome.events {
         controller.emit_event(event);
@@ -1060,10 +1626,7 @@ pub fn dispatch_menu_command<B: HostBackend + ?Sized>(
         MenuLocalAction::SetCompactVisible(visible) => {
             apply_compact_visibility(backend, controller, visible)
         }
-        MenuLocalAction::OpenDetailView => {
-            controller.on_detail_button_clicked();
-            false
-        }
+        MenuLocalAction::OpenDetailView => open_or_focus_detail_view(backend, controller),
         MenuLocalAction::ResetPositionToPrimary => reset_position_to_primary(backend, controller),
     }
 }
@@ -1110,9 +1673,12 @@ pub fn dispatch_exit_size_move<B: HostBackend + ?Sized>(
             let _ = render_current_scene(backend, controller);
         } else {
             let res =
-                run_with_device_recovery(backend, controller, |backend, controller, _recovered| {
+                run_with_device_recovery(backend, controller, |backend, controller, recovered| {
                     sync_placement_for_scene_size(backend, controller)?;
                     controller.surface_dirty_while_hidden = true;
+                    if recovered {
+                        rerender_detail_after_recovery(backend, controller)?;
+                    }
                     Ok(())
                 });
             if let Err(err) = res {
@@ -1199,10 +1765,19 @@ pub fn dispatch_setting_change<B: HostBackend + ?Sized>(
     controller: &mut HostController,
 ) -> bool {
     let is_light = backend.system_is_light_theme();
-    if controller.set_system_is_light(is_light) {
-        return render_current_scene(backend, controller);
+    let compact_needs_redraw = controller.set_system_is_light(is_light);
+    let detail_needs_redraw = controller.sync_detail_theme_if_open();
+    let mut detail_already_rendered = false;
+    if compact_needs_redraw {
+        let (fatal, detail_rendered) = render_current_scene_with_status(backend, controller);
+        if fatal {
+            return true;
+        }
+        detail_already_rendered = detail_rendered;
     }
-    false
+    detail_needs_redraw
+        && !detail_already_rendered
+        && render_current_detail_scene(backend, controller)
 }
 
 /// Handles `WM_DISPLAYCHANGE`: re-enumerates monitors and re-resolves placement against the saved
@@ -1282,13 +1857,14 @@ pub fn dispatch_tray_retry_tick<B: HostBackend + ?Sized>(
 /// Handles `WM_ENDSESSION`: when `ending` is `true`, emits `UiEvent::ExitRequested`, discards
 /// buffered tray notices, and returns `true` so the host tears down and exits immediately.
 pub fn dispatch_end_session<B: HostBackend + ?Sized>(
-    _backend: &mut B,
+    backend: &mut B,
     controller: &mut HostController,
     ending: bool,
 ) -> bool {
     if !ending {
         return false;
     }
+    let _ = dispatch_detail_close(backend, controller);
     controller.handle_end_session();
     true
 }
@@ -1306,23 +1882,39 @@ fn apply_pause_transition<B: HostBackend + ?Sized>(
         return false;
     }
 
-    // Exiting Render Pause: clear snapshot dirty flag before reading the latest snapshot so
-    // concurrent updates cannot be missed, rebuild scene, and render once if visible.
+    // Exiting Render Pause: clear dirty flags before reading the latest slots so concurrent
+    // updates cannot be missed, rebuild scenes, and repaint active views once.
     controller
         .shared
         .snapshot_dirty
         .swap(false, Ordering::AcqRel);
     controller.latest_snapshot = controller.snapshot_slot.read_latest();
+    controller
+        .shared
+        .inventory_dirty
+        .swap(false, Ordering::AcqRel);
+    let next_inventory = controller.inventory_slot.read_latest();
+    let _ = controller.update_inventory_state(next_inventory);
+    let _ = controller.rebuild_detail_scene();
 
+    let mut detail_already_rendered = false;
     if controller.compact_visible {
         let _ = controller.rebuild_scene();
         controller.dirty_while_hidden = false;
         controller.surface_dirty_while_hidden = false;
-        render_current_scene(backend, controller)
+        let (fatal, detail_rendered) = render_current_scene_with_status(backend, controller);
+        if fatal {
+            return true;
+        }
+        detail_already_rendered = detail_rendered;
     } else {
         controller.dirty_while_hidden = true;
-        false
     }
+
+    if controller.is_detail_open() && !detail_already_rendered {
+        return render_current_detail_scene(backend, controller);
+    }
+    false
 }
 
 /// Handles `WM_WTSSESSION_CHANGE` (`WTS_SESSION_LOCK` / `WTS_SESSION_UNLOCK`).
@@ -1455,6 +2047,7 @@ pub fn run_host_with_backend<B: HostBackend>(
     }
 
     shared.mark_closed();
+    let _ = dispatch_detail_close(&mut backend, &mut controller);
     controller.on_exit();
     backend.destroy_tray();
     backend.destroy_renderer();
@@ -1508,9 +2101,12 @@ mod win32 {
 
     use super::{
         CompactWindowHitTest, HostBackend, HostController, WakeupMessage, WakeupPoster, WindowInfo,
-        dispatch_device_change, dispatch_display_change, dispatch_display_power,
-        dispatch_dpi_changed, dispatch_end_session, dispatch_enter_size_move,
-        dispatch_exit_size_move, dispatch_menu_command, dispatch_moving, dispatch_power_suspend,
+        dispatch_compact_click, dispatch_detail_close, dispatch_detail_dpi_changed,
+        dispatch_detail_key_down, dispatch_detail_left_click, dispatch_detail_mouse_wheel,
+        dispatch_device_change,
+        dispatch_display_change, dispatch_display_power, dispatch_dpi_changed,
+        dispatch_end_session, dispatch_enter_size_move, dispatch_exit_size_move,
+        dispatch_menu_command, dispatch_moving, dispatch_power_suspend,
         dispatch_reveal_highlight_tick, dispatch_session_lock, dispatch_setting_change,
         dispatch_taskbar_created, dispatch_tray_left_click, dispatch_tray_retry_tick,
         dispatch_wakeup, dispatch_work_area_change,
@@ -1519,10 +2115,12 @@ mod win32 {
     use crate::click_through::win32::Win32ClickThroughController;
     use crate::compact_layout::compute_compact_layout;
     use crate::desktop_layer::win32::DesktopLayerController;
+    use crate::detail_renderer::win32::DetailRenderer;
+    use crate::detail_renderer::{DetailScene, DetailWindowHitTest};
     use crate::menu_model::build_menu;
     use crate::placement::MonitorDescriptor;
-    use crate::renderer::{CompactScene, RenderError};
-    use crate::renderer::win32::DCompRenderer;
+    use crate::renderer::win32::{DCompRenderer, SharedGpuDevices};
+    use crate::renderer::{CompactScene, RenderError, SharedGpuStack};
     use crate::theme::query_system_apps_use_light_theme;
     use crate::tray::win32::{Win32Tray, show_popup_menu};
     use crate::tray::{TRAY_ICON_ID, TrayNotice};
@@ -1717,9 +2315,8 @@ mod win32 {
                 None
             }
             Win32WindowEvent::CompactLeftClick { x_dip, y_dip } => {
-                dispatch_mut(state, |_, controller| {
-                    let _ = controller.handle_compact_click(x_dip, y_dip);
-                    false
+                dispatch_mut(state, |backend, controller| {
+                    dispatch_compact_click(backend, controller, x_dip, y_dip)
                 });
                 None
             }
@@ -1901,31 +2498,81 @@ mod win32 {
                 });
                 None
             }
+            Win32WindowEvent::DetailHitTest { x_dip, y_dip } => {
+                let hit = match state.ctx.try_borrow() {
+                    Ok(guard) => guard.controller.detail_window_hit_test(x_dip, y_dip),
+                    Err(_) => DetailWindowHitTest::Client,
+                };
+                let code = match hit {
+                    DetailWindowHitTest::Caption => HTCAPTION,
+                    DetailWindowHitTest::Client => HTCLIENT,
+                };
+                Some(LRESULT(code as isize))
+            }
+            Win32WindowEvent::DetailLeftClick { x_dip, y_dip } => {
+                dispatch_mut(state, |backend, controller| {
+                    dispatch_detail_left_click(backend, controller, x_dip, y_dip)
+                });
+                None
+            }
+            Win32WindowEvent::DetailKeyDown { vkey } => {
+                dispatch_mut(state, |backend, controller| {
+                    dispatch_detail_key_down(backend, controller, vkey)
+                });
+                None
+            }
+            Win32WindowEvent::DetailMouseWheel { delta } => {
+                dispatch_mut(state, |backend, controller| {
+                    dispatch_detail_mouse_wheel(backend, controller, delta)
+                });
+                None
+            }
+            Win32WindowEvent::DetailCloseRequested => {
+                dispatch_mut(state, dispatch_detail_close);
+                None
+            }
+            Win32WindowEvent::DetailDpiChanged {
+                dpi,
+                suggested_rect,
+            } => {
+                dispatch_mut(state, |backend, controller| {
+                    dispatch_detail_dpi_changed(backend, controller, dpi, suggested_rect)
+                });
+                None
+            }
         }
     }
 
+    struct WindowRenderers {
+        compact: DCompRenderer,
+        detail: Option<DetailRenderer>,
+    }
+
     pub(crate) struct Win32HostBackend {
-        _com: ComGuard,
-        windows: Option<HostWindows>,
-        desktop_layer: Option<DesktopLayerController>,
-        click_through: Option<Win32ClickThroughController>,
-        renderer: Option<DCompRenderer>,
+        // Drop order is significant:
+        // 1. Tray and GPU stack (per-window renderers before shared devices) drop before windows.
+        // 2. `_com` drops last so COM remains initialized while all D3D/DXGI/D2D/DComp objects drop.
         tray: Option<Win32Tray>,
+        gpu: SharedGpuStack<SharedGpuDevices, WindowRenderers>,
+        click_through: Option<Win32ClickThroughController>,
+        desktop_layer: Option<DesktopLayerController>,
+        windows: Option<HostWindows>,
         monitors: Vec<MonitorDescriptor>,
         poster: Arc<Win32WakeupPoster>,
+        _com: ComGuard,
     }
 
     impl Win32HostBackend {
         pub(crate) fn new() -> Self {
             Self {
-                _com: ComGuard::init_sta(),
-                windows: None,
-                desktop_layer: None,
-                click_through: None,
-                renderer: None,
                 tray: None,
+                gpu: SharedGpuStack::new(),
+                click_through: None,
+                desktop_layer: None,
+                windows: None,
                 monitors: Vec::new(),
                 poster: Arc::new(Win32WakeupPoster::new()),
+                _com: ComGuard::init_sta(),
             }
         }
     }
@@ -1974,32 +2621,63 @@ mod win32 {
                     )
                 })?;
 
-            let renderer = DCompRenderer::new(
-                compact_hwnd,
-                window.placement.width.max(1) as u32,
-                window.placement.height.max(1) as u32,
-                window.dpi,
-            )?;
-            self.renderer = Some(renderer);
-            Ok(())
+            self.gpu.init(SharedGpuDevices::new, |devices| {
+                let compact = DCompRenderer::new(
+                    devices,
+                    compact_hwnd,
+                    window.placement.width.max(1) as u32,
+                    window.placement.height.max(1) as u32,
+                    window.dpi,
+                )?;
+                Ok(WindowRenderers {
+                    compact,
+                    detail: None,
+                })
+            })
         }
 
         fn recreate_renderer(&mut self) -> Result<(), UiError> {
-            // Drop the previous DCompRenderer FIRST so its IDCompositionTarget detaches cleanly
-            // from `compact_hwnd` before creating a fresh target and D3D11/D2D1/DXGI stack.
-            self.renderer = None;
-            let windows = self.windows.as_ref().ok_or_else(|| {
-                UiError::RendererInitFailed("compact window missing during renderer recreate".into())
-            })?;
+            // Drop per-window renderer(s) FIRST, commit DComp detach, then drop SharedGpuDevices
+            // before rebuilding SharedGpuDevices (hardware -> WARP fallback) and per-window
+            // renderer(s) for both Compact View and (when open) Detail View.
+            let Some(windows) = self.windows.as_ref() else {
+                self.gpu.destroy(SharedGpuDevices::commit_dcomp_best_effort);
+                return Err(UiError::RendererInitFailed(
+                    "compact window missing during renderer recreate".into(),
+                ));
+            };
+            let compact_hwnd = windows.compact_hwnd();
             let placement = windows.placement();
-            let renderer = DCompRenderer::new(
-                windows.compact_hwnd(),
-                placement.width.max(1) as u32,
-                placement.height.max(1) as u32,
-                windows.dpi(),
-            )?;
-            self.renderer = Some(renderer);
-            Ok(())
+            let dpi = windows.dpi();
+            let detail_info = windows.detail_window_info();
+
+            self.gpu.recreate(
+                SharedGpuDevices::commit_dcomp_best_effort,
+                SharedGpuDevices::new,
+                |devices| {
+                    let compact = DCompRenderer::new(
+                        devices,
+                        compact_hwnd,
+                        placement.width.max(1) as u32,
+                        placement.height.max(1) as u32,
+                        dpi,
+                    )?;
+                    let detail = match detail_info {
+                        Some((detail_hwnd, detail_rect, detail_dpi)) => Some(
+                            DetailRenderer::new(
+                                devices,
+                                detail_hwnd,
+                                detail_rect.width.max(1) as u32,
+                                detail_rect.height.max(1) as u32,
+                                detail_dpi,
+                            )
+                            .map_err(RenderError::into_ui_error)?,
+                        ),
+                        None => None,
+                    };
+                    Ok(WindowRenderers { compact, detail })
+                },
+            )
         }
 
         fn init_tray(&mut self) -> Result<(), UiError> {
@@ -2089,8 +2767,8 @@ mod win32 {
                 return Ok(());
             };
             let (width_px, height_px, dpi) = windows.resize_compact(width_dip, height_dip);
-            if let Some(renderer) = self.renderer.as_mut() {
-                renderer.resize(width_px, height_px, dpi)?;
+            if let Some(renderers) = self.gpu.windows_mut() {
+                renderers.compact.resize(width_px, height_px, dpi)?;
             }
             Ok(())
         }
@@ -2113,19 +2791,105 @@ mod win32 {
                 return Ok(());
             };
             let (width_px, height_px, effective_dpi) = windows.apply_placement(rect, dpi);
-            if let Some(renderer) = self.renderer.as_mut() {
-                renderer.resize(width_px, height_px, effective_dpi)?;
+            if let Some(renderers) = self.gpu.windows_mut() {
+                renderers.compact.resize(width_px, height_px, effective_dpi)?;
             }
             Ok(())
         }
 
         fn render_frame(&mut self, scene: &CompactScene) -> Result<(), RenderError> {
-            let renderer = self.renderer.as_mut().ok_or_else(|| {
+            let (devices, renderers) = self.gpu.parts_mut().ok_or_else(|| {
                 RenderError::Fatal(UiError::RendererInitFailed(
                     "renderer unavailable during render_frame".into(),
                 ))
             })?;
-            renderer.render(scene)
+            renderers.compact.render(devices, scene)
+        }
+
+        fn open_detail_window(&mut self, rect: PixelRect, dpi: u32) -> Result<(), RenderError> {
+            let Some(windows) = self.windows.as_mut() else {
+                return Err(RenderError::Fatal(UiError::WindowInitFailed(
+                    "host windows unavailable during open_detail_window".into(),
+                )));
+            };
+            let (detail_hwnd, actual_rect, actual_dpi) = windows
+                .create_detail_window(rect, dpi)
+                .map_err(RenderError::Fatal)?;
+
+            let init_res = match self.gpu.parts_mut() {
+                Some((devices, renderers)) => {
+                    let res = DetailRenderer::new(
+                        devices,
+                        detail_hwnd,
+                        actual_rect.width.max(1) as u32,
+                        actual_rect.height.max(1) as u32,
+                        actual_dpi,
+                    );
+                    match res {
+                        Ok(detail_renderer) => {
+                            renderers.detail = Some(detail_renderer);
+                            Ok(())
+                        }
+                        Err(err) => Err(err),
+                    }
+                }
+                None => Err(RenderError::Fatal(UiError::RendererInitFailed(
+                    "shared GPU devices unavailable during open_detail_window".into(),
+                ))),
+            };
+
+            if let Err(err) = init_res {
+                windows.destroy_detail_window();
+                return Err(err);
+            }
+            Ok(())
+        }
+
+        fn focus_detail_window(&mut self) {
+            if let Some(windows) = &self.windows {
+                windows.focus_detail_window();
+            }
+        }
+
+        fn render_detail(&mut self, scene: &DetailScene) -> Result<(), RenderError> {
+            let (devices, renderers) = self.gpu.parts_mut().ok_or_else(|| {
+                RenderError::Fatal(UiError::RendererInitFailed(
+                    "shared GPU devices unavailable during render_detail".into(),
+                ))
+            })?;
+            let detail = renderers.detail.as_mut().ok_or_else(|| {
+                RenderError::Fatal(UiError::RendererInitFailed(
+                    "detail renderer unavailable during render_detail".into(),
+                ))
+            })?;
+            detail.render(devices, scene)
+        }
+
+        fn apply_detail_placement(&mut self, rect: PixelRect, dpi: u32) -> Result<(), RenderError> {
+            let Some(windows) = self.windows.as_mut() else {
+                return Ok(());
+            };
+            let (width_px, height_px, effective_dpi) = windows.apply_detail_placement(rect, dpi);
+            if let Some(renderers) = self.gpu.windows_mut()
+                && let Some(detail) = renderers.detail.as_mut()
+            {
+                detail.resize(width_px, height_px, effective_dpi)?;
+            }
+            Ok(())
+        }
+
+        fn close_detail_window(&mut self) {
+            // Drop per-window DetailRenderer FIRST and commit DComp detach immediately before
+            // destroying the HWND so DWM releases swap chain and visual resources right away,
+            // while keeping SharedGpuDevices and Compact View alive (ADR-0002).
+            if let Some((devices, renderers)) = self.gpu.parts_mut()
+                && renderers.detail.take().is_some()
+            {
+                devices.commit_dcomp_best_effort();
+            }
+            if let Some(windows) = self.windows.as_mut() {
+                windows.destroy_detail_window();
+            }
         }
 
         fn show_compact_no_activate(&mut self) {
@@ -2152,10 +2916,15 @@ mod win32 {
         }
 
         fn run_event_loop(&mut self, controller: &mut HostController) {
-            let Some((host_hwnd, compact_hwnd)) = self
-                .windows
-                .as_ref()
-                .map(|w| (w.host_hwnd(), w.compact_hwnd()))
+            let Some((host_hwnd, compact_hwnd, detail_tracker, active_trampoline)) =
+                self.windows.as_ref().map(|w| {
+                    (
+                        w.host_hwnd(),
+                        w.compact_hwnd(),
+                        w.detail_hwnd_tracker(),
+                        w.active_trampoline_cell(),
+                    )
+                })
             else {
                 return;
             };
@@ -2180,6 +2949,8 @@ mod win32 {
                 HostWindows::attach_dispatch_trampoline_for_hwnds(
                     host_hwnd,
                     compact_hwnd,
+                    detail_tracker,
+                    active_trampoline,
                     &trampoline,
                 )
             };
@@ -2211,7 +2982,7 @@ mod win32 {
         }
 
         fn destroy_renderer(&mut self) {
-            self.renderer = None;
+            self.gpu.destroy(SharedGpuDevices::commit_dcomp_best_effort);
         }
 
         fn destroy_desktop_layer(&mut self) {
