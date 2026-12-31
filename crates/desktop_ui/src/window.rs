@@ -39,6 +39,14 @@ pub const DETAIL_WINDOW_TITLE: &str = "硬件详细信息";
 #[allow(dead_code)]
 pub const VK_ESCAPE_CODE: u16 = 0x1B;
 
+/// Win32 virtual-key code for `PageUp` (`VK_PRIOR`), used to scroll the **Detail View** pane up.
+#[allow(dead_code)]
+pub const VK_PRIOR_CODE: u16 = 0x21;
+
+/// Win32 virtual-key code for `PageDown` (`VK_NEXT`), used to scroll the **Detail View** pane down.
+#[allow(dead_code)]
+pub const VK_NEXT_CODE: u16 = 0x22;
+
 /// Win32 virtual-key code for `Up Arrow` (`VK_UP`), used to step to the previous **Detail Category**.
 #[allow(dead_code)]
 pub const VK_UP_CODE: u16 = 0x26;
@@ -46,6 +54,9 @@ pub const VK_UP_CODE: u16 = 0x26;
 /// Win32 virtual-key code for `Down Arrow` (`VK_DOWN`), used to step to the next **Detail Category**.
 #[allow(dead_code)]
 pub const VK_DOWN_CODE: u16 = 0x28;
+
+/// Standard Win32 `WM_MOUSEWHEEL` notch delta (`WHEEL_DELTA = 120`).
+pub const WHEEL_DELTA: i16 = 120;
 
 /// Inset from the primary monitor work-area top-right corner for **Fallback Placement** in DIPs.
 pub const FALLBACK_INSET_DIP: f32 = 16.0;
@@ -255,7 +266,7 @@ pub(crate) mod win32 {
     use windows::Win32::UI::HiDpi::{
         DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
     };
-    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_MENU};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_MENU, VK_NEXT, VK_PRIOR};
     use windows::Win32::UI::WindowsAndMessaging::{
         ChangeWindowMessageFilterEx, CreateWindowExW, DEVICE_NOTIFY_WINDOW_HANDLE, DefWindowProcW,
         DestroyWindow, GWLP_USERDATA, GetCursorPos, GetWindowLongPtrW, GetWindowRect, HTCLIENT,
@@ -264,25 +275,30 @@ pub(crate) mod win32 {
         RegisterClassExW, RegisterWindowMessageW, SC_KEYMENU, SC_MAXIMIZE, SC_MINIMIZE,
         SC_MOUSEMENU, SC_SIZE, SPI_SETWORKAREA, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE,
         SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
-        SetWindowPos, ShowWindow, WM_CLOSE, WM_CONTEXTMENU, WM_DEVICECHANGE, WM_DISPLAYCHANGE,
-        WM_DPICHANGED, WM_ENDSESSION, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE,
-        WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOVING, WM_NCHITTEST, WM_NCLBUTTONDBLCLK,
-        WM_NCRBUTTONDOWN, WM_NCRBUTTONUP, WM_PAINT, WM_POWERBROADCAST, WM_RBUTTONUP,
-        WM_SETTINGCHANGE, WM_SYSCOMMAND, WM_TIMER, WM_WINDOWPOSCHANGING, WM_WTSSESSION_CHANGE,
-        WINDOWPOS, WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-        WS_EX_TOOLWINDOW, WS_POPUP, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
+        SetWindowPos, ShowWindow, WHEEL_DELTA as WIN32_WHEEL_DELTA, WM_CLOSE, WM_CONTEXTMENU,
+        WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_ENTERSIZEMOVE,
+        WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEWHEEL,
+        WM_MOVING, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCRBUTTONDOWN, WM_NCRBUTTONUP, WM_PAINT,
+        WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SYSCOMMAND, WM_TIMER,
+        WM_WINDOWPOSCHANGING, WM_WTSSESSION_CHANGE, WINDOWPOS, WNDCLASSEXW, WS_EX_APPWINDOW,
+        WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP, WTS_SESSION_LOCK,
+        WTS_SESSION_UNLOCK,
     };
     use windows::core::{PCWSTR, w};
 
     use super::{
         DETAIL_WINDOW_HEIGHT_DIP, DETAIL_WINDOW_WIDTH_DIP, PixelRect, SPI_SETWORKAREA_WPARAM,
-        SettingChangeKind, classify_setting_change, dip_to_px, msg,
+        SettingChangeKind, VK_NEXT_CODE, VK_PRIOR_CODE, WHEEL_DELTA, classify_setting_change,
+        dip_to_px, msg,
     };
     use crate::UiError;
     use crate::host::WakeupMessage;
     use crate::placement::{MonitorDescriptor, ResolvedPlacement, resolve_placement};
 
     const _: () = assert!(SPI_SETWORKAREA.0 as usize == SPI_SETWORKAREA_WPARAM);
+    const _: () = assert!(VK_PRIOR.0 == VK_PRIOR_CODE);
+    const _: () = assert!(VK_NEXT.0 == VK_NEXT_CODE);
+    const _: () = assert!(WIN32_WHEEL_DELTA as i16 == WHEEL_DELTA);
 
     pub(crate) const HOST_WINDOW_CLASS: PCWSTR = w!("DesktopWidgetsHostWindow");
     pub(crate) const COMPACT_WINDOW_CLASS: PCWSTR = w!("DesktopWidgetsCompactWindow");
@@ -319,6 +335,7 @@ pub(crate) mod win32 {
         DetailHitTest { x_dip: f32, y_dip: f32 },
         DetailLeftClick { x_dip: f32, y_dip: f32 },
         DetailKeyDown { vkey: u16 },
+        DetailMouseWheel { delta: i16 },
         DetailCloseRequested,
         DetailDpiChanged { dpi: u32, suggested_rect: PixelRect },
     }
@@ -1366,6 +1383,13 @@ pub(crate) mod win32 {
                 let vkey = wparam.0 as u16;
                 unsafe {
                     let _ = dispatch_trampoline(hwnd, Win32WindowEvent::DetailKeyDown { vkey });
+                }
+                LRESULT(0)
+            }
+            WM_MOUSEWHEEL => {
+                let delta = ((wparam.0 >> 16) as u16) as i16;
+                unsafe {
+                    let _ = dispatch_trampoline(hwnd, Win32WindowEvent::DetailMouseWheel { delta });
                 }
                 LRESULT(0)
             }

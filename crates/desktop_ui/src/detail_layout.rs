@@ -5,7 +5,7 @@ use crate::detail_model::{
     DetailStatusTone, DetailViewModel, VolumeBarTone,
 };
 use crate::window::{
-    DETAIL_HEADER_HEIGHT_DIP, DETAIL_WINDOW_HEIGHT_DIP, DETAIL_WINDOW_WIDTH_DIP,
+    DETAIL_HEADER_HEIGHT_DIP, DETAIL_WINDOW_HEIGHT_DIP, DETAIL_WINDOW_WIDTH_DIP, WHEEL_DELTA,
     detail_close_button_rect, detail_header_rect,
 };
 
@@ -113,6 +113,29 @@ pub const DETAIL_NAV_ITEM_CORNER_RADIUS_DIP: f32 = 6.0;
 
 /// Corner radius of volume capacity bar tracks and fills in DIPs.
 pub const DETAIL_VOLUME_BAR_CORNER_RADIUS_DIP: f32 = 4.0;
+
+/// Width of the thin, non-draggable right-pane overlay scrollbar in DIPs.
+pub const DETAIL_SCROLLBAR_WIDTH_DIP: f32 = 4.0;
+
+/// Right-edge inset of the overlay scrollbar inside `content_viewport_rect` in DIPs.
+pub const DETAIL_SCROLLBAR_MARGIN_RIGHT_DIP: f32 = 4.0;
+
+/// Top/bottom vertical inset of the overlay scrollbar track inside `content_viewport_rect` in DIPs.
+pub const DETAIL_SCROLLBAR_MARGIN_Y_DIP: f32 = 6.0;
+
+/// Minimum height of the overlay scrollbar thumb in DIPs (clamped to track height).
+pub const DETAIL_SCROLLBAR_MIN_THUMB_HEIGHT_DIP: f32 = 24.0;
+
+/// Corner radius of the overlay scrollbar track and thumb in DIPs.
+#[allow(dead_code)]
+pub const DETAIL_SCROLLBAR_CORNER_RADIUS_DIP: f32 = 2.0;
+
+/// Vertical scroll distance in DIPs for one standard `WHEEL_DELTA` (`120`) mouse wheel notch.
+pub const DETAIL_SCROLL_WHEEL_STEP_DIP: f32 = 56.0;
+
+/// Fraction of `content_viewport_rect.height` scrolled by one `PageUp`/`PageDown` step so
+/// adjacent reading context remains visible.
+pub const DETAIL_SCROLL_PAGE_RATIO: f32 = 0.85;
 
 /// Logical hit zones of the **Detail View** window (in client-area DIPs).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -252,6 +275,14 @@ pub struct DetailEmptyPlaceholderLayout {
     pub text: &'static str,
 }
 
+/// Computed DIP geometry for the thin, non-draggable overlay scrollbar drawn on the right edge
+/// of [`DetailLayout::content_viewport_rect`] strictly when content overflows (`max_scroll_dip > 0.0`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DetailScrollbarLayout {
+    pub track_rect: DipRect,
+    pub thumb_rect: DipRect,
+}
+
 /// Complete pure DIP layout for one frame of the `600×430 DIP` **Detail View**.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DetailLayout {
@@ -270,9 +301,14 @@ pub struct DetailLayout {
     pub items: Vec<DetailLayoutItem>,
     pub empty_placeholder: Option<DetailEmptyPlaceholderLayout>,
     pub state_placeholder: Option<DetailStatePlaceholderLayout>,
-    /// Total vertical content height inside `content_viewport_rect` (including top/bottom padding),
-    /// used by #55 to compute `max_scroll_dip = (content_height_dip - viewport.height).max(0.0)`.
+    /// Total vertical content height inside `content_viewport_rect` (including top/bottom padding).
     pub content_height_dip: f32,
+    /// Maximum vertical scroll offset in DIPs (`(content_height_dip - viewport.height).max(0.0)`).
+    pub max_scroll_dip: f32,
+    /// Active vertical scroll offset in DIPs, strictly clamped to `0.0..=max_scroll_dip`.
+    pub scroll_offset_dip: f32,
+    /// Overlay scrollbar geometry, `Some` strictly when `max_scroll_dip > 0.0`.
+    pub scrollbar: Option<DetailScrollbarLayout>,
     pub footer: DetailFooterLayout,
 }
 
@@ -421,10 +457,95 @@ pub fn detail_window_hit_test(x_dip: f32, y_dip: f32) -> DetailWindowHitTest {
     }
 }
 
-/// Computes the complete `600×430 DIP` [`DetailLayout`] for `model` and `selected_category`.
+/// Clamps a candidate right-pane scroll offset into `0.0..=max_scroll_dip`, treating non-finite
+/// values (`NaN`, `±inf`) and non-positive scroll ranges as `0.0`.
+pub fn clamp_scroll_offset(offset_dip: f32, max_scroll_dip: f32) -> f32 {
+    if !max_scroll_dip.is_finite() || max_scroll_dip <= 0.0 {
+        return 0.0;
+    }
+    if !offset_dip.is_finite() {
+        return 0.0;
+    }
+    offset_dip.clamp(0.0, max_scroll_dip)
+}
+
+/// Converts a signed Win32 `WM_MOUSEWHEEL` delta (`HIWORD(wParam) as i16`, where `±120` is one
+/// standard notch) into a signed vertical scroll-offset delta in DIPs.
+///
+/// Negative Win32 wheel deltas (scrolling toward the user / down) yield positive DIP offsets;
+/// positive wheel deltas (scrolling away / up) yield negative DIP offsets.
+pub fn scroll_delta_from_wheel(wheel_delta: i16) -> f32 {
+    if wheel_delta == 0 {
+        return 0.0;
+    }
+    -(f32::from(wheel_delta) / f32::from(WHEEL_DELTA)) * DETAIL_SCROLL_WHEEL_STEP_DIP
+}
+
+/// Computes the vertical scroll distance in DIPs for one `PageUp`/`PageDown` key press from the
+/// active right-pane viewport height.
+pub fn scroll_page_step(viewport_height_dip: f32) -> f32 {
+    if !viewport_height_dip.is_finite() || viewport_height_dip <= 0.0 {
+        return 0.0;
+    }
+    viewport_height_dip * DETAIL_SCROLL_PAGE_RATIO
+}
+
+fn compute_scrollbar_layout(
+    viewport: DipRect,
+    content_height_dip: f32,
+    max_scroll_dip: f32,
+    scroll_offset_dip: f32,
+) -> Option<DetailScrollbarLayout> {
+    if !max_scroll_dip.is_finite()
+        || max_scroll_dip <= 0.0
+        || !content_height_dip.is_finite()
+        || content_height_dip <= viewport.height
+        || viewport.height <= 0.0
+        || viewport.width <= DETAIL_SCROLLBAR_WIDTH_DIP + DETAIL_SCROLLBAR_MARGIN_RIGHT_DIP
+    {
+        return None;
+    }
+
+    let margin_y = DETAIL_SCROLLBAR_MARGIN_Y_DIP.min(viewport.height * 0.25);
+    let track_h = (viewport.height - margin_y * 2.0).max(0.0);
+    if track_h <= 0.0 {
+        return None;
+    }
+    let track_x = viewport.right() - DETAIL_SCROLLBAR_MARGIN_RIGHT_DIP - DETAIL_SCROLLBAR_WIDTH_DIP;
+    let track_y = viewport.y + margin_y;
+    let track_rect = DipRect::new(track_x, track_y, DETAIL_SCROLLBAR_WIDTH_DIP, track_h);
+
+    let visible_ratio = (viewport.height / content_height_dip).clamp(0.0, 1.0);
+    let min_thumb_h = DETAIL_SCROLLBAR_MIN_THUMB_HEIGHT_DIP.min(track_h);
+    let thumb_h = (track_h * visible_ratio).clamp(min_thumb_h, track_h);
+
+    let scroll_ratio = (scroll_offset_dip / max_scroll_dip).clamp(0.0, 1.0);
+    let travel_h = (track_h - thumb_h).max(0.0);
+    let thumb_y = track_y + travel_h * scroll_ratio;
+    let thumb_rect = DipRect::new(track_x, thumb_y, DETAIL_SCROLLBAR_WIDTH_DIP, thumb_h);
+
+    Some(DetailScrollbarLayout {
+        track_rect,
+        thumb_rect,
+    })
+}
+
+/// Computes the complete `600×430 DIP` [`DetailLayout`] for `model` and `selected_category`
+/// starting at scroll offset `0.0`.
+#[cfg_attr(not(feature = "test-support"), allow(dead_code))]
 pub fn compute_detail_layout(
     model: &DetailViewModel,
     selected_category: DetailCategory,
+) -> DetailLayout {
+    compute_detail_layout_with_scroll(model, selected_category, 0.0)
+}
+
+/// Computes the complete `600×430 DIP` [`DetailLayout`] for `model`, `selected_category`, and a
+/// requested right-pane `scroll_offset_dip` (clamped into `0.0..=max_scroll_dip`).
+pub fn compute_detail_layout_with_scroll(
+    model: &DetailViewModel,
+    selected_category: DetailCategory,
+    scroll_offset_dip: f32,
 ) -> DetailLayout {
     let header_rect = detail_header_rect();
     let close_button_rect = detail_close_button_rect();
@@ -692,6 +813,15 @@ pub fn compute_detail_layout(
         }
     }
 
+    let max_scroll_dip = (content_height_dip - content_viewport_rect.height).max(0.0);
+    let clamped_scroll_offset = clamp_scroll_offset(scroll_offset_dip, max_scroll_dip);
+    let scrollbar = compute_scrollbar_layout(
+        content_viewport_rect,
+        content_height_dip,
+        max_scroll_dip,
+        clamped_scroll_offset,
+    );
+
     DetailLayout {
         header_rect,
         header_title_rect,
@@ -709,6 +839,9 @@ pub fn compute_detail_layout(
         empty_placeholder,
         state_placeholder,
         content_height_dip,
+        max_scroll_dip,
+        scroll_offset_dip: clamped_scroll_offset,
+        scrollbar,
         footer,
     }
 }

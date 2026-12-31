@@ -12,6 +12,7 @@ use crate::compact_layout::CompactHitZone;
 use crate::desktop_layer::{
     REVEAL_HIGHLIGHT_TICK_MS, RevealHighlight, RevealHighlightTransition,
 };
+use crate::detail_layout::{clamp_scroll_offset, scroll_delta_from_wheel, scroll_page_step};
 use crate::detail_model::{DetailCategory, next_displayed_inventory};
 use crate::detail_renderer::{
     DetailHitZone, DetailScene, DetailWindowHitTest, detail_hit_test, detail_window_hit_test,
@@ -27,7 +28,9 @@ use crate::theme::resolve_theme;
 use crate::tray::{
     TRAY_RETRY_COUNT, TRAY_RETRY_INTERVAL_MS, TrayNotice, TrayState, TrayTransition,
 };
-use crate::window::{PixelRect, VK_DOWN_CODE, VK_ESCAPE_CODE, VK_UP_CODE, dip_to_px};
+use crate::window::{
+    PixelRect, VK_DOWN_CODE, VK_ESCAPE_CODE, VK_NEXT_CODE, VK_PRIOR_CODE, VK_UP_CODE, dip_to_px,
+};
 use crate::{StateReadSlot, UiError, UiWakeupHandle};
 
 const MAX_QUEUED_TRAY_NOTICES: usize = 16;
@@ -187,6 +190,7 @@ struct DragSession {
 #[derive(Clone, Debug, PartialEq)]
 struct DetailViewState {
     selected_category: DetailCategory,
+    scroll_offset_dip: f32,
     scene: DetailScene,
     rect_px: PixelRect,
     dpi: u32,
@@ -308,6 +312,13 @@ impl HostController {
         self.detail_view.as_ref().map(|d| d.selected_category)
     }
 
+    /// Returns the active right-pane vertical scroll offset in DIPs when **Detail View** is open
+    /// (`None` when closed).
+    #[cfg_attr(not(feature = "test-support"), allow(dead_code))]
+    pub fn detail_scroll_offset_dip(&self) -> Option<f32> {
+        self.detail_view.as_ref().map(|d| d.scroll_offset_dip)
+    }
+
     /// Returns the tracked **Detail View** physical rectangle when open.
     #[cfg_attr(not(feature = "test-support"), allow(dead_code))]
     pub fn detail_rect_px(&self) -> Option<PixelRect> {
@@ -377,19 +388,22 @@ impl HostController {
     }
 
     /// Rebuilds the open **Detail View** scene from `latest_inventory`, retained
-    /// `displayed_inventory`, `selected_category`, and the resolved theme. Returns `true` only
-    /// when the visible scene changed and **Render Pause** is not active.
+    /// `displayed_inventory`, `selected_category`, `scroll_offset_dip` (clamped into the new
+    /// `0.0..=max_scroll_dip`), and the resolved theme. Returns `true` only when the visible scene
+    /// changed and **Render Pause** is not active.
     fn rebuild_detail_scene(&mut self) -> bool {
         let resolved_theme = resolve_theme(self.config.theme, self.system_is_light);
         let Some(detail) = self.detail_view.as_mut() else {
             return false;
         };
-        let next_scene = DetailScene::from_state(
+        let next_scene = DetailScene::from_state_with_scroll(
             resolved_theme,
             &self.latest_inventory,
             self.displayed_inventory.as_ref(),
             detail.selected_category,
+            detail.scroll_offset_dip,
         );
+        detail.scroll_offset_dip = next_scene.layout.scroll_offset_dip;
         if next_scene == detail.scene {
             return false;
         }
@@ -397,7 +411,8 @@ impl HostController {
         !self.render_pause.is_paused()
     }
 
-    /// Switches the active **Detail Category** when **Detail View** is open.
+    /// Switches the active **Detail Category** when **Detail View** is open and resets the right
+    /// pane scroll offset to `0.0`.
     ///
     /// Returns `true` only when the category actually changed and **Render Pause** is inactive.
     fn select_detail_category(&mut self, category: DetailCategory) -> bool {
@@ -408,6 +423,30 @@ impl HostController {
             return false;
         }
         detail.selected_category = category;
+        detail.scroll_offset_dip = 0.0;
+        self.rebuild_detail_scene()
+    }
+
+    /// Adjusts the open **Detail View** right-pane scroll offset by `delta_dip`, clamping strictly
+    /// within `0.0..=max_scroll_dip`.
+    ///
+    /// Returns `true` only when the clamped offset actually changed and **Render Pause** is
+    /// inactive (so boundary hits and paused updates skip redundant redraws).
+    fn scroll_detail_by(&mut self, delta_dip: f32) -> bool {
+        if !delta_dip.is_finite() || delta_dip == 0.0 {
+            return false;
+        }
+        let Some(detail) = self.detail_view.as_mut() else {
+            return false;
+        };
+        let next_offset = clamp_scroll_offset(
+            detail.scroll_offset_dip + delta_dip,
+            detail.scene.layout.max_scroll_dip,
+        );
+        if (next_offset - detail.scroll_offset_dip).abs() <= f32::EPSILON {
+            return false;
+        }
+        detail.scroll_offset_dip = next_offset;
         self.rebuild_detail_scene()
     }
 
@@ -1114,11 +1153,12 @@ fn open_or_focus_detail_view<B: HostBackend + ?Sized>(
     );
     let theme = resolve_theme(controller.config.theme, controller.system_is_light);
     let selected_category = DetailCategory::Cpu;
-    let scene = DetailScene::from_state(
+    let scene = DetailScene::from_state_with_scroll(
         theme,
         &controller.latest_inventory,
         controller.displayed_inventory.as_ref(),
         selected_category,
+        0.0,
     );
 
     let mut window_opened = false;
@@ -1128,6 +1168,7 @@ fn open_or_focus_detail_view<B: HostBackend + ?Sized>(
             window_opened = true;
             controller.detail_view = Some(DetailViewState {
                 selected_category,
+                scroll_offset_dip: 0.0,
                 scene: scene.clone(),
                 rect_px,
                 dpi,
@@ -1224,7 +1265,7 @@ pub fn dispatch_detail_left_click<B: HostBackend + ?Sized>(
 }
 
 /// Handles `WM_KEYDOWN` on the **Detail View** window (`Esc` closes immediately; `↑/↓` switches
-/// the active **Detail Category**).
+/// the active **Detail Category**; `PageUp`/`PageDown` scrolls the right-pane detail viewport).
 pub fn dispatch_detail_key_down<B: HostBackend + ?Sized>(
     backend: &mut B,
     controller: &mut HostController,
@@ -1255,7 +1296,47 @@ pub fn dispatch_detail_key_down<B: HostBackend + ?Sized>(
                 false
             }
         }
+        VK_PRIOR_CODE => {
+            let step = controller
+                .detail_scene()
+                .map(|s| scroll_page_step(s.layout.content_viewport_rect.height))
+                .unwrap_or(0.0);
+            if controller.scroll_detail_by(-step) {
+                render_current_detail_scene(backend, controller)
+            } else {
+                false
+            }
+        }
+        VK_NEXT_CODE => {
+            let step = controller
+                .detail_scene()
+                .map(|s| scroll_page_step(s.layout.content_viewport_rect.height))
+                .unwrap_or(0.0);
+            if controller.scroll_detail_by(step) {
+                render_current_detail_scene(backend, controller)
+            } else {
+                false
+            }
+        }
         _ => false,
+    }
+}
+
+/// Handles `WM_MOUSEWHEEL` on the **Detail View** window, scrolling the right-pane content
+/// clamped to `0.0..=max_scroll_dip` and redrawing only when the clamped offset changes.
+pub fn dispatch_detail_mouse_wheel<B: HostBackend + ?Sized>(
+    backend: &mut B,
+    controller: &mut HostController,
+    delta: i16,
+) -> bool {
+    if !controller.is_detail_open() {
+        return false;
+    }
+    let delta_dip = scroll_delta_from_wheel(delta);
+    if controller.scroll_detail_by(delta_dip) {
+        render_current_detail_scene(backend, controller)
+    } else {
+        false
     }
 }
 
@@ -2016,7 +2097,8 @@ mod win32 {
     use super::{
         CompactWindowHitTest, HostBackend, HostController, WakeupMessage, WakeupPoster, WindowInfo,
         dispatch_compact_click, dispatch_detail_close, dispatch_detail_dpi_changed,
-        dispatch_detail_key_down, dispatch_detail_left_click, dispatch_device_change,
+        dispatch_detail_key_down, dispatch_detail_left_click, dispatch_detail_mouse_wheel,
+        dispatch_device_change,
         dispatch_display_change, dispatch_display_power, dispatch_dpi_changed,
         dispatch_end_session, dispatch_enter_size_move, dispatch_exit_size_move,
         dispatch_menu_command, dispatch_moving, dispatch_power_suspend,
@@ -2431,6 +2513,12 @@ mod win32 {
             Win32WindowEvent::DetailKeyDown { vkey } => {
                 dispatch_mut(state, |backend, controller| {
                     dispatch_detail_key_down(backend, controller, vkey)
+                });
+                None
+            }
+            Win32WindowEvent::DetailMouseWheel { delta } => {
+                dispatch_mut(state, |backend, controller| {
+                    dispatch_detail_mouse_wheel(backend, controller, delta)
                 });
                 None
             }

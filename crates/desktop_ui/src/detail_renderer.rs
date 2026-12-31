@@ -2,8 +2,8 @@ use contracts::{HardwareInventory, InventoryState};
 
 use crate::compact_layout::DipRect;
 pub use crate::detail_layout::{
-    DetailHitZone, DetailLayout, DetailWindowHitTest, compute_detail_layout, detail_hit_test,
-    detail_window_hit_test,
+    DetailHitZone, DetailLayout, DetailWindowHitTest, compute_detail_layout_with_scroll,
+    detail_hit_test, detail_window_hit_test,
 };
 use crate::detail_model::{DetailCategory, DetailViewModel};
 use crate::theme::ResolvedTheme;
@@ -40,15 +40,29 @@ impl DetailScene {
     }
 
     /// Builds a **Detail View** scene from an [`InventoryState`], the previously retained
-    /// **Displayed Inventory** (if any), and active [`DetailCategory`].
+    /// **Displayed Inventory** (if any), and active [`DetailCategory`] at scroll offset `0.0`.
+    #[cfg_attr(not(feature = "test-support"), allow(dead_code))]
     pub fn from_state(
         theme: ResolvedTheme,
         state: &InventoryState,
         previous_displayed: Option<&HardwareInventory>,
         selected_category: DetailCategory,
     ) -> Self {
+        Self::from_state_with_scroll(theme, state, previous_displayed, selected_category, 0.0)
+    }
+
+    /// Builds a **Detail View** scene from an [`InventoryState`], the previously retained
+    /// **Displayed Inventory** (if any), active [`DetailCategory`], and requested
+    /// `scroll_offset_dip` (clamped into `0.0..=max_scroll_dip`).
+    pub fn from_state_with_scroll(
+        theme: ResolvedTheme,
+        state: &InventoryState,
+        previous_displayed: Option<&HardwareInventory>,
+        selected_category: DetailCategory,
+        scroll_offset_dip: f32,
+    ) -> Self {
         let model = DetailViewModel::from_state(state, previous_displayed);
-        Self::from_view_model(theme, &model, selected_category)
+        Self::from_view_model_with_scroll(theme, &model, selected_category, scroll_offset_dip)
     }
 
     /// Builds a **Detail View** scene from an [`InventoryState`] (with no prior **Displayed
@@ -63,13 +77,29 @@ impl DetailScene {
     }
 
     /// Builds a **Detail View** scene from a precomputed [`DetailViewModel`] and active
-    /// [`DetailCategory`].
+    /// [`DetailCategory`] at scroll offset `0.0`.
+    #[cfg_attr(not(feature = "test-support"), allow(dead_code))]
     pub fn from_view_model(
         theme: ResolvedTheme,
         model: &DetailViewModel,
         selected_category: DetailCategory,
     ) -> Self {
-        let layout = Box::new(compute_detail_layout(model, selected_category));
+        Self::from_view_model_with_scroll(theme, model, selected_category, 0.0)
+    }
+
+    /// Builds a **Detail View** scene from a precomputed [`DetailViewModel`], active
+    /// [`DetailCategory`], and requested `scroll_offset_dip` (clamped into `0.0..=max_scroll_dip`).
+    pub fn from_view_model_with_scroll(
+        theme: ResolvedTheme,
+        model: &DetailViewModel,
+        selected_category: DetailCategory,
+        scroll_offset_dip: f32,
+    ) -> Self {
+        let layout = Box::new(compute_detail_layout_with_scroll(
+            model,
+            selected_category,
+            scroll_offset_dip,
+        ));
         Self {
             width_dip: DETAIL_WINDOW_WIDTH_DIP,
             height_dip: DETAIL_WINDOW_HEIGHT_DIP,
@@ -107,8 +137,9 @@ pub(crate) mod win32 {
     use crate::compact_layout::DipRect;
     use crate::detail_layout::{
         DETAIL_HEADER_BUTTON_CORNER_RADIUS_DIP, DETAIL_NAV_ITEM_CORNER_RADIUS_DIP,
-        DETAIL_STATUS_BADGE_CORNER_RADIUS_DIP, DETAIL_VOLUME_BAR_CORNER_RADIUS_DIP,
-        DetailActionButtonLayout, DetailLayoutItem, DetailStatePlaceholderKind,
+        DETAIL_SCROLLBAR_CORNER_RADIUS_DIP, DETAIL_STATUS_BADGE_CORNER_RADIUS_DIP,
+        DETAIL_VOLUME_BAR_CORNER_RADIUS_DIP, DetailActionButtonLayout, DetailLayoutItem,
+        DetailStatePlaceholderKind,
     };
     use crate::detail_model::{DetailBannerTone, DetailStatusTone, VolumeBarTone};
     use crate::renderer::RenderError;
@@ -129,6 +160,10 @@ pub(crate) mod win32 {
             right: r.right(),
             bottom: r.bottom(),
         }
+    }
+
+    fn offset_rect_y(r: DipRect, dy: f32) -> DipRect {
+        DipRect::new(r.x, r.y + dy, r.width, r.height)
     }
 
     const fn danger_red(theme: ResolvedTheme) -> Rgba {
@@ -787,7 +822,9 @@ pub(crate) mod win32 {
         }
 
         unsafe fn draw_content_pane(&self, scene: &DetailScene, palette: &ThemePalette) {
-            let clip_rect = rect_to_d2d(scene.layout.content_viewport_rect);
+            let viewport = scene.layout.content_viewport_rect;
+            let clip_rect = rect_to_d2d(viewport);
+            let scroll_y = -scene.layout.scroll_offset_dip;
             unsafe {
                 self.d2d_context
                     .PushAxisAlignedClip(&clip_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
@@ -822,65 +859,84 @@ pub(crate) mod win32 {
                         }
                     }
                 } else {
-                    self.draw_text_line(
-                        scene.layout.category_title,
-                        &self.texts.category_title,
-                        scene.layout.category_title_rect,
-                        palette.text_primary,
-                    );
+                    let title_rect = offset_rect_y(scene.layout.category_title_rect, scroll_y);
+                    if title_rect.bottom() >= viewport.y && title_rect.y <= viewport.bottom() {
+                        self.draw_text_line(
+                            scene.layout.category_title,
+                            &self.texts.category_title,
+                            title_rect,
+                            palette.text_primary,
+                        );
+                    }
 
                     if let Some(empty) = &scene.layout.empty_placeholder {
                         self.draw_text_line(
                             empty.text,
                             &self.texts.empty,
-                            empty.rect,
+                            offset_rect_y(empty.rect, scroll_y),
                             palette.text_muted,
                         );
                     } else {
                         for item in &scene.layout.items {
                             match item {
                                 DetailLayoutItem::SectionDivider { x_start, x_end, y } => {
+                                    let sy = *y + scroll_y;
+                                    if sy < viewport.y - 1.0 || sy > viewport.bottom() + 1.0 {
+                                        continue;
+                                    }
                                     self.set_brush(palette.card_divider);
                                     self.d2d_context.DrawLine(
-                                        D2D_POINT_2F { x: *x_start, y: *y },
-                                        D2D_POINT_2F { x: *x_end, y: *y },
+                                        D2D_POINT_2F { x: *x_start, y: sy },
+                                        D2D_POINT_2F { x: *x_end, y: sy },
                                         &self.brush,
                                         1.0,
                                         None,
                                     );
                                 }
                                 DetailLayoutItem::SectionHeader { rect, title } => {
+                                    let r = offset_rect_y(*rect, scroll_y);
+                                    if r.bottom() < viewport.y || r.y > viewport.bottom() {
+                                        continue;
+                                    }
                                     self.draw_text_line(
                                         title,
                                         &self.texts.section_header,
-                                        *rect,
+                                        r,
                                         palette.text_secondary,
                                     );
                                 }
                                 DetailLayoutItem::KeyValue(row) => {
+                                    let row_r = offset_rect_y(row.row_rect, scroll_y);
+                                    if row_r.bottom() < viewport.y || row_r.y > viewport.bottom() {
+                                        continue;
+                                    }
                                     self.draw_text_line(
                                         &row.key,
                                         &self.texts.kv_key,
-                                        row.key_rect,
+                                        offset_rect_y(row.key_rect, scroll_y),
                                         palette.text_secondary,
                                     );
                                     self.draw_text_line(
                                         &row.value,
                                         &self.texts.kv_value,
-                                        row.value_rect,
+                                        offset_rect_y(row.value_rect, scroll_y),
                                         palette.text_primary,
                                     );
                                 }
                                 DetailLayoutItem::VolumeBar(bar) => {
+                                    let row_r = offset_rect_y(bar.row_rect, scroll_y);
+                                    if row_r.bottom() < viewport.y || row_r.y > viewport.bottom() {
+                                        continue;
+                                    }
                                     self.draw_text_line(
                                         &bar.title,
                                         &self.texts.volume_title,
-                                        bar.title_rect,
+                                        offset_rect_y(bar.title_rect, scroll_y),
                                         palette.text_primary,
                                     );
 
                                     let track_rr = rounded_rect(
-                                        bar.track_rect,
+                                        offset_rect_y(bar.track_rect, scroll_y),
                                         DETAIL_VOLUME_BAR_CORNER_RADIUS_DIP,
                                         0.0,
                                     );
@@ -895,7 +951,7 @@ pub(crate) mod win32 {
                                             VolumeBarTone::Danger => danger_red(scene.theme),
                                         };
                                         let fill_rr = rounded_rect(
-                                            bar.fill_rect,
+                                            offset_rect_y(bar.fill_rect, scroll_y),
                                             DETAIL_VOLUME_BAR_CORNER_RADIUS_DIP,
                                             0.0,
                                         );
@@ -907,12 +963,32 @@ pub(crate) mod win32 {
                                     self.draw_text_line(
                                         &bar.usage_label,
                                         &self.texts.volume_label,
-                                        bar.label_rect,
+                                        offset_rect_y(bar.label_rect, scroll_y),
                                         palette.text_secondary,
                                     );
                                 }
                             }
                         }
+                    }
+
+                    if let Some(scrollbar) = scene.layout.scrollbar {
+                        let track_rr = rounded_rect(
+                            scrollbar.track_rect,
+                            DETAIL_SCROLLBAR_CORNER_RADIUS_DIP,
+                            0.0,
+                        );
+                        self.set_brush(palette.ring_track.with_alpha(palette.ring_track.a * 0.55));
+                        self.d2d_context
+                            .FillRoundedRectangle(&track_rr, &self.brush);
+
+                        let thumb_rr = rounded_rect(
+                            scrollbar.thumb_rect,
+                            DETAIL_SCROLLBAR_CORNER_RADIUS_DIP,
+                            0.0,
+                        );
+                        self.set_brush(palette.text_muted.with_alpha(0.55));
+                        self.d2d_context
+                            .FillRoundedRectangle(&thumb_rr, &self.brush);
                     }
                 }
 
