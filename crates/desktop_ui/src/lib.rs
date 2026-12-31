@@ -30,7 +30,7 @@ pub mod test_support {
     pub use crate::click_through::{
         CLICK_THROUGH_EX_STYLE_MASK, ClickThroughBackend, ClickThroughController,
         ClickThroughStrategy, EX_STYLE_LAYERED, EX_STYLE_TRANSPARENT,
-        compute_click_through_ex_style, is_click_through_ex_style,
+        compute_click_through_ex_style, effective_click_through, is_click_through_ex_style,
     };
     pub use crate::compact_layout::{
         CompactHitZone, CompactLayout, DetailButtonLayout, DipRect, FooterLayout, IoPillContent,

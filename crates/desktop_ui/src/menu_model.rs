@@ -24,9 +24,6 @@ pub struct MenuState<'a> {
 }
 
 /// Pure command emitted when a menu action item is invoked.
-///
-/// Designed to be extended by downstream slices (#45 layer toggle, #47 click-through)
-/// without modifying Win32 menu plumbing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MenuCommand {
     ToggleCompactVisibility,
@@ -39,6 +36,7 @@ pub enum MenuCommand {
     SetOpacity(OpacityPreset),
     ToggleAlwaysOnTop,
     ToggleLocked,
+    ToggleClickThrough,
     ResetPositionToPrimary,
     ToggleAutostart,
     OpenLogsDir,
@@ -319,6 +317,12 @@ pub fn build_menu(state: &MenuState<'_>) -> Vec<MenuEntry> {
             enabled: true,
         },
         MenuEntry::Action {
+            id: MenuCommand::ToggleClickThrough,
+            label: "点击穿透（仅 Compact）".to_owned(),
+            checked: state.config.click_through,
+            enabled: true,
+        },
+        MenuEntry::Action {
             id: MenuCommand::ResetPositionToPrimary,
             label: "重置位置到主屏".to_owned(),
             checked: false,
@@ -421,6 +425,11 @@ pub fn apply_menu_command(state: &MenuState<'_>, command: MenuCommand) -> MenuOu
         MenuCommand::ToggleLocked => {
             let mut next = state.config.clone();
             next.locked = !next.locked;
+            MenuOutcome::config_changed(next)
+        }
+        MenuCommand::ToggleClickThrough => {
+            let mut next = state.config.clone();
+            next.click_through = !next.click_through;
             MenuOutcome::config_changed(next)
         }
         MenuCommand::ResetPositionToPrimary => {

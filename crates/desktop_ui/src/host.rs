@@ -7,6 +7,7 @@ use contracts::{
     WindowLayer,
 };
 
+use crate::click_through::effective_click_through;
 use crate::compact_layout::CompactHitZone;
 use crate::desktop_layer::{
     REVEAL_HIGHLIGHT_TICK_MS, RevealHighlight, RevealHighlightTransition,
@@ -218,7 +219,10 @@ impl HostController {
     ) -> Self {
         let latest_snapshot = snapshot_slot.read_latest();
         let latest_inventory = inventory_slot.read_latest();
-        let effective_click_through = config.click_through;
+        let mut tray_state = TrayState::new();
+        tray_state.mark_startup_ready();
+        let effective_click_through =
+            effective_click_through(config.click_through, tray_state.is_present());
         let resolved_theme = resolve_theme(config.theme, system_is_light);
         let scene = CompactScene::from_state(
             &config,
@@ -227,8 +231,6 @@ impl HostController {
             effective_click_through,
             0.0,
         );
-        let mut tray_state = TrayState::new();
-        tray_state.mark_startup_ready();
         let is_fallback = config.display_anchor.is_none();
 
         Self {
@@ -269,10 +271,13 @@ impl HostController {
     }
 
     /// Returns whether the system tray icon is currently present.
-    ///
-    /// Downstream slice #47 reads this to activate/clear **Click-Through Suspension**.
     pub fn tray_present(&self) -> bool {
         self.tray_state.is_present()
+    }
+
+    /// Returns the effective **Click-Through** state (`config.click_through && tray_present`).
+    pub fn effective_click_through(&self) -> bool {
+        self.effective_click_through
     }
 
     #[allow(dead_code)]
@@ -494,7 +499,8 @@ impl HostController {
     /// Applies an updated [`AppConfig`] and rebuilds the scene when visible.
     /// Returns `true` only when an immediate redraw is required.
     pub fn apply_config(&mut self, config: AppConfig) -> bool {
-        self.effective_click_through = config.click_through;
+        self.effective_click_through =
+            effective_click_through(config.click_through, self.tray_state.is_present());
         self.config = config;
         if !self.compact_visible {
             self.dirty_while_hidden = true;
@@ -504,6 +510,26 @@ impl HostController {
             return false;
         }
         self.rebuild_scene()
+    }
+
+    /// Recomputes effective **Click-Through** after tray presence changes (**Click-Through Suspension**).
+    ///
+    /// Never mutates persisted `config.click_through` and never emits `UiEvent::ConfigChanged`.
+    /// Returns `(Some(next_effective), needs_redraw)` when effective **Click-Through** changed.
+    fn sync_click_through_for_tray_presence(&mut self) -> (Option<bool>, bool) {
+        let next = effective_click_through(self.config.click_through, self.tray_state.is_present());
+        if next == self.effective_click_through {
+            return (None, false);
+        }
+        self.effective_click_through = next;
+        if !self.compact_visible {
+            self.dirty_while_hidden = true;
+            return (Some(next), false);
+        }
+        if self.render_pause.is_paused() {
+            return (Some(next), false);
+        }
+        (Some(next), self.rebuild_scene())
     }
 
     /// Handles a left-click inside the **Compact View** client area (in logical DIPs).
@@ -664,6 +690,7 @@ pub trait HostBackend {
     fn start_tray_retry_timer(&mut self, _interval_ms: u32) {}
     fn stop_tray_retry_timer(&mut self) {}
     fn apply_window_layer(&mut self, _layer: WindowLayer) {}
+    fn apply_click_through(&mut self, _enabled: bool) {}
     fn start_reveal_highlight_timer(&mut self, _interval_ms: u32) {}
     fn stop_reveal_highlight_timer(&mut self) {}
     fn sync_window_size(&mut self, _width_dip: f32, _height_dip: f32) -> Result<(), RenderError> {
@@ -892,7 +919,7 @@ fn apply_tray_transition<B: HostBackend + ?Sized>(
     backend: &mut B,
     controller: &mut HostController,
     transition: TrayTransition,
-) {
+) -> bool {
     if transition.start_retry_timer {
         backend.start_tray_retry_timer(TRAY_RETRY_INTERVAL_MS);
     }
@@ -904,12 +931,19 @@ fn apply_tray_transition<B: HostBackend + ?Sized>(
             "tray icon rebuild failed after {TRAY_RETRY_COUNT} retries; waiting for next TaskbarCreated"
         );
     }
+    let mut needs_redraw = false;
     if transition.presence_changed {
+        let (effective_change, scene_changed) = controller.sync_click_through_for_tray_presence();
+        if let Some(enabled) = effective_change {
+            backend.apply_click_through(enabled);
+        }
+        needs_redraw = scene_changed;
         backend.on_tray_presence_changed(controller.tray_present());
     }
     if let Some(notice) = transition.flush_notice {
         backend.show_tray_balloon(&notice);
     }
+    needs_redraw && render_current_scene(backend, controller)
 }
 
 /// Executes one wakeup message against `controller` and `backend`.
@@ -966,12 +1000,17 @@ pub fn dispatch_menu_command<B: HostBackend + ?Sized>(
     command: MenuCommand,
 ) -> bool {
     let prev_layer = controller.config().window_layer;
+    let prev_effective_click_through = controller.effective_click_through();
     let outcome = apply_menu_command(&controller.menu_state(), command);
     if let Some(new_config) = outcome.new_config {
         let next_layer = new_config.window_layer;
         let needs_redraw = controller.apply_config(new_config);
+        let next_effective_click_through = controller.effective_click_through();
         if next_layer != prev_layer {
             backend.apply_window_layer(next_layer);
+        }
+        if next_effective_click_through != prev_effective_click_through {
+            backend.apply_click_through(next_effective_click_through);
         }
         if needs_redraw && render_current_scene(backend, controller) {
             return true;
@@ -1145,28 +1184,34 @@ pub fn dispatch_tray_left_click<B: HostBackend + ?Sized>(
 }
 
 /// Handles a `TaskbarCreated` broadcast: invokes the desktop-layer recheck hook, attempts
-/// immediate tray re-registration, and starts `5 × 500 ms` retries on failure.
+/// immediate tray re-registration, starts `5 × 500 ms` retries on failure, and synchronizes
+/// **Click-Through Suspension** when tray presence changes.
+///
+/// Returns `true` only if a fatal render error occurred while repainting the updated badge.
 pub fn dispatch_taskbar_created<B: HostBackend + ?Sized>(
     backend: &mut B,
     controller: &mut HostController,
-) {
+) -> bool {
     backend.on_taskbar_created_recheck();
     let ok = backend.try_add_tray_icon().is_ok();
     let transition = controller.handle_taskbar_created(ok);
-    apply_tray_transition(backend, controller, transition);
+    apply_tray_transition(backend, controller, transition)
 }
 
-/// Handles one `500 ms` `TaskbarCreated` retry timer tick.
+/// Handles one `500 ms` `TaskbarCreated` retry timer tick, restoring **Click-Through** once the
+/// tray icon returns.
+///
+/// Returns `true` only if a fatal render error occurred while repainting the updated badge.
 pub fn dispatch_tray_retry_tick<B: HostBackend + ?Sized>(
     backend: &mut B,
     controller: &mut HostController,
-) {
+) -> bool {
     if !controller.tray_retry_timer_active() {
-        return;
+        return false;
     }
     let ok = backend.try_add_tray_icon().is_ok();
     let transition = controller.handle_tray_retry_tick(ok);
-    apply_tray_transition(backend, controller, transition);
+    apply_tray_transition(backend, controller, transition)
 }
 
 /// Handles `WM_ENDSESSION`: when `ending` is `true`, emits `UiEvent::ExitRequested`, discards
@@ -1335,6 +1380,7 @@ pub fn run_host_with_backend<B: HostBackend>(
     }
 
     backend.apply_window_layer(controller.config().window_layer);
+    backend.apply_click_through(controller.effective_click_through());
     backend.show_compact_no_activate();
     on_ready(UiWakeupHandle::from_shared(Arc::clone(&shared)));
 
@@ -1404,6 +1450,7 @@ mod win32 {
         dispatch_wakeup,
     };
     use crate::UiError;
+    use crate::click_through::win32::Win32ClickThroughController;
     use crate::compact_layout::compute_compact_layout;
     use crate::desktop_layer::win32::DesktopLayerController;
     use crate::menu_model::build_menu;
@@ -1743,24 +1790,36 @@ mod win32 {
                 None
             }
             Win32WindowEvent::TaskbarCreated => {
-                if let Ok(mut guard) = state.ctx.try_borrow_mut() {
-                    let LoopContext {
-                        backend,
-                        controller,
-                    } = &mut *guard;
-                    dispatch_taskbar_created(*backend, controller);
+                let should_quit = match state.ctx.try_borrow_mut() {
+                    Ok(mut guard) => {
+                        let LoopContext {
+                            backend,
+                            controller,
+                        } = &mut *guard;
+                        dispatch_taskbar_created(*backend, controller)
+                    }
+                    Err(_) => false,
+                };
+                if should_quit {
+                    signal_quit(state.menu_open.get());
                 }
                 None
             }
             Win32WindowEvent::Timer { timer_id } => {
-                if timer_id == timer::TRAY_RETRY
-                    && let Ok(mut guard) = state.ctx.try_borrow_mut()
-                {
-                    let LoopContext {
-                        backend,
-                        controller,
-                    } = &mut *guard;
-                    dispatch_tray_retry_tick(*backend, controller);
+                if timer_id == timer::TRAY_RETRY {
+                    let should_quit = match state.ctx.try_borrow_mut() {
+                        Ok(mut guard) => {
+                            let LoopContext {
+                                backend,
+                                controller,
+                            } = &mut *guard;
+                            dispatch_tray_retry_tick(*backend, controller)
+                        }
+                        Err(_) => false,
+                    };
+                    if should_quit {
+                        signal_quit(state.menu_open.get());
+                    }
                 } else if timer_id == timer::REVEAL_HIGHLIGHT {
                     let should_quit = match state.ctx.try_borrow_mut() {
                         Ok(mut guard) => {
@@ -1862,6 +1921,7 @@ mod win32 {
         _com: ComGuard,
         windows: Option<HostWindows>,
         desktop_layer: Option<DesktopLayerController>,
+        click_through: Option<Win32ClickThroughController>,
         renderer: Option<DCompRenderer>,
         tray: Option<Win32Tray>,
         monitors: Vec<MonitorDescriptor>,
@@ -1874,6 +1934,7 @@ mod win32 {
                 _com: ComGuard::init_sta(),
                 windows: None,
                 desktop_layer: None,
+                click_through: None,
                 renderer: None,
                 tray: None,
                 monitors: Vec::new(),
@@ -1902,6 +1963,7 @@ mod win32 {
                     return Err(err);
                 }
             };
+            let click_through = Win32ClickThroughController::for_hwnd(windows.compact_hwnd());
             self.poster.set_host_hwnd(windows.host_hwnd());
             let info = WindowInfo {
                 placement: windows.placement(),
@@ -1910,6 +1972,7 @@ mod win32 {
             self.monitors = monitors;
             self.windows = Some(windows);
             self.desktop_layer = Some(desktop_layer);
+            self.click_through = Some(click_through);
             Ok(info)
         }
 
@@ -2005,6 +2068,14 @@ mod win32 {
         fn apply_window_layer(&mut self, layer: WindowLayer) {
             if let Some(desktop_layer) = self.desktop_layer.as_mut() {
                 desktop_layer.apply_layer(layer);
+            }
+        }
+
+        fn apply_click_through(&mut self, enabled: bool) {
+            if let Some(click_through) = self.click_through.as_mut()
+                && let Err(err) = click_through.set_enabled(enabled)
+            {
+                log::warn!("failed to apply click-through ({enabled}): {err}");
             }
         }
 
@@ -2152,6 +2223,7 @@ mod win32 {
 
         fn destroy_windows(&mut self) {
             self.stop_reveal_highlight_timer();
+            self.click_through = None;
             self.desktop_layer = None;
             self.poster.disconnect();
             if let Some(mut windows) = self.windows.take() {

@@ -25,6 +25,14 @@ pub const EX_STYLE_LAYERED: u32 = 0x0008_0000;
 /// Combined extended style mask toggled for cross-thread/cross-process **Click-Through**.
 pub const CLICK_THROUGH_EX_STYLE_MASK: u32 = EX_STYLE_LAYERED | EX_STYLE_TRANSPARENT;
 
+/// Computes effective **Click-Through** state from persisted configuration and live tray presence.
+///
+/// When no system tray icon exists (`tray_present == false`), **Click-Through Suspension**
+/// temporarily forces effective click-through to `false` without mutating persisted config.
+pub const fn effective_click_through(configured: bool, tray_present: bool) -> bool {
+    configured && tray_present
+}
+
 /// Underlying OS mechanism used to achieve **Click-Through** on Windows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClickThroughStrategy {

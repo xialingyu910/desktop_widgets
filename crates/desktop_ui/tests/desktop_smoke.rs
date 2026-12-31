@@ -15,7 +15,7 @@ use contracts::{
     MetricSnapshot, MetricValue, NetworkMetrics, UiEvent, WindowLayer,
 };
 use desktop_ui::{DesktopUiHost, StateReadSlot, UiWakeupHandle};
-use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowExW, FindWindowW, GWL_EXSTYLE, GWL_STYLE, GetForegroundWindow, GetWindowLongPtrW,
@@ -23,8 +23,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PostMessageW, RegisterWindowMessageW, SC_KEYMENU, SC_MOUSEMENU, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SendMessageW, SetWindowPos, WINDOWPOS, WM_DISPLAYCHANGE, WM_ENDSESSION,
     WM_LBUTTONUP, WM_NCHITTEST, WM_SETTINGCHANGE, WM_SYSCOMMAND, WM_WINDOWPOSCHANGING,
-    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MINIMIZEBOX,
-    WS_POPUP,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_MINIMIZEBOX, WS_POPUP, WindowFromPoint,
 };
 use windows::core::w;
 
@@ -1164,5 +1164,177 @@ fn smoke_render_pause_wts_power_and_device_change_forwarding() {
     unsafe {
         assert!(!IsWindow(observed_compact).as_bool());
         assert!(!IsWindow(observed_host).as_bool());
+    }
+}
+
+#[test]
+#[ignore = "requires interactive Windows desktop session"]
+fn smoke_click_through_startup_passthrough_and_reveal_invariance() {
+    const WM_TRAY_CALLBACK: u32 = 0x8000 + 20;
+    const CLICK_THROUGH_MASK: u32 = WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0;
+
+    // Verify both AlwaysOnTop (proves WindowFromPoint really passes through a topmost Compact View)
+    // and Desktop (default layer) when starting directly with click_through = true.
+    for window_layer in [WindowLayer::AlwaysOnTop, WindowLayer::Desktop] {
+        let snap_slot = CountingSlot::new(None);
+        let inv_slot = CountingSlot::new(InventoryState::Loading);
+        let emitted = Arc::new(Mutex::new(Vec::<UiEvent>::new()));
+        let emitted_cb = Arc::clone(&emitted);
+
+        let mut observed_host = HWND(std::ptr::null_mut());
+        let mut observed_compact = HWND(std::ptr::null_mut());
+        let mut worker: Option<thread::JoinHandle<()>> = None;
+
+        let result = DesktopUiHost::run_message_loop(
+            AppConfig {
+                click_through: true,
+                window_layer,
+                ..AppConfig::default()
+            },
+            AutostartStatus::Disabled,
+            snap_slot,
+            inv_slot,
+            |handle| {
+                // Immediately at startup (before entering event loop):
+                // WS_EX_LAYERED | WS_EX_TRANSPARENT must already be applied on compact_hwnd.
+                unsafe {
+                    observed_host = FindWindowW(w!("DesktopWidgetsHostWindow"), None)
+                        .expect("host window must exist");
+                    observed_compact = FindWindowW(w!("DesktopWidgetsCompactWindow"), None)
+                        .expect("compact window must exist");
+
+                    assert!(
+                        IsWindowVisible(observed_compact).as_bool(),
+                        "compact view must start visible"
+                    );
+                    let ex = GetWindowLongPtrW(observed_compact, GWL_EXSTYLE) as u32;
+                    assert_eq!(
+                        ex & CLICK_THROUGH_MASK,
+                        CLICK_THROUGH_MASK,
+                        "startup click_through=true must apply WS_EX_LAYERED | WS_EX_TRANSPARENT before on_ready ({window_layer:?})"
+                    );
+                    assert_ne!(
+                        ex & WS_EX_NOREDIRECTIONBITMAP.0,
+                        0,
+                        "WS_EX_NOREDIRECTIONBITMAP must remain intact"
+                    );
+                    assert_ne!(
+                        GetForegroundWindow(),
+                        observed_compact,
+                        "click-through startup must never steal foreground focus"
+                    );
+                }
+
+                let host_raw = observed_host.0 as usize;
+                let compact_raw = observed_compact.0 as usize;
+                let h = handle.clone();
+                worker = Some(thread::spawn(move || {
+                    struct ExitOnDrop(UiWakeupHandle);
+                    impl Drop for ExitOnDrop {
+                        fn drop(&mut self) {
+                            self.0.request_exit();
+                        }
+                    }
+                    let _exit_guard = ExitOnDrop(h.clone());
+
+                    let host_hwnd = HWND(host_raw as *mut std::ffi::c_void);
+                    let compact_hwnd = HWND(compact_raw as *mut std::ffi::c_void);
+
+                    let mut rect = RECT::default();
+                    unsafe {
+                        GetWindowRect(compact_hwnd, &mut rect)
+                            .expect("GetWindowRect must succeed");
+                    }
+                    let center = POINT {
+                        x: (rect.left + rect.right) / 2,
+                        y: (rect.top + rect.bottom) / 2,
+                    };
+
+                    // 1. Pointer hit-testing passes through compact_hwnd immediately after startup.
+                    thread::sleep(Duration::from_millis(60));
+                    let hit_startup = unsafe { WindowFromPoint(center) };
+                    assert_ne!(
+                        hit_startup, compact_hwnd,
+                        "pointer hit-testing must pass through compact_hwnd at startup ({window_layer:?})"
+                    );
+
+                    // 2. reveal_compact_view() while visible preserves WS_EX_LAYERED | WS_EX_TRANSPARENT
+                    //    and pointer passthrough.
+                    h.reveal_compact_view();
+                    thread::sleep(Duration::from_millis(180));
+                    unsafe {
+                        let ex = GetWindowLongPtrW(compact_hwnd, GWL_EXSTYLE) as u32;
+                        assert_eq!(
+                            ex & CLICK_THROUGH_MASK,
+                            CLICK_THROUGH_MASK,
+                            "reveal_compact_view while visible must not clear click-through ({window_layer:?})"
+                        );
+                        assert_ne!(
+                            WindowFromPoint(center),
+                            compact_hwnd,
+                            "pointer passthrough must remain intact after visible reveal ({window_layer:?})"
+                        );
+                    }
+
+                    // 3. Hide via tray left-click, then reveal_compact_view() to wake from hidden:
+                    //    must re-show without activating and preserve WS_EX_LAYERED | WS_EX_TRANSPARENT.
+                    unsafe {
+                        let _ = PostMessageW(
+                            host_hwnd,
+                            WM_TRAY_CALLBACK,
+                            WPARAM(1),
+                            LPARAM(WM_LBUTTONUP as isize),
+                        );
+                    }
+                    thread::sleep(Duration::from_millis(80));
+                    assert!(!unsafe { IsWindowVisible(compact_hwnd).as_bool() });
+
+                    h.reveal_compact_view();
+                    thread::sleep(Duration::from_millis(180));
+                    unsafe {
+                        assert!(
+                            IsWindowVisible(compact_hwnd).as_bool(),
+                            "reveal_compact_view must unhide compact view ({window_layer:?})"
+                        );
+                        let ex = GetWindowLongPtrW(compact_hwnd, GWL_EXSTYLE) as u32;
+                        assert_eq!(
+                            ex & CLICK_THROUGH_MASK,
+                            CLICK_THROUGH_MASK,
+                            "reveal_compact_view from hidden must preserve WS_EX_LAYERED | WS_EX_TRANSPARENT ({window_layer:?})"
+                        );
+                        assert_ne!(
+                            WindowFromPoint(center),
+                            compact_hwnd,
+                            "pointer passthrough must survive reveal from hidden ({window_layer:?})"
+                        );
+                        assert_ne!(
+                            GetForegroundWindow(),
+                            compact_hwnd,
+                            "reveal_compact_view must not steal focus ({window_layer:?})"
+                        );
+                    }
+
+                    h.request_exit();
+                }));
+            },
+            move |ev| emitted_cb.lock().unwrap().push(ev),
+        );
+
+        if let Some(join) = worker {
+            join.join().expect("worker panicked");
+        }
+        assert!(
+            result.is_ok(),
+            "click-through smoke ({window_layer:?}) failed: {result:?}"
+        );
+        assert!(
+            emitted.lock().unwrap().is_empty(),
+            "startup and reveal_compact_view must emit zero UiEvents"
+        );
+
+        unsafe {
+            assert!(!IsWindow(observed_compact).as_bool());
+            assert!(!IsWindow(observed_host).as_bool());
+        }
     }
 }

@@ -78,6 +78,7 @@ fn menu_contains_shared_items_in_expected_order() {
             MenuCommand::OpenDetailView,
             MenuCommand::ToggleAlwaysOnTop,
             MenuCommand::ToggleLocked,
+            MenuCommand::ToggleClickThrough,
             MenuCommand::ResetPositionToPrimary,
             MenuCommand::ToggleAutostart,
             MenuCommand::OpenLogsDir,
@@ -119,6 +120,12 @@ fn menu_contains_shared_items_in_expected_order() {
     assert_eq!(lock_label, "锁定位置");
     assert!(!lock_checked);
     assert!(lock_enabled);
+
+    let (ct_label, ct_checked, ct_enabled) =
+        find_action(&entries, MenuCommand::ToggleClickThrough);
+    assert_eq!(ct_label, "点击穿透（仅 Compact）");
+    assert!(!ct_checked);
+    assert!(ct_enabled);
 
     let (reset_label, reset_checked, reset_enabled) =
         find_action(&entries, MenuCommand::ResetPositionToPrimary);
@@ -833,4 +840,71 @@ fn theme_and_opacity_submenus_cover_all_presets_and_deduplicate_noop_clicks() {
             local_action: MenuLocalAction::None,
         }
     );
+}
+
+// ---------------------------------------------------------------------------
+// #47 Click-Through Menu Item & Independence from Position Lock / Window Layer
+// ---------------------------------------------------------------------------
+
+#[test]
+fn click_through_menu_item_toggles_only_click_through_and_is_independent_of_locked() {
+    use contracts::WindowLayer;
+
+    // Verify all 4 (locked, click_through) combinations and both window layers:
+    // toggling click_through never mutates locked or window_layer,
+    // and toggling locked never mutates click_through or window_layer.
+    for window_layer in [WindowLayer::Desktop, WindowLayer::AlwaysOnTop] {
+        for (locked, click_through) in [(false, false), (false, true), (true, false), (true, true)]
+        {
+            let state = MenuState {
+                config: AppConfig {
+                    locked,
+                    click_through,
+                    window_layer,
+                    ..AppConfig::default()
+                },
+                ..default_menu_state()
+            };
+
+            let entries = build_menu(&state);
+            assert_eq!(
+                find_action(&entries, MenuCommand::ToggleClickThrough),
+                ("点击穿透（仅 Compact）", click_through, true)
+            );
+            assert_eq!(
+                find_action(&entries, MenuCommand::ToggleLocked),
+                ("锁定位置", locked, true)
+            );
+
+            // ToggleClickThrough flips click_through ONLY and emits exactly 1 ConfigChanged.
+            let ct_outcome = apply_menu_command(&state, MenuCommand::ToggleClickThrough);
+            let mut expected_ct = state.config.clone();
+            expected_ct.click_through = !click_through;
+            assert_eq!(
+                ct_outcome,
+                MenuOutcome {
+                    new_config: Some(expected_ct.clone()),
+                    events: vec![UiEvent::ConfigChanged(expected_ct.clone())],
+                    local_action: MenuLocalAction::None,
+                }
+            );
+            assert_eq!(expected_ct.locked, locked);
+            assert_eq!(expected_ct.window_layer, window_layer);
+
+            // ToggleLocked flips locked ONLY and leaves click_through untouched.
+            let lock_outcome = apply_menu_command(&state, MenuCommand::ToggleLocked);
+            let mut expected_lock = state.config.clone();
+            expected_lock.locked = !locked;
+            assert_eq!(
+                lock_outcome,
+                MenuOutcome {
+                    new_config: Some(expected_lock.clone()),
+                    events: vec![UiEvent::ConfigChanged(expected_lock.clone())],
+                    local_action: MenuLocalAction::None,
+                }
+            );
+            assert_eq!(expected_lock.click_through, click_through);
+            assert_eq!(expected_lock.window_layer, window_layer);
+        }
+    }
 }
