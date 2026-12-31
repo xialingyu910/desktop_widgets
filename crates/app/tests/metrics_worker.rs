@@ -3,14 +3,18 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use app::metrics_worker::{MetricsCommand, MetricsWorkerHandle, run_metrics_loop};
+use app::metrics_worker::{
+    MetricsCommand, MetricsWorkerHandle, MetricsWorkerState, RESUME_WARMUP_DELAY, WaitStrategy,
+    WorkerFlow, run_metrics_loop,
+};
 use app::ports::{
     Clock, CommandReceiver, MetricsSamplerFactory, MetricsSampling, RecvOutcome, SystemClock,
     TryRecvOutcome, UiNotifier,
 };
 use app::slot::OverwriteSlot;
 use contracts::{
-    AutostartStatus, CpuMetrics, MetricSnapshot, MetricValue, MetricsSelection, RefreshInterval,
+    AutostartStatus, CpuMetrics, DiskMetrics, MemoryMetrics, MetricSnapshot, MetricValue,
+    MetricsSelection, NetworkMetrics, RefreshInterval,
 };
 use desktop_ui::StateReadSlot;
 use metrics::MetricsInitError;
@@ -71,6 +75,7 @@ struct ScriptedChannel {
     clock: ManualClock,
     events: Mutex<VecDeque<ScriptedEvent>>,
     waits: Mutex<Vec<(Duration, Duration)>>,
+    forever_waits: Mutex<Vec<Duration>>,
     disconnected: AtomicBool,
 }
 
@@ -82,12 +87,17 @@ impl ScriptedChannel {
             clock,
             events: Mutex::new(queue.into()),
             waits: Mutex::new(Vec::new()),
+            forever_waits: Mutex::new(Vec::new()),
             disconnected: AtomicBool::new(false),
         }
     }
 
     fn recorded_waits(&self) -> Vec<(Duration, Duration)> {
         self.waits.lock().unwrap().clone()
+    }
+
+    fn recorded_forever_waits(&self) -> Vec<Duration> {
+        self.forever_waits.lock().unwrap().clone()
     }
 
     fn process_due_ui_reads(&self, up_to: Duration) {
@@ -133,6 +143,10 @@ impl CommandReceiver<MetricsCommand> for ScriptedChannel {
     }
 
     fn recv(&self) -> Option<MetricsCommand> {
+        self.forever_waits
+            .lock()
+            .unwrap()
+            .push(self.clock.elapsed());
         loop {
             let next = self.events.lock().unwrap().pop_front()?;
             self.clock.set_elapsed(next.at);
@@ -650,4 +664,708 @@ fn metrics_worker_selection_change_updates_sampler_before_next_sample_without_re
     assert_eq!(sampler.selection_updates.len(), 1);
     assert_eq!(sampler.selection_updates[0].1, new_selection);
     assert_eq!(sampler.reset_baseline_calls, 0);
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SamplerCall {
+    ResetBaseline,
+    Sample {
+        at: Duration,
+        differential_ready: bool,
+    },
+    UpdateSelection(MetricsSelection),
+}
+
+/// Contract-faithful fake sampler modeling `C-01@v1` differential baseline
+/// behavior: the first sample after startup or `reset_baseline()` returns
+/// `Unsupported` for differential metrics (`cpu`, `disk`, `network`) while
+/// instantaneous `memory` stays `Available`; subsequent strictly-forward
+/// samples return `Available` differential metrics.
+struct DifferentialSampler {
+    origin: Instant,
+    clock: ManualClock,
+    last_sample_at: Option<Instant>,
+    calls: Vec<SamplerCall>,
+    seq: u32,
+}
+
+impl DifferentialSampler {
+    fn new(clock: ManualClock) -> Self {
+        Self {
+            origin: clock.origin,
+            clock,
+            last_sample_at: None,
+            calls: Vec::new(),
+            seq: 0,
+        }
+    }
+}
+
+impl MetricsSampling for DifferentialSampler {
+    fn sample(&mut self, now: Instant) -> MetricSnapshot {
+        self.seq += 1;
+        let dt_valid = match self.last_sample_at {
+            None => false,
+            Some(prev) => now
+                .checked_duration_since(prev)
+                .is_some_and(|dt| !dt.is_zero()),
+        };
+        if self.last_sample_at.is_none() || dt_valid {
+            self.last_sample_at = Some(now);
+        }
+        let at = now.duration_since(self.origin);
+        self.calls.push(SamplerCall::Sample {
+            at,
+            differential_ready: dt_valid,
+        });
+
+        let memory = MetricValue::Available(MemoryMetrics {
+            used_bytes: 8 * 1024 * 1024 * 1024,
+            total_bytes: 16 * 1024 * 1024 * 1024,
+            usage_percent: 50.0,
+        });
+
+        if dt_valid {
+            MetricSnapshot {
+                cpu: MetricValue::Available(CpuMetrics {
+                    usage_percent: (self.seq as f32) * 5.0,
+                    frequency_ghz: MetricValue::Available(3.6),
+                }),
+                memory,
+                gpu: MetricValue::Unsupported,
+                disk: MetricValue::Available(DiskMetrics {
+                    read_bytes_per_sec: 1024,
+                    write_bytes_per_sec: 2048,
+                }),
+                network: MetricValue::Available(NetworkMetrics {
+                    download_bytes_per_sec: 4096,
+                    upload_bytes_per_sec: 512,
+                }),
+                available_gpus: Vec::new(),
+                available_nics: Vec::new(),
+            }
+        } else {
+            MetricSnapshot {
+                cpu: MetricValue::Unsupported,
+                memory,
+                gpu: MetricValue::Unsupported,
+                disk: MetricValue::Unsupported,
+                network: MetricValue::Unsupported,
+                available_gpus: Vec::new(),
+                available_nics: Vec::new(),
+            }
+        }
+    }
+
+    fn reset_baseline(&mut self) {
+        self.last_sample_at = None;
+        self.calls.push(SamplerCall::ResetBaseline);
+    }
+
+    fn update_selection(&mut self, selection: MetricsSelection) {
+        let _ = self.clock.elapsed();
+        self.calls.push(SamplerCall::UpdateSelection(selection));
+    }
+
+    fn refresh_devices(&mut self) {}
+}
+
+#[test]
+fn power_pause_enters_wait_forever_and_resume_warmup_restarts_cadence() {
+    assert_eq!(RESUME_WARMUP_DELAY, Duration::from_millis(250));
+
+    for interval in [
+        RefreshInterval::OneSec,
+        RefreshInterval::TwoSec,
+        RefreshInterval::FiveSec,
+    ] {
+        let step = interval.as_duration();
+        let clock = ManualClock::new();
+        let slot = Arc::new(OverwriteSlot::new(None));
+        let ui_reads = Arc::new(Mutex::new(Vec::new()));
+
+        let pause_at = step + Duration::from_millis(400);
+        let resume_at = pause_at + Duration::from_secs(600);
+        let warmup_done_at = resume_at + RESUME_WARMUP_DELAY;
+        let stop_at = warmup_done_at + step * 2 + Duration::from_millis(100);
+
+        let rx = ScriptedChannel::new(
+            clock.clone(),
+            vec![
+                // Read before pause so notification coalescing starts fresh.
+                ScriptedEvent {
+                    at: step + Duration::from_millis(100),
+                    action: ScriptedAction::ReadSlot(Arc::clone(&slot), Arc::clone(&ui_reads)),
+                },
+                // Enter power pause.
+                ScriptedEvent {
+                    at: pause_at,
+                    action: ScriptedAction::Command(MetricsCommand::SetPowerPaused(true)),
+                },
+                // Resume 10 minutes later.
+                ScriptedEvent {
+                    at: resume_at,
+                    action: ScriptedAction::Command(MetricsCommand::SetPowerPaused(false)),
+                },
+                // Read the immediate baseline snapshot 50ms after resume (before +250ms).
+                ScriptedEvent {
+                    at: resume_at + Duration::from_millis(50),
+                    action: ScriptedAction::ReadSlot(Arc::clone(&slot), Arc::clone(&ui_reads)),
+                },
+                // Read the +250ms real snapshot 50ms after warmup completes.
+                ScriptedEvent {
+                    at: warmup_done_at + Duration::from_millis(50),
+                    action: ScriptedAction::ReadSlot(Arc::clone(&slot), Arc::clone(&ui_reads)),
+                },
+                ScriptedEvent {
+                    at: stop_at,
+                    action: ScriptedAction::Command(MetricsCommand::Stop),
+                },
+            ],
+        );
+
+        let stop_flag = AtomicBool::new(false);
+        let mut sampler = DifferentialSampler::new(clock.clone());
+        let ui = FakeUiNotifier::default();
+
+        run_metrics_loop(&rx, &stop_flag, interval, &clock, &mut sampler, &slot, &ui);
+
+        // Exact call sequence:
+        // t=0 (initial baseline), t=step (normal), [PAUSE 600s -> ZERO calls],
+        // t=resume: ResetBaseline -> Sample(baseline),
+        // t=resume+250ms: Sample(real),
+        // t=resume+250ms+step, t=resume+250ms+2*step.
+        assert_eq!(
+            sampler.calls,
+            vec![
+                SamplerCall::Sample {
+                    at: Duration::ZERO,
+                    differential_ready: false,
+                },
+                SamplerCall::Sample {
+                    at: step,
+                    differential_ready: true,
+                },
+                SamplerCall::ResetBaseline,
+                SamplerCall::Sample {
+                    at: resume_at,
+                    differential_ready: false,
+                },
+                SamplerCall::Sample {
+                    at: warmup_done_at,
+                    differential_ready: true,
+                },
+                SamplerCall::Sample {
+                    at: warmup_done_at + step,
+                    differential_ready: true,
+                },
+                SamplerCall::Sample {
+                    at: warmup_done_at + step * 2,
+                    differential_ready: true,
+                },
+            ],
+            "unexpected sampler call sequence for {interval:?}"
+        );
+
+        // Pause must enter WaitStrategy::Forever exactly once at `pause_at`.
+        assert_eq!(
+            rx.recorded_forever_waits(),
+            vec![pause_at],
+            "pause must wait via WaitStrategy::Forever for {interval:?}"
+        );
+
+        // Timed waits must include ZERO waits during the 600s pause, followed by
+        // the 250ms warmup wait and then full-interval waits starting from `warmup_done_at`.
+        assert_eq!(
+            rx.recorded_waits(),
+            vec![
+                (Duration::ZERO, step),
+                (step, step),
+                (resume_at, RESUME_WARMUP_DELAY),
+                (warmup_done_at, step),
+                (warmup_done_at + step, step),
+                (warmup_done_at + step * 2, step),
+            ],
+            "unexpected timed waits for {interval:?}"
+        );
+
+        // Verify published snapshots observed by UI:
+        // reads[1] = immediate baseline sample (differential Unsupported, memory Available)
+        // reads[2] = +250ms real sample (differential Available)
+        let reads = ui_reads.lock().unwrap();
+        assert_eq!(reads.len(), 3);
+
+        let baseline_snap = reads[1]
+            .as_ref()
+            .expect("baseline snapshot must be published immediately on resume");
+        assert_eq!(baseline_snap.cpu, MetricValue::Unsupported);
+        assert_eq!(baseline_snap.disk, MetricValue::Unsupported);
+        assert_eq!(baseline_snap.network, MetricValue::Unsupported);
+        assert!(matches!(baseline_snap.memory, MetricValue::Available(_)));
+
+        let real_snap = reads[2]
+            .as_ref()
+            .expect("+250ms real snapshot must be published after warmup");
+        assert!(matches!(real_snap.cpu, MetricValue::Available(_)));
+        assert!(matches!(real_snap.disk, MetricValue::Available(_)));
+        assert!(matches!(real_snap.network, MetricValue::Available(_)));
+    }
+}
+
+#[test]
+fn metrics_worker_state_paused_returns_wait_forever_and_ignores_spurious_timeout() {
+    let clock = ManualClock::new();
+    let mut state = MetricsWorkerState::new(RefreshInterval::OneSec, clock.now());
+    let mut sampler = DifferentialSampler::new(clock.clone());
+    let slot = OverwriteSlot::new(None);
+    let ui = FakeUiNotifier::default();
+
+    assert_eq!(
+        state.on_command(
+            MetricsCommand::SetPowerPaused(true),
+            clock.now(),
+            &mut sampler,
+            &slot,
+            &ui,
+        ),
+        WorkerFlow::Continue
+    );
+    assert_eq!(state.next_wait(clock.now()), WaitStrategy::Forever);
+
+    clock.advance(Duration::from_secs(300));
+    assert_eq!(state.next_wait(clock.now()), WaitStrategy::Forever);
+
+    // Defensive invariant: even a spurious on_timeout while paused never samples.
+    state.on_timeout(clock.now(), &mut sampler, &slot, &ui);
+    assert!(sampler.calls.is_empty());
+    assert_eq!(ui.snapshot_count(), 0);
+}
+
+#[test]
+fn repause_mid_warmup_cancels_warmup_and_next_resume_restarts_full_warmup() {
+    let clock = ManualClock::new();
+    let slot = Arc::new(OverwriteSlot::new(None));
+
+    // Timeline:
+    // t=0.0s: initial sample
+    // t=0.5s: pause #1 -> WaitStrategy::Forever
+    // t=10.0s: resume #1 -> reset_baseline + baseline sample, warmup deadline = 10.25s
+    // t=10.1s: pause #2 mid-warmup! -> cancels 10.25s warmup, back to WaitStrategy::Forever
+    // t=20.0s: resume #2 -> fresh reset_baseline + baseline sample, warmup deadline = 20.25s
+    // t=20.25s: real sample, next cadence = 22.25s (2s interval)
+    // t=22.25s: regular sample
+    // t=23.0s: Stop
+    let rx = ScriptedChannel::new(
+        clock.clone(),
+        vec![
+            ScriptedEvent {
+                at: Duration::from_millis(500),
+                action: ScriptedAction::Command(MetricsCommand::SetPowerPaused(true)),
+            },
+            ScriptedEvent {
+                at: Duration::from_secs(10),
+                action: ScriptedAction::Command(MetricsCommand::SetPowerPaused(false)),
+            },
+            ScriptedEvent {
+                at: Duration::from_millis(10_100),
+                action: ScriptedAction::Command(MetricsCommand::SetPowerPaused(true)),
+            },
+            ScriptedEvent {
+                at: Duration::from_secs(20),
+                action: ScriptedAction::Command(MetricsCommand::SetPowerPaused(false)),
+            },
+            ScriptedEvent {
+                at: Duration::from_secs(23),
+                action: ScriptedAction::Command(MetricsCommand::Stop),
+            },
+        ],
+    );
+
+    let stop_flag = AtomicBool::new(false);
+    let mut sampler = DifferentialSampler::new(clock.clone());
+    let ui = FakeUiNotifier::default();
+
+    run_metrics_loop(
+        &rx,
+        &stop_flag,
+        RefreshInterval::TwoSec,
+        &clock,
+        &mut sampler,
+        &slot,
+        &ui,
+    );
+
+    assert_eq!(
+        sampler.calls,
+        vec![
+            SamplerCall::Sample {
+                at: Duration::ZERO,
+                differential_ready: false,
+            },
+            SamplerCall::ResetBaseline,
+            SamplerCall::Sample {
+                at: Duration::from_secs(10),
+                differential_ready: false,
+            },
+            SamplerCall::ResetBaseline,
+            SamplerCall::Sample {
+                at: Duration::from_secs(20),
+                differential_ready: false,
+            },
+            SamplerCall::Sample {
+                at: Duration::from_millis(20_250),
+                differential_ready: true,
+            },
+            SamplerCall::Sample {
+                at: Duration::from_millis(22_250),
+                differential_ready: true,
+            },
+        ]
+    );
+    assert_eq!(
+        rx.recorded_forever_waits(),
+        vec![Duration::from_millis(500), Duration::from_millis(10_100)]
+    );
+    assert_eq!(
+        rx.recorded_waits(),
+        vec![
+            (Duration::ZERO, Duration::from_secs(2)),
+            (Duration::from_secs(10), RESUME_WARMUP_DELAY),
+            (Duration::from_secs(20), RESUME_WARMUP_DELAY),
+            (Duration::from_millis(20_250), Duration::from_secs(2)),
+            (Duration::from_millis(22_250), Duration::from_secs(2)),
+        ]
+    );
+}
+
+#[test]
+fn interval_and_selection_changes_while_paused_apply_without_sampling_or_timer_wakeups() {
+    let clock = ManualClock::new();
+    let slot = Arc::new(OverwriteSlot::new(None));
+    let new_selection = MetricsSelection {
+        gpu_id: Some("gpu-2".to_owned()),
+        nic_id: Some("nic-wifi".to_owned()),
+    };
+
+    // Timeline:
+    // t=0s: initial sample (interval=5s)
+    // t=1s: pause -> WaitStrategy::Forever
+    // t=50s: SetInterval(1s) while paused -> stays WaitStrategy::Forever, NO sample
+    // t=100s: UpdateSelection while paused -> applied to sampler, stays WaitStrategy::Forever, NO sample
+    // t=200s: resume -> reset_baseline + immediate baseline sample (using new_selection), +250ms real sample,
+    //         then regular 1s cadence (201.25s, 202.25s)
+    // t=202.5s: Stop
+    let rx = ScriptedChannel::new(
+        clock.clone(),
+        vec![
+            ScriptedEvent {
+                at: Duration::from_secs(1),
+                action: ScriptedAction::Command(MetricsCommand::SetPowerPaused(true)),
+            },
+            ScriptedEvent {
+                at: Duration::from_secs(50),
+                action: ScriptedAction::Command(MetricsCommand::SetInterval(
+                    RefreshInterval::OneSec,
+                )),
+            },
+            ScriptedEvent {
+                at: Duration::from_secs(100),
+                action: ScriptedAction::Command(MetricsCommand::UpdateSelection(
+                    new_selection.clone(),
+                )),
+            },
+            ScriptedEvent {
+                at: Duration::from_secs(200),
+                action: ScriptedAction::Command(MetricsCommand::SetPowerPaused(false)),
+            },
+            ScriptedEvent {
+                at: Duration::from_millis(202_500),
+                action: ScriptedAction::Command(MetricsCommand::Stop),
+            },
+        ],
+    );
+
+    let stop_flag = AtomicBool::new(false);
+    let mut sampler = DifferentialSampler::new(clock.clone());
+    let ui = FakeUiNotifier::default();
+
+    run_metrics_loop(
+        &rx,
+        &stop_flag,
+        RefreshInterval::FiveSec,
+        &clock,
+        &mut sampler,
+        &slot,
+        &ui,
+    );
+
+    assert_eq!(
+        sampler.calls,
+        vec![
+            SamplerCall::Sample {
+                at: Duration::ZERO,
+                differential_ready: false,
+            },
+            SamplerCall::UpdateSelection(new_selection),
+            SamplerCall::ResetBaseline,
+            SamplerCall::Sample {
+                at: Duration::from_secs(200),
+                differential_ready: false,
+            },
+            SamplerCall::Sample {
+                at: Duration::from_millis(200_250),
+                differential_ready: true,
+            },
+            SamplerCall::Sample {
+                at: Duration::from_millis(201_250),
+                differential_ready: true,
+            },
+            SamplerCall::Sample {
+                at: Duration::from_millis(202_250),
+                differential_ready: true,
+            },
+        ]
+    );
+    // Entered WaitStrategy::Forever at 1s, and re-entered it immediately after each
+    // config command at 50s and 100s with ZERO timed waits during pause.
+    assert_eq!(
+        rx.recorded_forever_waits(),
+        vec![
+            Duration::from_secs(1),
+            Duration::from_secs(50),
+            Duration::from_secs(100),
+        ]
+    );
+    assert_eq!(
+        rx.recorded_waits(),
+        vec![
+            (Duration::ZERO, Duration::from_secs(5)),
+            (Duration::from_secs(200), RESUME_WARMUP_DELAY),
+            (Duration::from_millis(200_250), Duration::from_secs(1)),
+            (Duration::from_millis(201_250), Duration::from_secs(1)),
+            (Duration::from_millis(202_250), Duration::from_secs(1)),
+        ]
+    );
+}
+
+#[test]
+fn interval_change_mid_warmup_preserves_250ms_deadline_and_applies_to_subsequent_cadence() {
+    let clock = ManualClock::new();
+    let slot = Arc::new(OverwriteSlot::new(None));
+
+    // Timeline:
+    // t=0s: initial sample (interval=1s)
+    // t=0.4s: pause
+    // t=10.0s: resume -> baseline sample, warmup deadline = 10.25s
+    // t=10.1s: SetInterval(5s) mid-warmup -> remaining warmup wait must stay 150ms (still 10.25s!)
+    // t=10.25s: real warmup sample -> subsequent cadence uses 5s (next = 15.25s)
+    // t=15.25s: regular sample
+    // t=16.0s: Stop
+    let rx = ScriptedChannel::new(
+        clock.clone(),
+        vec![
+            ScriptedEvent {
+                at: Duration::from_millis(400),
+                action: ScriptedAction::Command(MetricsCommand::SetPowerPaused(true)),
+            },
+            ScriptedEvent {
+                at: Duration::from_secs(10),
+                action: ScriptedAction::Command(MetricsCommand::SetPowerPaused(false)),
+            },
+            ScriptedEvent {
+                at: Duration::from_millis(10_100),
+                action: ScriptedAction::Command(MetricsCommand::SetInterval(
+                    RefreshInterval::FiveSec,
+                )),
+            },
+            ScriptedEvent {
+                at: Duration::from_secs(16),
+                action: ScriptedAction::Command(MetricsCommand::Stop),
+            },
+        ],
+    );
+
+    let stop_flag = AtomicBool::new(false);
+    let mut sampler = DifferentialSampler::new(clock.clone());
+    let ui = FakeUiNotifier::default();
+
+    run_metrics_loop(
+        &rx,
+        &stop_flag,
+        RefreshInterval::OneSec,
+        &clock,
+        &mut sampler,
+        &slot,
+        &ui,
+    );
+
+    assert_eq!(
+        sampler.calls,
+        vec![
+            SamplerCall::Sample {
+                at: Duration::ZERO,
+                differential_ready: false,
+            },
+            SamplerCall::ResetBaseline,
+            SamplerCall::Sample {
+                at: Duration::from_secs(10),
+                differential_ready: false,
+            },
+            SamplerCall::Sample {
+                at: Duration::from_millis(10_250),
+                differential_ready: true,
+            },
+            SamplerCall::Sample {
+                at: Duration::from_millis(15_250),
+                differential_ready: true,
+            },
+        ]
+    );
+    assert_eq!(
+        rx.recorded_waits(),
+        vec![
+            (Duration::ZERO, Duration::from_secs(1)),
+            (Duration::from_secs(10), Duration::from_millis(250)),
+            (Duration::from_millis(10_100), Duration::from_millis(150)),
+            (Duration::from_millis(10_250), Duration::from_secs(5)),
+            (Duration::from_millis(15_250), Duration::from_secs(5)),
+        ]
+    );
+}
+
+#[test]
+fn duplicate_pause_and_resume_commands_are_ignored_in_all_phases() {
+    let clock = ManualClock::new();
+    let slot = Arc::new(OverwriteSlot::new(None));
+
+    // Timeline:
+    // t=0.0s: initial sample (interval=2s)
+    // t=0.5s: redundant resume while Running -> ignored (no reset_baseline, next stays 2.0s)
+    // t=2.0s: normal sample
+    // t=2.5s: pause -> Paused
+    // t=5.0s: redundant pause while Paused -> ignored (stays WaitStrategy::Forever)
+    // t=10.0s: resume -> reset_baseline + immediate baseline sample, deadline=10.25s
+    // t=10.1s: redundant resume mid-warmup -> ignored (no second reset_baseline, deadline stays 10.25s)
+    // t=10.25s: real warmup sample, next=12.25s
+    // t=11.0s: redundant resume while Running again -> ignored
+    // t=12.25s: regular sample
+    // t=12.5s: Stop
+    let rx = ScriptedChannel::new(
+        clock.clone(),
+        vec![
+            ScriptedEvent {
+                at: Duration::from_millis(500),
+                action: ScriptedAction::Command(MetricsCommand::SetPowerPaused(false)),
+            },
+            ScriptedEvent {
+                at: Duration::from_millis(2_500),
+                action: ScriptedAction::Command(MetricsCommand::SetPowerPaused(true)),
+            },
+            ScriptedEvent {
+                at: Duration::from_secs(5),
+                action: ScriptedAction::Command(MetricsCommand::SetPowerPaused(true)),
+            },
+            ScriptedEvent {
+                at: Duration::from_secs(10),
+                action: ScriptedAction::Command(MetricsCommand::SetPowerPaused(false)),
+            },
+            ScriptedEvent {
+                at: Duration::from_millis(10_100),
+                action: ScriptedAction::Command(MetricsCommand::SetPowerPaused(false)),
+            },
+            ScriptedEvent {
+                at: Duration::from_secs(11),
+                action: ScriptedAction::Command(MetricsCommand::SetPowerPaused(false)),
+            },
+            ScriptedEvent {
+                at: Duration::from_millis(12_500),
+                action: ScriptedAction::Command(MetricsCommand::Stop),
+            },
+        ],
+    );
+
+    let stop_flag = AtomicBool::new(false);
+    let mut sampler = DifferentialSampler::new(clock.clone());
+    let ui = FakeUiNotifier::default();
+
+    run_metrics_loop(
+        &rx,
+        &stop_flag,
+        RefreshInterval::TwoSec,
+        &clock,
+        &mut sampler,
+        &slot,
+        &ui,
+    );
+
+    assert_eq!(
+        sampler.calls,
+        vec![
+            SamplerCall::Sample {
+                at: Duration::ZERO,
+                differential_ready: false,
+            },
+            SamplerCall::Sample {
+                at: Duration::from_secs(2),
+                differential_ready: true,
+            },
+            SamplerCall::ResetBaseline,
+            SamplerCall::Sample {
+                at: Duration::from_secs(10),
+                differential_ready: false,
+            },
+            SamplerCall::Sample {
+                at: Duration::from_millis(10_250),
+                differential_ready: true,
+            },
+            SamplerCall::Sample {
+                at: Duration::from_millis(12_250),
+                differential_ready: true,
+            },
+        ]
+    );
+    assert_eq!(
+        rx.recorded_forever_waits(),
+        vec![Duration::from_millis(2_500), Duration::from_secs(5)]
+    );
+    assert_eq!(
+        rx.recorded_waits(),
+        vec![
+            (Duration::ZERO, Duration::from_secs(2)),
+            (Duration::from_millis(500), Duration::from_millis(1_500)),
+            (Duration::from_secs(2), Duration::from_secs(2)),
+            (Duration::from_secs(10), Duration::from_millis(250)),
+            (Duration::from_millis(10_100), Duration::from_millis(150)),
+            (Duration::from_millis(10_250), Duration::from_secs(2)),
+            (Duration::from_secs(11), Duration::from_millis(1_250)),
+            (Duration::from_millis(12_250), Duration::from_secs(2)),
+        ]
+    );
+}
+
+#[test]
+fn spawned_metrics_worker_stops_promptly_while_paused() {
+    let (tx, rx) = mpsc::channel();
+    let ui = FakeUiNotifier::with_signal(tx);
+    let slot = Arc::new(OverwriteSlot::new(None));
+
+    let mut handle = MetricsWorkerHandle::spawn(
+        SucceedingSamplerFactory,
+        MetricsSelection::default(),
+        RefreshInterval::FiveSec,
+        SystemClock,
+        Arc::clone(&slot),
+        ui,
+    );
+
+    rx.recv_timeout(Duration::from_secs(2))
+        .expect("worker must publish initial sample promptly");
+    handle.set_power_paused(true);
+
+    let stop_started = Instant::now();
+    handle.stop();
+    assert!(
+        stop_started.elapsed() < Duration::from_secs(1),
+        "stop() must wake a paused worker blocked in WaitStrategy::Forever promptly"
+    );
 }

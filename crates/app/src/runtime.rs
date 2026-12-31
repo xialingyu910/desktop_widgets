@@ -221,6 +221,17 @@ fn handle_request_volume_refresh<U>(shared: &Mutex<RuntimeShared<U>>) {
     }
 }
 
+fn handle_power_pause_changed<U>(shared: &Mutex<RuntimeShared<U>>, paused: bool) {
+    let guard = shared.lock().unwrap_or_else(|err| err.into_inner());
+    if let Some(metrics_worker) = guard.metrics_worker.as_ref() {
+        metrics_worker.set_power_paused(paused);
+    } else {
+        log::warn!(
+            "received PowerPauseChanged(paused={paused}) before metrics worker was ready; ignoring"
+        );
+    }
+}
+
 fn current_wakeup<U: Clone>(shared: &Mutex<RuntimeShared<U>>) -> Option<U> {
     shared
         .lock()
@@ -337,6 +348,9 @@ where
                 }
             }
             UiEvent::ResetPositionToPrimary => reset_position_to_primary(),
+            UiEvent::PowerPauseChanged { paused } => {
+                handle_power_pause_changed(&on_event_shared, paused);
+            }
             UiEvent::ExitRequested => {
                 stop_workers(&on_event_shared);
                 if let Some(wakeup) = current_wakeup(&on_event_shared) {

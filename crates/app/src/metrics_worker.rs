@@ -1,19 +1,22 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use contracts::{MetricSnapshot, MetricsSelection, RefreshInterval};
 
 use crate::ports::{
-    Clock, CommandReceiver, MetricsSamplerFactory, MetricsSampling, MpscCommandReceiver,
-    RecvOutcome, TryRecvOutcome, UiNotifier,
+    BoundedCommandSender, BoundedSendError, Clock, CommandReceiver, MetricsSamplerFactory,
+    MetricsSampling, RecvOutcome, TryRecvOutcome, UiNotifier, bounded_command_channel,
 };
 use crate::slot::OverwriteSlot;
 
 /// Bounded control-channel capacity for the metrics worker thread.
 pub const METRICS_COMMAND_CHANNEL_BOUND: usize = 32;
+
+/// Delay between the immediate baseline sample and the first real differential
+/// sample during **Resume Warmup**.
+pub const RESUME_WARMUP_DELAY: Duration = Duration::from_millis(250);
 
 const METRICS_INIT_FAILED_TITLE: &str = "实时监控初始化失败";
 
@@ -22,6 +25,7 @@ const METRICS_INIT_FAILED_TITLE: &str = "实时监控初始化失败";
 pub enum MetricsCommand {
     SetInterval(RefreshInterval),
     UpdateSelection(MetricsSelection),
+    SetPowerPaused(bool),
     Stop,
 }
 
@@ -39,11 +43,18 @@ pub enum WorkerFlow {
     Stop,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkerPhase {
+    Running { next_sample_at: Instant },
+    Paused,
+    WarmingUp { deadline: Instant },
+}
+
 /// Pure scheduling state machine for the metrics worker thread.
 pub struct MetricsWorkerState {
     interval: RefreshInterval,
     last_sample_at: Option<Instant>,
-    next_sample_at: Option<Instant>,
+    phase: WorkerPhase,
 }
 
 impl MetricsWorkerState {
@@ -53,7 +64,9 @@ impl MetricsWorkerState {
         Self {
             interval,
             last_sample_at: None,
-            next_sample_at: Some(start_at),
+            phase: WorkerPhase::Running {
+                next_sample_at: start_at,
+            },
         }
     }
 
@@ -62,28 +75,59 @@ impl MetricsWorkerState {
     }
 
     pub fn next_wait(&self, now: Instant) -> WaitStrategy {
-        match self.next_sample_at {
-            Some(deadline) => WaitStrategy::Timeout(deadline.saturating_duration_since(now)),
-            None => WaitStrategy::Forever,
+        match self.phase {
+            WorkerPhase::Running { next_sample_at } => {
+                WaitStrategy::Timeout(next_sample_at.saturating_duration_since(now))
+            }
+            WorkerPhase::Paused => WaitStrategy::Forever,
+            WorkerPhase::WarmingUp { deadline } => {
+                WaitStrategy::Timeout(deadline.saturating_duration_since(now))
+            }
         }
     }
 
-    pub fn on_command<S>(&mut self, cmd: MetricsCommand, sampler: &mut S) -> WorkerFlow
+    pub fn on_command<S, U>(
+        &mut self,
+        cmd: MetricsCommand,
+        now: Instant,
+        sampler: &mut S,
+        slot: &OverwriteSlot<Option<MetricSnapshot>>,
+        ui: &U,
+    ) -> WorkerFlow
     where
         S: MetricsSampling,
+        U: UiNotifier,
     {
         match cmd {
             MetricsCommand::SetInterval(interval) => {
                 self.interval = interval;
-                if self.next_sample_at.is_some()
+                if matches!(self.phase, WorkerPhase::Running { .. })
                     && let Some(last) = self.last_sample_at
                 {
-                    self.next_sample_at = Some(last + interval.as_duration());
+                    self.phase = WorkerPhase::Running {
+                        next_sample_at: last + interval.as_duration(),
+                    };
                 }
                 WorkerFlow::Continue
             }
             MetricsCommand::UpdateSelection(selection) => {
                 sampler.update_selection(selection);
+                WorkerFlow::Continue
+            }
+            MetricsCommand::SetPowerPaused(true) => {
+                self.phase = WorkerPhase::Paused;
+                WorkerFlow::Continue
+            }
+            MetricsCommand::SetPowerPaused(false) => {
+                if self.phase == WorkerPhase::Paused {
+                    sampler.reset_baseline();
+                    let snapshot = sampler.sample(now);
+                    self.last_sample_at = Some(now);
+                    self.phase = WorkerPhase::WarmingUp {
+                        deadline: now + RESUME_WARMUP_DELAY,
+                    };
+                    slot.publish(Some(snapshot), || ui.notify_snapshot());
+                }
                 WorkerFlow::Continue
             }
             MetricsCommand::Stop => WorkerFlow::Stop,
@@ -100,9 +144,14 @@ impl MetricsWorkerState {
         S: MetricsSampling,
         U: UiNotifier,
     {
+        if self.phase == WorkerPhase::Paused {
+            return;
+        }
         let snapshot = sampler.sample(now);
         self.last_sample_at = Some(now);
-        self.next_sample_at = Some(now + self.interval.as_duration());
+        self.phase = WorkerPhase::Running {
+            next_sample_at: now + self.interval.as_duration(),
+        };
         slot.publish(Some(snapshot), || ui.notify_snapshot());
     }
 }
@@ -134,7 +183,7 @@ pub fn run_metrics_loop<R, S, U, C>(
         match state.next_wait(now) {
             WaitStrategy::Timeout(dur) if dur.is_zero() => match rx.try_recv() {
                 TryRecvOutcome::Message(cmd) => {
-                    if state.on_command(cmd, sampler) == WorkerFlow::Stop {
+                    if state.on_command(cmd, clock.now(), sampler, slot, ui) == WorkerFlow::Stop {
                         break;
                     }
                 }
@@ -145,7 +194,10 @@ pub fn run_metrics_loop<R, S, U, C>(
             },
             WaitStrategy::Timeout(dur) => match rx.recv_timeout(dur) {
                 RecvOutcome::Message(cmd) => {
-                    if state.on_command(cmd, sampler) == WorkerFlow::Stop {
+                    if stop_flag.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if state.on_command(cmd, clock.now(), sampler, slot, ui) == WorkerFlow::Stop {
                         break;
                     }
                 }
@@ -159,7 +211,10 @@ pub fn run_metrics_loop<R, S, U, C>(
             },
             WaitStrategy::Forever => match rx.recv() {
                 Some(cmd) => {
-                    if state.on_command(cmd, sampler) == WorkerFlow::Stop {
+                    if stop_flag.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if state.on_command(cmd, clock.now(), sampler, slot, ui) == WorkerFlow::Stop {
                         break;
                     }
                 }
@@ -171,7 +226,7 @@ pub fn run_metrics_loop<R, S, U, C>(
 
 /// Owns the spawned metrics worker thread and its bounded control channel.
 pub struct MetricsWorkerHandle {
-    tx: Option<mpsc::SyncSender<MetricsCommand>>,
+    tx: Option<BoundedCommandSender<MetricsCommand>>,
     stop_flag: Arc<AtomicBool>,
     join_handle: Option<JoinHandle<()>>,
 }
@@ -195,7 +250,7 @@ impl MetricsWorkerHandle {
         U: UiNotifier,
         C: Clock,
     {
-        let (tx, rx) = mpsc::sync_channel(METRICS_COMMAND_CHANNEL_BOUND);
+        let (tx, rx) = bounded_command_channel(METRICS_COMMAND_CHANNEL_BOUND);
         let stop_flag = Arc::new(AtomicBool::new(false));
         let worker_stop_flag = Arc::clone(&stop_flag);
 
@@ -203,7 +258,7 @@ impl MetricsWorkerHandle {
             .name("metrics-worker".to_owned())
             .spawn(move || match factory.create(selection) {
                 Ok(mut sampler) => {
-                    let receiver = MpscCommandReceiver(rx);
+                    let receiver = rx.with_clock(&clock);
                     run_metrics_loop(
                         &receiver,
                         &worker_stop_flag,
@@ -233,7 +288,7 @@ impl MetricsWorkerHandle {
 
     fn send_command(&self, cmd: MetricsCommand) {
         if let Some(tx) = self.tx.as_ref()
-            && let Err(mpsc::TrySendError::Full(dropped)) = tx.try_send(cmd)
+            && let Err(BoundedSendError::Full(dropped)) = tx.try_send(cmd)
         {
             log::warn!("metrics worker command channel full; dropping {dropped:?}");
         }
@@ -248,6 +303,11 @@ impl MetricsWorkerHandle {
     /// Updates the active GPU / NIC selection on the metrics worker thread.
     pub fn update_selection(&self, selection: MetricsSelection) {
         self.send_command(MetricsCommand::UpdateSelection(selection));
+    }
+
+    /// Pauses sampling (zero timer wakeups) or resumes via **Resume Warmup**.
+    pub fn set_power_paused(&self, paused: bool) {
+        self.send_command(MetricsCommand::SetPowerPaused(paused));
     }
 
     /// Signals the worker to stop and joins its thread. Idempotent.

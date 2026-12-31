@@ -1,7 +1,7 @@
+use std::collections::VecDeque;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use config::{ConfigError, LogHandle};
@@ -16,6 +16,26 @@ use metrics::{MetricsInitError, MetricsSampler};
 /// Monotonic clock seam for deterministic timing tests.
 pub trait Clock: Send + Sync + 'static {
     fn now(&self) -> Instant;
+
+    /// Waits on `cvar` until notified or `deadline` is reached according to
+    /// this clock. Production [`SystemClock`] delegates directly to
+    /// [`Condvar::wait_timeout`]; manual-clock tests override this so timed
+    /// worker waits advance only when the test clock advances.
+    fn wait_until<'a, T>(
+        &self,
+        cvar: &Arc<Condvar>,
+        guard: MutexGuard<'a, T>,
+        deadline: Instant,
+    ) -> MutexGuard<'a, T> {
+        let remaining = deadline.saturating_duration_since(self.now());
+        if remaining.is_zero() {
+            return guard;
+        }
+        let (next_guard, _) = cvar
+            .wait_timeout(guard, remaining)
+            .unwrap_or_else(|err| err.into_inner());
+        next_guard
+    }
 }
 
 /// Real monotonic clock backed by [`Instant::now`].
@@ -52,27 +72,160 @@ pub trait CommandReceiver<T>: Send {
     fn recv_timeout(&self, timeout: Duration) -> RecvOutcome<T>;
 }
 
-/// Production [`CommandReceiver`] wrapping [`mpsc::Receiver`].
-pub struct MpscCommandReceiver<T>(pub mpsc::Receiver<T>);
+/// Error returned by [`BoundedCommandSender::try_send`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum BoundedSendError<T> {
+    Full(T),
+    Disconnected(T),
+}
 
-impl<T: Send> CommandReceiver<T> for MpscCommandReceiver<T> {
+struct CommandQueue<T> {
+    items: VecDeque<T>,
+    capacity: usize,
+    disconnected: bool,
+}
+
+struct SharedCommandChannel<T> {
+    queue: Mutex<CommandQueue<T>>,
+    cvar: Arc<Condvar>,
+}
+
+/// Bounded non-blocking sender half of a clock-aware worker command channel.
+pub struct BoundedCommandSender<T> {
+    shared: Arc<SharedCommandChannel<T>>,
+}
+
+impl<T> BoundedCommandSender<T> {
+    pub fn try_send(&self, item: T) -> Result<(), BoundedSendError<T>> {
+        let mut guard = self
+            .shared
+            .queue
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if guard.disconnected {
+            return Err(BoundedSendError::Disconnected(item));
+        }
+        if guard.items.len() >= guard.capacity {
+            return Err(BoundedSendError::Full(item));
+        }
+        guard.items.push_back(item);
+        self.shared.cvar.notify_one();
+        Ok(())
+    }
+}
+
+impl<T> Drop for BoundedCommandSender<T> {
+    fn drop(&mut self) {
+        let mut guard = self
+            .shared
+            .queue
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        guard.disconnected = true;
+        self.shared.cvar.notify_all();
+    }
+}
+
+/// Receiving half of a bounded worker command channel, paired with a [`Clock`]
+/// via [`BoundedCommandReceiver::with_clock`].
+pub struct BoundedCommandReceiver<T> {
+    shared: Arc<SharedCommandChannel<T>>,
+}
+
+impl<T> BoundedCommandReceiver<T> {
+    pub fn with_clock<'a, C: Clock>(self, clock: &'a C) -> ClockCommandReceiver<'a, T, C> {
+        ClockCommandReceiver {
+            shared: self.shared,
+            clock,
+        }
+    }
+}
+
+/// Creates a bounded FIFO command channel whose timed waits delegate to a
+/// [`Clock`].
+pub fn bounded_command_channel<T>(
+    capacity: usize,
+) -> (BoundedCommandSender<T>, BoundedCommandReceiver<T>) {
+    let shared = Arc::new(SharedCommandChannel {
+        queue: Mutex::new(CommandQueue {
+            items: VecDeque::with_capacity(capacity),
+            capacity,
+            disconnected: false,
+        }),
+        cvar: Arc::new(Condvar::new()),
+    });
+    (
+        BoundedCommandSender {
+            shared: Arc::clone(&shared),
+        },
+        BoundedCommandReceiver { shared },
+    )
+}
+
+/// Production [`CommandReceiver`] whose timed waits use an injected [`Clock`].
+pub struct ClockCommandReceiver<'a, T, C: Clock> {
+    shared: Arc<SharedCommandChannel<T>>,
+    clock: &'a C,
+}
+
+impl<T: Send, C: Clock> CommandReceiver<T> for ClockCommandReceiver<'_, T, C> {
     fn try_recv(&self) -> TryRecvOutcome<T> {
-        match self.0.try_recv() {
-            Ok(msg) => TryRecvOutcome::Message(msg),
-            Err(TryRecvError::Empty) => TryRecvOutcome::Empty,
-            Err(TryRecvError::Disconnected) => TryRecvOutcome::Disconnected,
+        let mut guard = self
+            .shared
+            .queue
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if let Some(msg) = guard.items.pop_front() {
+            TryRecvOutcome::Message(msg)
+        } else if guard.disconnected {
+            TryRecvOutcome::Disconnected
+        } else {
+            TryRecvOutcome::Empty
         }
     }
 
     fn recv(&self) -> Option<T> {
-        self.0.recv().ok()
+        let mut guard = self
+            .shared
+            .queue
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        loop {
+            if let Some(msg) = guard.items.pop_front() {
+                return Some(msg);
+            }
+            if guard.disconnected {
+                return None;
+            }
+            guard = self
+                .shared
+                .cvar
+                .wait(guard)
+                .unwrap_or_else(|err| err.into_inner());
+        }
     }
 
     fn recv_timeout(&self, timeout: Duration) -> RecvOutcome<T> {
-        match self.0.recv_timeout(timeout) {
-            Ok(msg) => RecvOutcome::Message(msg),
-            Err(RecvTimeoutError::Timeout) => RecvOutcome::Timeout,
-            Err(RecvTimeoutError::Disconnected) => RecvOutcome::Disconnected,
+        let deadline = self.clock.now() + timeout;
+        let mut guard = self
+            .shared
+            .queue
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        loop {
+            if let Some(msg) = guard.items.pop_front() {
+                return RecvOutcome::Message(msg);
+            }
+            if guard.disconnected {
+                return RecvOutcome::Disconnected;
+            }
+            if deadline
+                .saturating_duration_since(self.clock.now())
+                .is_zero()
+            {
+                return RecvOutcome::Timeout;
+            }
+            guard = self.clock.wait_until(&self.shared.cvar, guard, deadline);
         }
     }
 }
