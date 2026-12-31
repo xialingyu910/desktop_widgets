@@ -142,7 +142,7 @@ pub(crate) mod win32 {
         ShowWindow, WM_CONTEXTMENU, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION,
         WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_LBUTTONUP, WM_MOUSEACTIVATE,
         WM_MOVING, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCRBUTTONDOWN, WM_NCRBUTTONUP, WM_PAINT,
-        WM_RBUTTONUP, WM_SYSCOMMAND, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE,
+        WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SYSCOMMAND, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE,
         WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP,
     };
     use windows::core::{PCWSTR, w};
@@ -172,6 +172,7 @@ pub(crate) mod win32 {
         ExitSizeMove { rect_px: PixelRect },
         DpiChanged { new_dpi: u32, suggested_rect_px: PixelRect },
         DisplayChange,
+        SettingChange,
         TrayLeftClick,
         TrayContextMenu { screen_x: i32, screen_y: i32 },
         TaskbarCreated,
@@ -643,6 +644,12 @@ pub(crate) mod win32 {
             WM_DISPLAYCHANGE => {
                 unsafe {
                     let _ = dispatch_trampoline(hwnd, Win32WindowEvent::DisplayChange);
+                }
+                LRESULT(0)
+            }
+            WM_SETTINGCHANGE => {
+                unsafe {
+                    let _ = dispatch_trampoline(hwnd, Win32WindowEvent::SettingChange);
                 }
                 LRESULT(0)
             }

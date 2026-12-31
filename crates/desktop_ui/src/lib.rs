@@ -44,15 +44,15 @@ pub mod test_support {
         CompactWindowHitTest, HostBackend, HostController, WakeupAction, WakeupMessage,
         WakeupPoster, WindowInfo, dispatch_display_change, dispatch_dpi_changed,
         dispatch_end_session, dispatch_enter_size_move, dispatch_exit_size_move,
-        dispatch_menu_command, dispatch_moving, dispatch_taskbar_created, dispatch_tray_left_click,
-        dispatch_tray_retry_tick, dispatch_wakeup, run_host_with_backend,
+        dispatch_menu_command, dispatch_moving, dispatch_setting_change, dispatch_taskbar_created,
+        dispatch_tray_left_click, dispatch_tray_retry_tick, dispatch_wakeup, run_host_with_backend,
     };
     pub use crate::icon::{
         EMBEDDED_ICON_SIZES, build_icon_dib_resource, select_embedded_icon_size,
     };
     pub use crate::menu_model::{
-        MenuCommand, MenuEntry, MenuLocalAction, MenuOutcome, MenuState, apply_menu_command,
-        build_menu,
+        MenuCommand, MenuEntry, MenuLocalAction, MenuOutcome, MenuState, MetricCategory,
+        apply_menu_command, build_menu,
     };
     pub use crate::placement::{
         MonitorDescriptor, ResolvedPlacement, SNAP_THRESHOLD_DIP, SnapResult, anchor_from_rect,

@@ -379,7 +379,7 @@ pub(crate) mod win32 {
                     let mut flags = MF_STRING;
                     flags |= if *checked { MF_CHECKED } else { MF_UNCHECKED };
                     flags |= if *enabled { MF_ENABLED } else { MF_GRAYED };
-                    let wide = to_wide_nul(label);
+                    let wide = to_wide_nul(&escape_menu_label(label));
                     // SAFETY: `wide` is NUL-terminated and outlives `AppendMenuW`.
                     let _ = unsafe {
                         AppendMenuW(owned.0, flags, cmd_id, PCWSTR::from_raw(wide.as_ptr()))
@@ -387,7 +387,7 @@ pub(crate) mod win32 {
                 }
                 MenuEntry::Submenu { label, children } => {
                     if let Some(child) = build_hmenu(children, commands) {
-                        let wide = to_wide_nul(label);
+                        let wide = to_wide_nul(&escape_menu_label(label));
                         let child_raw = child.0;
                         // SAFETY: `child_raw` is a valid `HMENU`; if `AppendMenuW` succeeds,
                         // ownership transfers to `owned.0`.
@@ -408,6 +408,14 @@ pub(crate) mod win32 {
         }
 
         Some(owned)
+    }
+
+    fn escape_menu_label(label: &str) -> String {
+        if label.contains('&') {
+            label.replace('&', "&&")
+        } else {
+            label.to_owned()
+        }
     }
 
     fn to_wide_nul(s: &str) -> Vec<u16> {

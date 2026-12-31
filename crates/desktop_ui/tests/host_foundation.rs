@@ -6,15 +6,17 @@ use std::thread;
 use std::time::Duration;
 
 use contracts::{
-    AppConfig, AutostartStatus, CpuMetrics, InventoryState, MetricSnapshot, MetricValue,
-    OpacityPreset, ThemeMode, UiEvent,
+    AppConfig, AutostartStatus, CpuMetrics, DisplayAnchor, EdgeAnchor, GpuDescriptor,
+    InventoryState, MetricSnapshot, MetricValue, NicDescriptor, OpacityPreset, RefreshInterval,
+    ThemeMode, UiEvent,
 };
 use desktop_ui::test_support::{
     COMPACT_CARD_DEFAULT_HEIGHT_DIP, COMPACT_CARD_WIDTH_DIP, CompactScene, EMBEDDED_ICON_SIZES,
-    FALLBACK_INSET_DIP, HostBackend, HostController, MenuCommand, PixelRect, RendererBackendKind,
-    ResolvedTheme, TRAY_RETRY_COUNT, TRAY_RETRY_INTERVAL_MS, ThemePalette, TrayNotice, TrayState,
-    TrayTransition, WakeupMessage, WakeupPoster, WindowInfo, WorkAreaRect, build_icon_dib_resource,
-    build_menu, dip_to_px, dispatch_end_session, dispatch_menu_command, dispatch_taskbar_created,
+    FALLBACK_INSET_DIP, HostBackend, HostController, MenuCommand, MenuEntry, MetricCategory,
+    MonitorDescriptor, PixelRect, RendererBackendKind, ResolvedTheme, TRAY_RETRY_COUNT,
+    TRAY_RETRY_INTERVAL_MS, ThemePalette, TrayNotice, TrayState, TrayTransition, WakeupMessage,
+    WakeupPoster, WindowInfo, WorkAreaRect, build_icon_dib_resource, build_menu, dip_to_px,
+    dispatch_end_session, dispatch_menu_command, dispatch_setting_change, dispatch_taskbar_created,
     dispatch_tray_left_click, dispatch_tray_retry_tick, dispatch_wakeup, encode_utf16_fixed,
     fallback_placement_rect, init_tray_with_retries, resolve_theme, run_host_with_backend,
     select_d3d_device_with_fallback, select_embedded_icon_size,
@@ -238,6 +240,7 @@ impl WakeupPoster for ChannelPoster {
 struct FakeBackendLog {
     steps: Arc<Mutex<Vec<&'static str>>>,
     rendered_scenes: Arc<Mutex<Vec<CompactScene>>>,
+    applied_placements: Arc<Mutex<Vec<(PixelRect, u32)>>>,
     posted_messages: Arc<Mutex<Vec<WakeupMessage>>>,
     tray_cleanups: Arc<AtomicUsize>,
     shown_balloons: Arc<Mutex<Vec<TrayNotice>>>,
@@ -248,6 +251,8 @@ struct FakeBackendLog {
 enum FakeEvent {
     TrayLeftClick,
     MenuCommand(MenuCommand),
+    InspectMenu(mpsc::Sender<Vec<MenuEntry>>),
+    SettingChange,
     TaskbarCreated,
     TrayRetryTick,
     EndSession { ending: bool },
@@ -258,7 +263,8 @@ struct FakeBackend {
     fail_renderer_init: Option<String>,
     fail_tray_init: Option<String>,
     tray_add_outcomes: std::collections::VecDeque<bool>,
-    system_is_light: bool,
+    monitors: Vec<MonitorDescriptor>,
+    system_is_light: Arc<AtomicBool>,
     log: FakeBackendLog,
     rx: mpsc::Receiver<WakeupMessage>,
     event_rx: mpsc::Receiver<FakeEvent>,
@@ -282,7 +288,8 @@ impl FakeBackend {
                 fail_renderer_init: None,
                 fail_tray_init: None,
                 tray_add_outcomes: std::collections::VecDeque::new(),
-                system_is_light: false,
+                monitors: Vec::new(),
+                system_is_light: Arc::new(AtomicBool::new(false)),
                 log: log.clone(),
                 rx,
                 event_rx,
@@ -295,6 +302,10 @@ impl FakeBackend {
 
     fn event_sender(&self) -> mpsc::Sender<FakeEvent> {
         self.event_tx.clone()
+    }
+
+    fn system_light_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.system_is_light)
     }
 }
 
@@ -356,6 +367,19 @@ impl HostBackend for FakeBackend {
         self.log.steps.lock().unwrap().push("stop_tray_retry_timer");
     }
 
+    fn enumerate_monitors(&mut self) -> Vec<MonitorDescriptor> {
+        self.monitors.clone()
+    }
+
+    fn apply_window_placement(&mut self, rect: PixelRect, dpi: u32) -> Result<(), UiError> {
+        self.log
+            .applied_placements
+            .lock()
+            .unwrap()
+            .push((rect, dpi));
+        Ok(())
+    }
+
     fn render_frame(&mut self, scene: &CompactScene) -> Result<(), UiError> {
         self.log.steps.lock().unwrap().push("render_frame");
         self.log.rendered_scenes.lock().unwrap().push(scene.clone());
@@ -375,7 +399,7 @@ impl HostBackend for FakeBackend {
     }
 
     fn system_is_light_theme(&self) -> bool {
-        self.system_is_light
+        self.system_is_light.load(Ordering::SeqCst)
     }
 
     fn wakeup_poster(&self) -> Arc<dyn WakeupPoster> {
@@ -404,6 +428,11 @@ impl HostBackend for FakeBackend {
                 let should_exit = match ev {
                     FakeEvent::TrayLeftClick => dispatch_tray_left_click(self, controller),
                     FakeEvent::MenuCommand(cmd) => dispatch_menu_command(self, controller, cmd),
+                    FakeEvent::InspectMenu(reply) => {
+                        let _ = reply.send(build_menu(&controller.menu_state()));
+                        false
+                    }
+                    FakeEvent::SettingChange => dispatch_setting_change(self, controller),
                     FakeEvent::TaskbarCreated => {
                         dispatch_taskbar_created(self, controller);
                         false
@@ -1366,6 +1395,522 @@ fn menu_state_from_build_menu_reflects_disabled_by_system_and_visibility() {
         config: AppConfig::default(),
         autostart: AutostartStatus::DisabledBySystem,
         compact_visible: false,
+        available_gpus: &[],
+        available_nics: &[],
     });
     assert!(!menu.is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Slice 7 (#44): Display Settings Menu Host Integration & WM_SETTINGCHANGE
+// ---------------------------------------------------------------------------
+
+#[test]
+fn menu_toggle_metric_updates_layout_height_preserves_anchor_redraws_and_emits_config_changed() {
+    let (mut backend, log) = FakeBackend::new();
+    backend.monitors = vec![MonitorDescriptor {
+        device_path: r"\\?\DISPLAY#PRIMARY#1".into(),
+        is_primary: true,
+        work_area_px: PixelRect::from_ltrb(0, 0, 1920, 1040),
+        dpi: 96,
+    }];
+    let events_tx = backend.event_sender();
+    let snap_slot = CountingSlot::new(None);
+    let inv_slot = CountingSlot::new(InventoryState::Loading);
+    let emitted = Arc::new(Mutex::new(Vec::<UiEvent>::new()));
+    let emitted_cb = Arc::clone(&emitted);
+
+    let initial_config = AppConfig {
+        display_anchor: Some(DisplayAnchor {
+            monitor_device_path: r"\\?\DISPLAY#PRIMARY#1".into(),
+            is_primary: true,
+            offset_x_dip: 20.0,
+            offset_y_dip: 24.0,
+            anchor: EdgeAnchor::BottomRight,
+        }),
+        ..AppConfig::default()
+    };
+
+    let mut worker: Option<thread::JoinHandle<()>> = None;
+    let res = run_host_with_backend(
+        backend,
+        initial_config,
+        AutostartStatus::Disabled,
+        snap_slot,
+        inv_slot,
+        |handle| {
+            let h = handle.clone();
+            worker = Some(thread::spawn(move || {
+                // Hide Disk (2 IO pills -> 1 full-width pill, height changes).
+                events_tx
+                    .send(FakeEvent::MenuCommand(MenuCommand::ToggleMetric(
+                        MetricCategory::Disk,
+                    )))
+                    .unwrap();
+                thread::sleep(Duration::from_millis(15));
+
+                // Hide Network (1 IO pill -> 0 IO pills, height shrinks again).
+                events_tx
+                    .send(FakeEvent::MenuCommand(MenuCommand::ToggleMetric(
+                        MetricCategory::Network,
+                    )))
+                    .unwrap();
+                thread::sleep(Duration::from_millis(15));
+
+                // Hide CPU and Memory leaving ONLY GPU visible.
+                events_tx
+                    .send(FakeEvent::MenuCommand(MenuCommand::ToggleMetric(
+                        MetricCategory::Cpu,
+                    )))
+                    .unwrap();
+                thread::sleep(Duration::from_millis(15));
+                events_tx
+                    .send(FakeEvent::MenuCommand(MenuCommand::ToggleMetric(
+                        MetricCategory::Memory,
+                    )))
+                    .unwrap();
+                thread::sleep(Duration::from_millis(15));
+
+                // Defensively attempt to hide the last visible category (GPU) -> no-op!
+                events_tx
+                    .send(FakeEvent::MenuCommand(MenuCommand::ToggleMetric(
+                        MetricCategory::Gpu,
+                    )))
+                    .unwrap();
+                thread::sleep(Duration::from_millis(20));
+
+                h.request_exit();
+            }));
+        },
+        move |ev| {
+            emitted_cb.lock().unwrap().push(ev);
+        },
+    );
+
+    if let Some(w) = worker {
+        w.join().unwrap();
+    }
+    assert!(res.is_ok());
+
+    // Initial frame + 4 effective metric toggles = 5 rendered scenes (last-category attempt produced 0).
+    let scenes = log.rendered_scenes.lock().unwrap();
+    assert_eq!(scenes.len(), 5);
+    assert_eq!(scenes[0].layout.io_pills.len(), 2);
+    assert_eq!(scenes[1].layout.io_pills.len(), 1);
+    assert_eq!(scenes[2].layout.io_pills.len(), 0);
+    assert!(
+        scenes[1].height_dip < scenes[0].height_dip,
+        "2-col IO pills to 1 full-width pill must shrink height"
+    );
+    assert!(
+        scenes[2].height_dip < scenes[1].height_dip,
+        "removing IO section must shrink height"
+    );
+    assert_eq!(scenes[4].layout.rings.len(), 1);
+
+    // Every applied placement must keep the BottomRight anchor pinned at (1920 - 20, 1040 - 24).
+    let placements = log.applied_placements.lock().unwrap();
+    assert!(placements.len() >= 3);
+    for (rect, dpi) in placements.iter() {
+        assert_eq!(*dpi, 96);
+        assert_eq!(rect.right(), 1900, "BottomRight right edge must stay pinned");
+        assert_eq!(rect.bottom(), 1016, "BottomRight bottom edge must stay pinned");
+    }
+
+    // Exactly 4 ConfigChanged events (1 per effective toggle, 0 for rejected last category).
+    let events = emitted.lock().unwrap();
+    assert_eq!(events.len(), 4);
+    match &events[3] {
+        UiEvent::ConfigChanged(cfg) => {
+            assert!(!cfg.visible_metrics.cpu);
+            assert!(!cfg.visible_metrics.memory);
+            assert!(cfg.visible_metrics.gpu);
+            assert!(!cfg.visible_metrics.disk);
+            assert!(!cfg.visible_metrics.network);
+        }
+        other => panic!("expected ConfigChanged, got {other:?}"),
+    }
+}
+
+#[test]
+fn host_menu_gpu_nic_refresh_and_opacity_reflect_snapshot_and_emit_one_event_per_change() {
+    let (backend, log) = FakeBackend::new();
+    let events_tx = backend.event_sender();
+    let snap_slot = CountingSlot::new(None);
+    let inv_slot = CountingSlot::new(InventoryState::Loading);
+    let emitted = Arc::new(Mutex::new(Vec::<UiEvent>::new()));
+    let emitted_cb = Arc::clone(&emitted);
+
+    let snap_bg = Arc::clone(&snap_slot);
+    let menu_before = Arc::new(Mutex::new(Vec::<MenuEntry>::new()));
+    let menu_after = Arc::new(Mutex::new(Vec::<MenuEntry>::new()));
+    let menu_before_bg = Arc::clone(&menu_before);
+    let menu_after_bg = Arc::clone(&menu_after);
+
+    let mut worker: Option<thread::JoinHandle<()>> = None;
+    let res = run_host_with_backend(
+        backend,
+        AppConfig::default(),
+        AutostartStatus::Disabled,
+        Arc::clone(&snap_slot) as Arc<dyn StateReadSlot<Option<MetricSnapshot>>>,
+        inv_slot,
+        |handle| {
+            let h = handle.clone();
+            worker = Some(thread::spawn(move || {
+                // 1. Inspect menu before first snapshot arrives.
+                let (tx1, rx1) = mpsc::channel();
+                events_tx.send(FakeEvent::InspectMenu(tx1)).unwrap();
+                *menu_before_bg.lock().unwrap() = rx1.recv().unwrap();
+
+                // 2. Publish snapshot with 2 GPUs & 2 NICs.
+                let mut snap = sample_snapshot();
+                snap.available_gpus = vec![
+                    GpuDescriptor {
+                        id: "gpu-0".into(),
+                        name: "NVIDIA RTX 4080".into(),
+                        is_discrete: true,
+                    },
+                    GpuDescriptor {
+                        id: "gpu-1".into(),
+                        name: "AMD Radeon Graphics".into(),
+                        is_discrete: false,
+                    },
+                ];
+                snap.available_nics = vec![
+                    NicDescriptor {
+                        id: "nic-0".into(),
+                        name: "Intel I225-V".into(),
+                        is_active: true,
+                    },
+                    NicDescriptor {
+                        id: "nic-1".into(),
+                        name: "Wi-Fi 6E".into(),
+                        is_active: true,
+                    },
+                ];
+                snap_bg.set(Some(snap));
+                h.notify_snapshot();
+                thread::sleep(Duration::from_millis(20));
+
+                // Inspect menu after snapshot arrives -> should list discovered devices.
+                let (tx2, rx2) = mpsc::channel();
+                events_tx.send(FakeEvent::InspectMenu(tx2)).unwrap();
+                *menu_after_bg.lock().unwrap() = rx2.recv().unwrap();
+
+                // 3. Apply display settings with duplicate no-op clicks interspersed.
+                let cmds = [
+                    MenuCommand::SelectGpu(Some("gpu-0".into())), // #1
+                    MenuCommand::SelectGpu(Some("gpu-0".into())), // no-op
+                    MenuCommand::SelectGpu(None),                 // #2
+                    MenuCommand::SelectNic(Some("nic-1".into())), // #3
+                    MenuCommand::SelectNic(Some("nic-1".into())), // no-op
+                    MenuCommand::SelectNic(None),                 // #4
+                    MenuCommand::SetRefreshInterval(RefreshInterval::FiveSec), // #5
+                    MenuCommand::SetRefreshInterval(RefreshInterval::FiveSec), // no-op
+                    MenuCommand::SetOpacity(OpacityPreset::Alpha30), // #6 (+ redraw)
+                    MenuCommand::SetOpacity(OpacityPreset::Alpha30), // no-op
+                ];
+                for cmd in cmds {
+                    events_tx.send(FakeEvent::MenuCommand(cmd)).unwrap();
+                    thread::sleep(Duration::from_millis(10));
+                }
+
+                thread::sleep(Duration::from_millis(20));
+                h.request_exit();
+            }));
+        },
+        move |ev| {
+            emitted_cb.lock().unwrap().push(ev);
+        },
+    );
+
+    if let Some(w) = worker {
+        w.join().unwrap();
+    }
+    assert!(res.is_ok());
+
+    let find_sub = |entries: &[MenuEntry], name: &str| -> usize {
+        entries
+            .iter()
+            .find_map(|e| match e {
+                MenuEntry::Submenu { label, children } if label == name => Some(children.len()),
+                _ => None,
+            })
+            .expect("submenu missing")
+    };
+    assert_eq!(find_sub(&menu_before.lock().unwrap(), "GPU"), 1);
+    assert_eq!(find_sub(&menu_before.lock().unwrap(), "网卡"), 1);
+    assert_eq!(find_sub(&menu_after.lock().unwrap(), "GPU"), 3);
+    assert_eq!(find_sub(&menu_after.lock().unwrap(), "网卡"), 3);
+
+    let events = emitted.lock().unwrap();
+    assert_eq!(events.len(), 6, "expected exactly 6 ConfigChanged events");
+    match &events[0] {
+        UiEvent::ConfigChanged(cfg) => assert_eq!(cfg.selection.gpu_id.as_deref(), Some("gpu-0")),
+        other => panic!("unexpected event {other:?}"),
+    }
+    match &events[1] {
+        UiEvent::ConfigChanged(cfg) => assert_eq!(cfg.selection.gpu_id, None),
+        other => panic!("unexpected event {other:?}"),
+    }
+    match &events[2] {
+        UiEvent::ConfigChanged(cfg) => assert_eq!(cfg.selection.nic_id.as_deref(), Some("nic-1")),
+        other => panic!("unexpected event {other:?}"),
+    }
+    match &events[3] {
+        UiEvent::ConfigChanged(cfg) => assert_eq!(cfg.selection.nic_id, None),
+        other => panic!("unexpected event {other:?}"),
+    }
+    match &events[4] {
+        UiEvent::ConfigChanged(cfg) => assert_eq!(cfg.refresh_interval, RefreshInterval::FiveSec),
+        other => panic!("unexpected event {other:?}"),
+    }
+    match &events[5] {
+        UiEvent::ConfigChanged(cfg) => {
+            assert_eq!(cfg.refresh_interval, RefreshInterval::FiveSec);
+            assert_eq!(cfg.opacity, OpacityPreset::Alpha30);
+            assert_eq!(cfg.selection.gpu_id, None);
+            assert_eq!(cfg.selection.nic_id, None);
+        }
+        other => panic!("unexpected event {other:?}"),
+    }
+
+    let scenes = log.rendered_scenes.lock().unwrap();
+    assert_eq!(scenes.last().unwrap().opacity, OpacityPreset::Alpha30);
+}
+
+#[test]
+fn setting_change_live_switches_system_theme_and_keeps_dark_light_fixed() {
+    let (backend, log) = FakeBackend::new();
+    let events_tx = backend.event_sender();
+    let sys_light = backend.system_light_flag();
+    let snap_slot = CountingSlot::new(None);
+    let inv_slot = CountingSlot::new(InventoryState::Loading);
+    let emitted = Arc::new(Mutex::new(Vec::<UiEvent>::new()));
+    let emitted_cb = Arc::clone(&emitted);
+
+    let mut worker: Option<thread::JoinHandle<()>> = None;
+    let res = run_host_with_backend(
+        backend,
+        AppConfig {
+            theme: ThemeMode::System,
+            ..AppConfig::default()
+        },
+        AutostartStatus::Disabled,
+        snap_slot,
+        inv_slot,
+        |handle| {
+            let h = handle.clone();
+            worker = Some(thread::spawn(move || {
+                // 1. Spurious WM_SETTINGCHANGE with unchanged OS theme (false) -> 0 redraws.
+                events_tx.send(FakeEvent::SettingChange).unwrap();
+                thread::sleep(Duration::from_millis(15));
+
+                // 2. OS switches to Light -> immediate redraw to Light (frame #2).
+                sys_light.store(true, Ordering::SeqCst);
+                events_tx.send(FakeEvent::SettingChange).unwrap();
+                thread::sleep(Duration::from_millis(15));
+
+                // 3. Switch user preference to fixed Dark -> redraw Dark (frame #3) + ConfigChanged.
+                events_tx
+                    .send(FakeEvent::MenuCommand(MenuCommand::SetTheme(
+                        ThemeMode::Dark,
+                    )))
+                    .unwrap();
+                thread::sleep(Duration::from_millis(15));
+
+                // 4. OS flips Dark then Light while user chose Dark -> 0 redraws!
+                sys_light.store(false, Ordering::SeqCst);
+                events_tx.send(FakeEvent::SettingChange).unwrap();
+                thread::sleep(Duration::from_millis(15));
+                sys_light.store(true, Ordering::SeqCst);
+                events_tx.send(FakeEvent::SettingChange).unwrap();
+                thread::sleep(Duration::from_millis(15));
+
+                // 5. Switch user preference to fixed Light -> redraw Light (frame #4) + ConfigChanged.
+                events_tx
+                    .send(FakeEvent::MenuCommand(MenuCommand::SetTheme(
+                        ThemeMode::Light,
+                    )))
+                    .unwrap();
+                thread::sleep(Duration::from_millis(15));
+
+                // 6. OS flips to Dark while user chose Light -> 0 redraws, but controller tracks OS=Dark!
+                sys_light.store(false, Ordering::SeqCst);
+                events_tx.send(FakeEvent::SettingChange).unwrap();
+                thread::sleep(Duration::from_millis(15));
+
+                // 7. Switch back to System -> immediately resolves to Dark (frame #5) + ConfigChanged.
+                events_tx
+                    .send(FakeEvent::MenuCommand(MenuCommand::SetTheme(
+                        ThemeMode::System,
+                    )))
+                    .unwrap();
+                thread::sleep(Duration::from_millis(15));
+
+                // 8. Hide Compact View, flip OS to Light + WM_SETTINGCHANGE -> 0 redraws while hidden!
+                events_tx.send(FakeEvent::TrayLeftClick).unwrap();
+                thread::sleep(Duration::from_millis(15));
+                sys_light.store(true, Ordering::SeqCst);
+                events_tx.send(FakeEvent::SettingChange).unwrap();
+                thread::sleep(Duration::from_millis(15));
+
+                // 9. Re-show Compact View -> flushes dirty scene with Light theme (frame #6).
+                events_tx.send(FakeEvent::TrayLeftClick).unwrap();
+                thread::sleep(Duration::from_millis(20));
+
+                h.request_exit();
+            }));
+        },
+        move |ev| {
+            emitted_cb.lock().unwrap().push(ev);
+        },
+    );
+
+    if let Some(w) = worker {
+        w.join().unwrap();
+    }
+    assert!(res.is_ok());
+
+    let themes: Vec<ResolvedTheme> = log
+        .rendered_scenes
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|s| s.theme)
+        .collect();
+    assert_eq!(
+        themes,
+        vec![
+            ResolvedTheme::Dark,  // #1 initial (System + OS Dark)
+            ResolvedTheme::Light, // #2 WM_SETTINGCHANGE -> OS Light
+            ResolvedTheme::Dark,  // #3 menu Dark
+            ResolvedTheme::Light, // #4 menu Light
+            ResolvedTheme::Dark,  // #5 menu System (tracks OS Dark observed in step 6)
+            ResolvedTheme::Light, // #6 re-show after hidden OS Light change
+        ]
+    );
+
+    // Only the 3 menu theme switches emit ConfigChanged; WM_SETTINGCHANGE emits 0 ConfigChanged!
+    let events = emitted.lock().unwrap();
+    assert_eq!(events.len(), 3);
+    assert!(matches!(
+        &events[0],
+        UiEvent::ConfigChanged(cfg) if cfg.theme == ThemeMode::Dark
+    ));
+    assert!(matches!(
+        &events[1],
+        UiEvent::ConfigChanged(cfg) if cfg.theme == ThemeMode::Light
+    ));
+    assert!(matches!(
+        &events[2],
+        UiEvent::ConfigChanged(cfg) if cfg.theme == ThemeMode::System
+    ));
+}
+
+#[test]
+fn all_foreground_tokens_stay_opaque_and_alpha30_preserves_contrast_in_both_themes() {
+    fn relative_luminance(r: f32, g: f32, b: f32) -> f32 {
+        fn lin(c: f32) -> f32 {
+            if c <= 0.03928 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+    }
+
+    fn contrast_ratio(l1: f32, l2: f32) -> f32 {
+        let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    let presets = [
+        (OpacityPreset::Opaque100, 1.00),
+        (OpacityPreset::Alpha85, 0.85),
+        (OpacityPreset::Alpha70, 0.70),
+        (OpacityPreset::Alpha50, 0.50),
+        (OpacityPreset::Alpha30, 0.30),
+    ];
+
+    for theme in [ResolvedTheme::Dark, ResolvedTheme::Light] {
+        let base = ThemePalette::for_theme(theme);
+        for (preset, expected_bg_alpha) in presets {
+            let p = ThemePalette::for_theme_and_opacity(theme, preset);
+
+            // Card background carries the exact configured opacity preset.
+            let bg = p.card_background(preset);
+            assert!((bg.a - expected_bg_alpha).abs() < 1e-6);
+            assert!((bg.r - base.card_rgb.r).abs() < 1e-6);
+            assert!((bg.g - base.card_rgb.g).abs() < 1e-6);
+            assert!((bg.b - base.card_rgb.b).abs() < 1e-6);
+
+            // Every text, ring, pill dot, and warning badge foreground token remains 100% opaque.
+            for (name, token) in [
+                ("text_primary", p.text_primary),
+                ("text_secondary", p.text_secondary),
+                ("text_muted", p.text_muted),
+                ("accent_cpu", p.accent_cpu),
+                ("accent_memory", p.accent_memory),
+                ("accent_gpu", p.accent_gpu),
+                ("accent_disk", p.accent_disk),
+                ("accent_network", p.accent_network),
+                ("accent_primary", p.accent_primary),
+                ("warn_amber", p.warn_amber),
+            ] {
+                assert!(
+                    (token.a - 1.0).abs() < f32::EPSILON,
+                    "{theme:?}/{preset:?} {name} must remain 100% opaque, got {}",
+                    token.a
+                );
+            }
+
+            // Structural borders/dividers/ring tracks never fade below the base palette.
+            assert!(p.card_border.a >= base.card_border.a);
+            assert!(p.card_divider.a >= base.card_divider.a);
+            assert!(p.ring_track.a >= base.ring_track.a);
+            assert!(p.warn_amber_border.a >= base.warn_amber_border.a);
+        }
+
+        // At 30% opacity over a mid-gray (0.5, 0.5, 0.5) wallpaper, primary text retains >= 4.5:1
+        // contrast, secondary text >= 4.0:1, muted text >= 3.0:1, and border/track are strengthened.
+        let p30 = ThemePalette::for_theme_and_opacity(theme, OpacityPreset::Alpha30);
+        let bg30 = p30.card_background(OpacityPreset::Alpha30);
+        let comp_r = bg30.r * bg30.a + 0.5 * (1.0 - bg30.a);
+        let comp_g = bg30.g * bg30.a + 0.5 * (1.0 - bg30.a);
+        let comp_b = bg30.b * bg30.a + 0.5 * (1.0 - bg30.a);
+        let bg_lum = relative_luminance(comp_r, comp_g, comp_b);
+
+        let primary_cr = contrast_ratio(
+            relative_luminance(p30.text_primary.r, p30.text_primary.g, p30.text_primary.b),
+            bg_lum,
+        );
+        let secondary_cr = contrast_ratio(
+            relative_luminance(
+                p30.text_secondary.r,
+                p30.text_secondary.g,
+                p30.text_secondary.b,
+            ),
+            bg_lum,
+        );
+        let muted_cr = contrast_ratio(
+            relative_luminance(p30.text_muted.r, p30.text_muted.g, p30.text_muted.b),
+            bg_lum,
+        );
+        assert!(
+            primary_cr >= 4.5,
+            "{theme:?} Alpha30 text_primary contrast {primary_cr:.2} < 4.5"
+        );
+        assert!(
+            secondary_cr >= 4.0,
+            "{theme:?} Alpha30 text_secondary contrast {secondary_cr:.2} < 4.0"
+        );
+        assert!(
+            muted_cr >= 3.0,
+            "{theme:?} Alpha30 text_muted contrast {muted_cr:.2} < 3.0"
+        );
+        assert!(p30.card_border.a > base.card_border.a);
+        assert!(p30.ring_track.a > base.ring_track.a);
+    }
 }

@@ -21,8 +21,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, GWL_EXSTYLE, GWL_STYLE, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
     HTCAPTION, HTCLIENT, IsWindow, IsWindowVisible, PostMessageW, RegisterWindowMessageW,
     SC_KEYMENU, SC_MOUSEMENU, SendMessageW, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_LBUTTONUP,
-    WM_NCHITTEST, WM_SYSCOMMAND, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
-    WS_MINIMIZEBOX, WS_POPUP,
+    WM_NCHITTEST, WM_SETTINGCHANGE, WM_SYSCOMMAND, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_MINIMIZEBOX, WS_POPUP,
 };
 use windows::core::w;
 
@@ -515,9 +515,10 @@ fn smoke_nchittest_lock_syscommand_suppression_and_display_change() {
                     assert_eq!(mouse_menu, 0);
                     assert_eq!(key_menu, 0);
 
-                    // WM_DISPLAYCHANGE on host window re-resolves placement cleanly.
+                    // WM_DISPLAYCHANGE and WM_SETTINGCHANGE on host window execute cleanly.
                     unsafe {
                         let _ = PostMessageW(host_hwnd, WM_DISPLAYCHANGE, WPARAM(32), LPARAM(0));
+                        let _ = PostMessageW(host_hwnd, WM_SETTINGCHANGE, WPARAM(0), LPARAM(0));
                     }
                     thread::sleep(Duration::from_millis(40));
                     h.request_exit();

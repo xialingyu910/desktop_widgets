@@ -119,6 +119,59 @@ impl ThemePalette {
         }
     }
 
+    /// Returns the effective palette for a resolved theme and background opacity preset.
+    ///
+    /// Background opacity applies strictly to [`Self::card_background`]; all text, ring, dot,
+    /// and warning foreground tokens remain 100% opaque (`a == 1.0`). At low background opacity
+    /// (`50%` / `30%`), secondary/muted text contrast and structural borders/tracks are boosted
+    /// so every metric and badge remains clearly readable over busy wallpapers.
+    pub const fn for_theme_and_opacity(theme: ResolvedTheme, opacity: OpacityPreset) -> Self {
+        let base = Self::for_theme(theme);
+        match (theme, opacity) {
+            (_, OpacityPreset::Opaque100 | OpacityPreset::Alpha85 | OpacityPreset::Alpha70) => base,
+            (ResolvedTheme::Dark, OpacityPreset::Alpha50) => Self {
+                card_border: Rgba::from_rgba_u8(255, 255, 255, 0.18),
+                card_divider: Rgba::from_rgba_u8(255, 255, 255, 0.14),
+                subtle_surface: Rgba::from_rgba_u8(255, 255, 255, 0.09),
+                ring_track: Rgba::from_rgba_u8(255, 255, 255, 0.16),
+                text_secondary: Rgba::from_rgb_u8(0xB8, 0xC2, 0xD0),
+                text_muted: Rgba::from_rgb_u8(0x94, 0xA0, 0xB2),
+                warn_amber_border: Rgba::from_rgba_u8(0xF5, 0x9E, 0x0B, 0.50),
+                ..base
+            },
+            (ResolvedTheme::Dark, OpacityPreset::Alpha30) => Self {
+                card_border: Rgba::from_rgba_u8(255, 255, 255, 0.26),
+                card_divider: Rgba::from_rgba_u8(255, 255, 255, 0.20),
+                subtle_surface: Rgba::from_rgba_u8(255, 255, 255, 0.12),
+                ring_track: Rgba::from_rgba_u8(255, 255, 255, 0.24),
+                text_secondary: Rgba::from_rgb_u8(0xCB, 0xD5, 0xE1),
+                text_muted: Rgba::from_rgb_u8(0xB0, 0xBA, 0xC9),
+                warn_amber_border: Rgba::from_rgba_u8(0xF5, 0x9E, 0x0B, 0.65),
+                ..base
+            },
+            (ResolvedTheme::Light, OpacityPreset::Alpha50) => Self {
+                card_border: Rgba::from_rgba_u8(15, 23, 42, 0.18),
+                card_divider: Rgba::from_rgba_u8(15, 23, 42, 0.14),
+                subtle_surface: Rgba::from_rgba_u8(15, 23, 42, 0.08),
+                ring_track: Rgba::from_rgba_u8(15, 23, 42, 0.16),
+                text_secondary: Rgba::from_rgb_u8(0x3B, 0x49, 0x5E),
+                text_muted: Rgba::from_rgb_u8(0x4B, 0x5A, 0x70),
+                warn_amber_border: Rgba::from_rgba_u8(0xD9, 0x77, 0x06, 0.55),
+                ..base
+            },
+            (ResolvedTheme::Light, OpacityPreset::Alpha30) => Self {
+                card_border: Rgba::from_rgba_u8(15, 23, 42, 0.26),
+                card_divider: Rgba::from_rgba_u8(15, 23, 42, 0.20),
+                subtle_surface: Rgba::from_rgba_u8(15, 23, 42, 0.10),
+                ring_track: Rgba::from_rgba_u8(15, 23, 42, 0.24),
+                text_secondary: Rgba::from_rgb_u8(0x33, 0x41, 0x55),
+                text_muted: Rgba::from_rgb_u8(0x3F, 0x4D, 0x63),
+                warn_amber_border: Rgba::from_rgba_u8(0xD9, 0x77, 0x06, 0.70),
+                ..base
+            },
+        }
+    }
+
     /// Card background fill with the configured discrete opacity preset applied.
     ///
     /// Foreground text, borders, rings, and badges never inherit this alpha.

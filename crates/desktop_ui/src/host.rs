@@ -2,7 +2,9 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use contracts::{AppConfig, AutostartStatus, EdgeAnchor, InventoryState, MetricSnapshot, UiEvent};
+use contracts::{
+    AppConfig, AutostartStatus, EdgeAnchor, InventoryState, MetricSnapshot, ThemeMode, UiEvent,
+};
 
 use crate::compact_layout::CompactHitZone;
 use crate::menu_model::{MenuCommand, MenuLocalAction, MenuState, apply_menu_command};
@@ -397,11 +399,20 @@ impl HostController {
         true
     }
 
-    pub fn menu_state(&self) -> MenuState {
+    pub fn menu_state(&self) -> MenuState<'_> {
+        let (available_gpus, available_nics) = match &self.latest_snapshot {
+            Some(snapshot) => (
+                snapshot.available_gpus.as_slice(),
+                snapshot.available_nics.as_slice(),
+            ),
+            None => (&[][..], &[][..]),
+        };
         MenuState {
             config: self.config.clone(),
             autostart: self.autostart,
             compact_visible: self.compact_visible,
+            available_gpus,
+            available_nics,
         }
     }
 
@@ -441,6 +452,26 @@ impl HostController {
             return false;
         }
         self.dirty_while_hidden = false;
+        self.rebuild_scene()
+    }
+
+    /// Updates the observed OS light-theme preference.
+    ///
+    /// Always tracks the latest OS preference so switching back to [`ThemeMode::System`]
+    /// immediately uses the up-to-date value. Returns `true` only when the visible
+    /// **Compact View** scene actually changed and requires an immediate redraw.
+    pub fn set_system_is_light(&mut self, system_is_light: bool) -> bool {
+        if self.system_is_light == system_is_light {
+            return false;
+        }
+        self.system_is_light = system_is_light;
+        if self.config.theme != ThemeMode::System {
+            return false;
+        }
+        if !self.compact_visible {
+            self.dirty_while_hidden = true;
+            return false;
+        }
         self.rebuild_scene()
     }
 
@@ -921,6 +952,21 @@ pub fn dispatch_dpi_changed<B: HostBackend + ?Sized>(
     )
 }
 
+/// Handles `WM_SETTINGCHANGE`: re-queries the OS light-theme preference and immediately
+/// repaints if `ThemeMode::System` resolved to a different theme while visible.
+///
+/// Returns `true` only if a fatal render error occurred.
+pub fn dispatch_setting_change<B: HostBackend + ?Sized>(
+    backend: &mut B,
+    controller: &mut HostController,
+) -> bool {
+    let is_light = backend.system_is_light_theme();
+    if controller.set_system_is_light(is_light) {
+        return render_current_scene(backend, controller);
+    }
+    false
+}
+
 /// Handles `WM_DISPLAYCHANGE`: re-enumerates monitors and re-resolves placement against the saved
 /// `DisplayAnchor` (entering **Fallback Placement** without overwriting it on disconnect, and
 /// restoring the original position on reconnect).
@@ -1131,8 +1177,8 @@ mod win32 {
         CompactWindowHitTest, HostBackend, HostController, WakeupMessage, WakeupPoster, WindowInfo,
         dispatch_display_change, dispatch_dpi_changed, dispatch_end_session,
         dispatch_enter_size_move, dispatch_exit_size_move, dispatch_menu_command, dispatch_moving,
-        dispatch_taskbar_created, dispatch_tray_left_click, dispatch_tray_retry_tick,
-        dispatch_wakeup,
+        dispatch_setting_change, dispatch_taskbar_created, dispatch_tray_left_click,
+        dispatch_tray_retry_tick, dispatch_wakeup,
     };
     use crate::UiError;
     use crate::compact_layout::compute_compact_layout;
@@ -1394,6 +1440,22 @@ mod win32 {
                             controller,
                         } = &mut *guard;
                         dispatch_display_change(*backend, controller)
+                    }
+                    Err(_) => false,
+                };
+                if should_quit {
+                    signal_quit(state.menu_open.get());
+                }
+                None
+            }
+            Win32WindowEvent::SettingChange => {
+                let should_quit = match state.ctx.try_borrow_mut() {
+                    Ok(mut guard) => {
+                        let LoopContext {
+                            backend,
+                            controller,
+                        } = &mut *guard;
+                        dispatch_setting_change(*backend, controller)
                     }
                     Err(_) => false,
                 };

@@ -530,7 +530,7 @@ pub(crate) mod win32 {
         }
 
         pub(crate) fn render(&mut self, scene: &CompactScene) -> Result<(), UiError> {
-            let palette = ThemePalette::for_theme(scene.theme);
+            let palette = ThemePalette::for_theme_and_opacity(scene.theme, scene.opacity);
 
             // SAFETY: All D2D1/DWrite/DXGI/DComp resources live on this UI thread and target bitmap is bound.
             unsafe {
@@ -964,6 +964,8 @@ pub(crate) mod win32 {
                     } else {
                         (palette.text_secondary, palette.card_border)
                     };
+                    self.set_brush(palette.subtle_surface);
+                    self.d2d_context.FillRoundedRectangle(&rr, &self.brush);
                     self.set_brush(border_color);
                     self.d2d_context
                         .DrawRoundedRectangle(&rr, &self.brush, 1.0, None);

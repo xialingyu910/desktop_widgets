@@ -468,6 +468,8 @@ fn menu_lock_and_reset_position_update_config_and_never_emit_reset_position_even
         },
         autostart: AutostartStatus::Disabled,
         compact_visible: true,
+        available_gpus: &[],
+        available_nics: &[],
     };
 
     // 1. Unlocked state shows unchecked "锁定位置".
