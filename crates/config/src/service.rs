@@ -56,7 +56,6 @@ impl<E: ConfigEnv> ConfigService<E> {
 
     /// Drains load-time warnings that lost the single `ConfigLoadOutcome.warning`
     /// priority slot so `init_logging` (#37) can replay them as `WARN` lines.
-    #[allow(dead_code)]
     pub(crate) fn take_suppressed_warnings(&self) -> Vec<ConfigWarning> {
         let mut suppressed = self
             .suppressed_warnings
@@ -72,6 +71,17 @@ impl<E: ConfigEnv> ConfigService<E> {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
+    }
+
+    /// Seeds suppressed load-time warnings so black-box logging tests can verify
+    /// post-header replay and redaction in writable storage modes.
+    #[cfg(feature = "test-support")]
+    pub fn seed_suppressed_warnings(&self, warnings: Vec<ConfigWarning>) {
+        let mut suppressed = self
+            .suppressed_warnings
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *suppressed = warnings;
     }
 
     pub fn save(&self, config: &AppConfig) -> Result<(), ConfigError> {
@@ -98,12 +108,26 @@ impl<E: ConfigEnv> ConfigService<E> {
         autostart::reconcile_autostart_on_startup(&self.env)
     }
 
+    pub(crate) fn init_logging_public(
+        &self,
+        cli_override: Option<LogLevel>,
+        config: &AppConfig,
+    ) -> Result<LogHandle, ConfigError> {
+        let location = self.resolve_location()?;
+        logging::init_logging(location, cli_override, config, false, || {
+            self.take_suppressed_warnings()
+        })
+    }
+
+    #[cfg(feature = "test-support")]
     pub fn init_logging(
         &self,
         cli_override: Option<LogLevel>,
         config: &AppConfig,
     ) -> Result<LogHandle, ConfigError> {
         let location = self.resolve_location()?;
-        logging::init_logging(location, cli_override, config)
+        logging::init_logging(location, cli_override, config, true, || {
+            self.take_suppressed_warnings()
+        })
     }
 }

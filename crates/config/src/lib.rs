@@ -87,7 +87,7 @@ pub fn init_logging(
     cli_override: Option<LogLevel>,
     config: &AppConfig,
 ) -> Result<LogHandle, ConfigError> {
-    global_service().init_logging(cli_override, config)
+    global_service().init_logging_public(cli_override, config)
 }
 
 pub fn logs_dir() -> PathBuf {
