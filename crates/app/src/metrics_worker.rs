@@ -103,24 +103,25 @@ impl MetricsWorkerState {
         self.last_sample_at
     }
 
-    pub fn next_wait(&self, now: Instant) -> WaitStrategy {
+    pub fn next_deadline(&self) -> Option<Instant> {
         match self.phase {
             WorkerPhase::Running {
                 next_sample_at,
                 device_debounce_deadline,
             } => match (next_sample_at, device_debounce_deadline) {
-                (Some(sample_at), Some(debounce_at)) => {
-                    WaitStrategy::Timeout(sample_at.min(debounce_at).saturating_duration_since(now))
-                }
-                (Some(deadline), None) | (None, Some(deadline)) => {
-                    WaitStrategy::Timeout(deadline.saturating_duration_since(now))
-                }
-                (None, None) => WaitStrategy::Forever,
+                (Some(sample_at), Some(debounce_at)) => Some(sample_at.min(debounce_at)),
+                (Some(deadline), None) | (None, Some(deadline)) => Some(deadline),
+                (None, None) => None,
             },
-            WorkerPhase::Paused { .. } => WaitStrategy::Forever,
-            WorkerPhase::WarmingUp { deadline, .. } => {
-                WaitStrategy::Timeout(deadline.saturating_duration_since(now))
-            }
+            WorkerPhase::Paused { .. } => None,
+            WorkerPhase::WarmingUp { deadline, .. } => Some(deadline),
+        }
+    }
+
+    pub fn next_wait(&self, now: Instant) -> WaitStrategy {
+        match self.next_deadline() {
+            Some(deadline) => WaitStrategy::Timeout(deadline.saturating_duration_since(now)),
+            None => WaitStrategy::Forever,
         }
     }
 
@@ -312,7 +313,7 @@ impl MetricsWorkerState {
     }
 }
 
-/// Runs the `recv_timeout`-driven metrics sampling and device-change debounce
+/// Runs the deadline-driven metrics sampling and device-change debounce
 /// loop until stopped or disconnected.
 ///
 /// When `sampler` is `None`, the loop runs in degraded debounce-only mode: zero
@@ -348,8 +349,8 @@ pub fn run_metrics_loop<R, S, U, C, D>(
         }
 
         let now = clock.now();
-        match state.next_wait(now) {
-            WaitStrategy::Timeout(dur) if dur.is_zero() => match rx.try_recv() {
+        match state.next_deadline() {
+            Some(deadline) if deadline <= now => match rx.try_recv() {
                 TryRecvOutcome::Message(cmd) => {
                     if state.on_command(
                         cmd,
@@ -368,7 +369,7 @@ pub fn run_metrics_loop<R, S, U, C, D>(
                     state.on_timeout(now, sampler.as_deref_mut(), slot, ui, inventory_rescan);
                 }
             },
-            WaitStrategy::Timeout(dur) => match rx.recv_timeout(dur) {
+            Some(deadline) => match rx.recv_deadline(deadline, now) {
                 RecvOutcome::Message(cmd) => {
                     if stop_flag.load(Ordering::Acquire) {
                         break;
@@ -399,7 +400,7 @@ pub fn run_metrics_loop<R, S, U, C, D>(
                 }
                 RecvOutcome::Disconnected => break,
             },
-            WaitStrategy::Forever => match rx.recv() {
+            None => match rx.recv() {
                 Some(cmd) => {
                     if stop_flag.load(Ordering::Acquire) {
                         break;

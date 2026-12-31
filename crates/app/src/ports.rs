@@ -70,6 +70,16 @@ pub trait CommandReceiver<T>: Send {
     fn try_recv(&self) -> TryRecvOutcome<T>;
     fn recv(&self) -> Option<T>;
     fn recv_timeout(&self, timeout: Duration) -> RecvOutcome<T>;
+
+    /// Waits until a message arrives, the channel disconnects, or `deadline`
+    /// is reached.
+    ///
+    /// Clock-backed receivers override this to wait directly on the absolute
+    /// `deadline` instead of re-reading the clock and adding a relative
+    /// duration (which can overshoot if the clock advances in between).
+    fn recv_deadline(&self, deadline: Instant, now: Instant) -> RecvOutcome<T> {
+        self.recv_timeout(deadline.saturating_duration_since(now))
+    }
 }
 
 /// Error returned by [`BoundedCommandSender::try_send`].
@@ -260,7 +270,11 @@ impl<T: Send, C: Clock> CommandReceiver<T> for ClockCommandReceiver<'_, T, C> {
     }
 
     fn recv_timeout(&self, timeout: Duration) -> RecvOutcome<T> {
-        let deadline = self.clock.now() + timeout;
+        let now = self.clock.now();
+        self.recv_deadline(now + timeout, now)
+    }
+
+    fn recv_deadline(&self, deadline: Instant, _now: Instant) -> RecvOutcome<T> {
         let mut guard = self
             .shared
             .queue

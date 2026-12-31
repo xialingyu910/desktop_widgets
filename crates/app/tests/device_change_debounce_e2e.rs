@@ -238,6 +238,14 @@ impl DeterministicManualClock {
     fn recorded_waits(&self) -> Vec<(Duration, Duration)> {
         self.state.lock().unwrap().recorded_waits.clone()
     }
+
+    /// Runs `f` while holding the clock state lock so an idle worker blocked in
+    /// `rx.recv()` (no armed timers) cannot read `clock.now()` and arm
+    /// `wait_until` mid-burst before all burst events are enqueued.
+    fn with_frozen_clock(&self, f: impl FnOnce()) {
+        let _guard = self.state.lock().unwrap();
+        f();
+    }
 }
 
 impl Clock for DeterministicManualClock {
@@ -1144,9 +1152,11 @@ fn device_change_when_metrics_sampler_init_fails_still_debounces_inventory_e2e()
         // 1. Burst of DeviceTopologyChanged after metrics init failure still triggers ONE
         //    debounced inventory scan after exact 2s while snapshot_slot stays None.
         test_clock.advance(Duration::from_millis(500));
-        for _ in 0..40 {
-            ctx.emit(UiEvent::DeviceTopologyChanged);
-        }
+        test_clock.with_frozen_clock(|| {
+            for _ in 0..40 {
+                ctx.emit(UiEvent::DeviceTopologyChanged);
+            }
+        });
         test_clock.wait_for_recorded_wait_count(1);
         assert_eq!(
             test_clock.recorded_waits()[0],

@@ -2225,6 +2225,11 @@ fn device_topology_changed_after_sampler_init_failure_still_debounces_inventory_
         fn recorded_waits(&self) -> Vec<(Duration, Duration)> {
             self.state.lock().unwrap().recorded_waits.clone()
         }
+
+        fn with_frozen_clock(&self, f: impl FnOnce()) {
+            let _guard = self.state.lock().unwrap();
+            f();
+        }
     }
 
     impl Clock for TestManualClock {
@@ -2317,9 +2322,11 @@ fn device_topology_changed_after_sampler_init_failure_still_debounces_inventory_
 
     // DeviceTopologyChanged burst arms and restarts the trailing 2s debounce window.
     clock.advance(Duration::from_millis(500));
-    for _ in 0..8 {
-        handle.notify_device_topology_changed();
-    }
+    clock.with_frozen_clock(|| {
+        for _ in 0..8 {
+            handle.notify_device_topology_changed();
+        }
+    });
     clock.wait_for_recorded_wait_count(1);
     assert_eq!(
         clock.recorded_waits()[0],
@@ -2488,4 +2495,212 @@ fn degraded_debounce_only_loop_has_zero_idle_timers_and_handles_pause_and_bursts
             Duration::from_secs(70),
         ]
     );
+}
+
+#[test]
+fn clock_command_receiver_recv_deadline_does_not_overshoot_when_clock_advances_before_wait() {
+    use std::sync::{Condvar, MutexGuard};
+
+    struct RecordingDeadlineClock {
+        origin: Instant,
+        elapsed: Mutex<Duration>,
+        recorded_deadlines: Mutex<Vec<Duration>>,
+        advance_on_wait_to: Mutex<Option<Duration>>,
+    }
+
+    impl RecordingDeadlineClock {
+        fn new() -> Self {
+            Self {
+                origin: Instant::now(),
+                elapsed: Mutex::new(Duration::ZERO),
+                recorded_deadlines: Mutex::new(Vec::new()),
+                advance_on_wait_to: Mutex::new(None),
+            }
+        }
+
+        fn set_elapsed(&self, target: Duration) {
+            *self.elapsed.lock().unwrap() = target;
+        }
+
+        fn set_advance_on_wait_to(&self, target: Option<Duration>) {
+            *self.advance_on_wait_to.lock().unwrap() = target;
+        }
+
+        fn recorded_deadlines(&self) -> Vec<Duration> {
+            self.recorded_deadlines.lock().unwrap().clone()
+        }
+    }
+
+    impl Clock for RecordingDeadlineClock {
+        fn now(&self) -> Instant {
+            self.origin + *self.elapsed.lock().unwrap()
+        }
+
+        fn wait_until<'a, T>(
+            &self,
+            _cvar: &Arc<Condvar>,
+            guard: MutexGuard<'a, T>,
+            deadline: Instant,
+        ) -> MutexGuard<'a, T> {
+            self.recorded_deadlines
+                .lock()
+                .unwrap()
+                .push(deadline.saturating_duration_since(self.origin));
+            if let Some(target) = self.advance_on_wait_to.lock().unwrap().take() {
+                *self.elapsed.lock().unwrap() = target;
+            }
+            guard
+        }
+    }
+
+    let clock = RecordingDeadlineClock::new();
+    let (_tx, rx) = bounded_command_channel::<MetricsCommand>(4);
+    let clocked_rx = rx.with_clock(&clock);
+
+    // Case 1: Clock advances partially between caller reading `now` (100ms) and
+    // calling `recv_deadline` (now 180ms, target deadline 250ms).
+    // `wait_until` must receive the exact 250ms deadline (not 180ms + 150ms = 330ms).
+    clock.set_elapsed(Duration::from_millis(100));
+    let observed_now = clock.now();
+    let deadline = clock.origin + Duration::from_millis(250);
+    clock.set_elapsed(Duration::from_millis(180));
+    clock.set_advance_on_wait_to(Some(Duration::from_millis(250)));
+
+    assert_eq!(
+        clocked_rx.recv_deadline(deadline, observed_now),
+        RecvOutcome::Timeout
+    );
+    assert_eq!(clock.recorded_deadlines(), vec![Duration::from_millis(250)]);
+
+    // Case 2: Clock reaches (or passes) `deadline` between caller reading `now`
+    // and calling `recv_deadline`. Must time out immediately with zero waits.
+    clock.set_elapsed(Duration::from_millis(300));
+    let observed_now = clock.now();
+    let deadline = clock.origin + Duration::from_millis(450);
+    clock.set_elapsed(Duration::from_millis(450));
+
+    assert_eq!(
+        clocked_rx.recv_deadline(deadline, observed_now),
+        RecvOutcome::Timeout
+    );
+    assert_eq!(
+        clock.recorded_deadlines(),
+        vec![Duration::from_millis(250)],
+        "past-deadline recv_deadline must return Timeout immediately without waiting"
+    );
+}
+
+#[test]
+fn run_metrics_loop_does_not_overshoot_deadline_when_clock_advances_between_now_and_wait() {
+    use std::sync::{Condvar, MutexGuard};
+
+    /// Simulates the exact race where the clock advances from `0` to `1s`
+    /// after `run_metrics_loop` reads `let now = clock.now()` and computes
+    /// `next_deadline() == Some(origin + 1s)`, right before `recv_deadline`
+    /// checks the clock.
+    struct RaceClock {
+        origin: Instant,
+        elapsed: Mutex<Duration>,
+        now_reads: AtomicUsize,
+        wait_deadlines: Mutex<Vec<Duration>>,
+    }
+
+    impl RaceClock {
+        fn new() -> Self {
+            Self {
+                origin: Instant::now(),
+                elapsed: Mutex::new(Duration::ZERO),
+                now_reads: AtomicUsize::new(0),
+                wait_deadlines: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl Clock for RaceClock {
+        fn now(&self) -> Instant {
+            let read_idx = self.now_reads.fetch_add(1, Ordering::SeqCst);
+            let mut elapsed = self.elapsed.lock().unwrap();
+            // Reads 0, 1: loop init + immediate t=0 sample.
+            // Read 2: `let now = clock.now()` at t=0 before `recv_deadline(origin + 1s, t=0)`.
+            // Read 3: `self.clock.now()` inside `ClockCommandReceiver::recv_deadline` -> jump to 1s!
+            if read_idx == 3 {
+                *elapsed = Duration::from_secs(1);
+            }
+            self.origin + *elapsed
+        }
+
+        fn wait_until<'a, T>(
+            &self,
+            _cvar: &Arc<Condvar>,
+            _guard: MutexGuard<'a, T>,
+            deadline: Instant,
+        ) -> MutexGuard<'a, T> {
+            self.wait_deadlines
+                .lock()
+                .unwrap()
+                .push(deadline.saturating_duration_since(self.origin));
+            panic!(
+                "wait_until should not be entered with overshot deadline {:?}",
+                deadline.saturating_duration_since(self.origin)
+            );
+        }
+    }
+
+    struct StopAfterSecondSampleSampler {
+        origin: Instant,
+        stop_flag: Arc<AtomicBool>,
+        sampled_at: Vec<Duration>,
+    }
+
+    impl MetricsSampling for StopAfterSecondSampleSampler {
+        fn sample(&mut self, now: Instant) -> MetricSnapshot {
+            let at = now.saturating_duration_since(self.origin);
+            self.sampled_at.push(at);
+            if self.sampled_at.len() >= 2 {
+                self.stop_flag.store(true, Ordering::Release);
+            }
+            MetricSnapshot {
+                cpu: MetricValue::Unsupported,
+                memory: MetricValue::Unsupported,
+                gpu: MetricValue::Unsupported,
+                disk: MetricValue::Unsupported,
+                network: MetricValue::Unsupported,
+                available_gpus: Vec::new(),
+                available_nics: Vec::new(),
+            }
+        }
+
+        fn reset_baseline(&mut self) {}
+        fn update_selection(&mut self, _selection: MetricsSelection) {}
+        fn refresh_devices(&mut self) {}
+    }
+
+    let clock = RaceClock::new();
+    let (_tx, rx) = bounded_command_channel::<MetricsCommand>(4);
+    let clocked_rx = rx.with_clock(&clock);
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let mut sampler = StopAfterSecondSampleSampler {
+        origin: clock.origin,
+        stop_flag: Arc::clone(&stop_flag),
+        sampled_at: Vec::new(),
+    };
+    let slot = OverwriteSlot::new(None);
+    let ui = FakeUiNotifier::default();
+
+    run_metrics_loop(
+        &clocked_rx,
+        &stop_flag,
+        RefreshInterval::OneSec,
+        &clock,
+        Some(&mut sampler),
+        &slot,
+        &ui,
+        &NoopInventoryRescanTrigger,
+    );
+
+    assert_eq!(
+        sampler.sampled_at,
+        vec![Duration::ZERO, Duration::from_secs(1)]
+    );
+    assert!(clock.wait_deadlines.lock().unwrap().is_empty());
 }
