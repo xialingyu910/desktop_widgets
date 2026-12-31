@@ -1,7 +1,98 @@
+pub(crate) mod click_through;
+mod compact_layout;
+mod desktop_layer;
+mod format;
+mod host;
+mod host_state;
+mod icon;
+mod menu_model;
+mod placement;
+mod renderer;
+mod theme;
+mod tray;
+mod window;
+
 use std::fmt;
 use std::sync::Arc;
 
 use contracts::{AppConfig, AutostartStatus, InventoryState, MetricSnapshot, UiEvent};
+
+use crate::host::WakeupShared;
+
+/// Opt-in test seam exposing internal pure-logic helpers and fault-injection hooks.
+#[cfg(feature = "test-support")]
+pub mod test_support {
+    #[cfg(windows)]
+    pub use crate::click_through::win32::{
+        DCompClickThroughProbe, Win32ClickThroughBackend, Win32ClickThroughController,
+        apply_click_through, read_click_through_active,
+    };
+    pub use crate::click_through::{
+        CLICK_THROUGH_EX_STYLE_MASK, ClickThroughBackend, ClickThroughController,
+        ClickThroughStrategy, EX_STYLE_LAYERED, EX_STYLE_TRANSPARENT,
+        compute_click_through_ex_style, effective_click_through, is_click_through_ex_style,
+    };
+    pub use crate::compact_layout::{
+        CompactHitZone, CompactLayout, DetailButtonLayout, DipRect, FooterLayout, IoPillContent,
+        IoPillKind, IoPillLayout, RingKind, RingTileLayout, StatusBadgeLayout,
+        compute_compact_layout,
+    };
+    #[cfg(windows)]
+    pub use crate::desktop_layer::win32::{
+        DesktopLayerController, discover_desktop_shell_topology,
+    };
+    pub use crate::desktop_layer::{
+        DesktopLayerState, DesktopShellTopology, DesktopZOrderCommand, ForegroundWindowKind,
+        REVEAL_HIGHLIGHT_TICK_MS, RawHwnd, RevealHighlight, RevealHighlightTransition,
+        ShellWindowSnapshot, WindowPosChangingAction, decide_window_pos_changing,
+        resolve_desktop_shell_topology,
+    };
+    pub use crate::format::{
+        UNAVAILABLE_DASH, format_frequency_ghz, format_memory_gb, format_percent,
+        format_temperature_celsius, format_throughput_bytes_per_sec, format_vram_gb,
+        sanitize_percent_fraction, unavailable_reason,
+    };
+    pub use crate::host::{
+        CompactWindowHitTest, HostBackend, HostController, WakeupAction, WakeupMessage,
+        WakeupPoster, WindowInfo, dispatch_device_change, dispatch_display_change,
+        dispatch_display_power, dispatch_dpi_changed, dispatch_end_session,
+        dispatch_enter_size_move, dispatch_exit_size_move, dispatch_menu_command, dispatch_moving,
+        dispatch_power_suspend, dispatch_reveal_highlight_tick, dispatch_session_lock,
+        dispatch_setting_change, dispatch_taskbar_created, dispatch_tray_left_click,
+        dispatch_tray_retry_tick, dispatch_wakeup, dispatch_work_area_change,
+        run_host_with_backend,
+    };
+    pub use crate::host_state::{
+        D2DERR_RECREATE_TARGET_CODE, DXGI_ERROR_DEVICE_REMOVED_CODE,
+        DXGI_ERROR_DEVICE_RESET_CODE, DeviceRecoveryTracker, RenderPauseState,
+        display_state_is_off, is_device_lost_hresult,
+    };
+    pub use crate::icon::{
+        EMBEDDED_ICON_SIZES, build_icon_dib_resource, select_embedded_icon_size,
+    };
+    pub use crate::menu_model::{
+        MenuCommand, MenuEntry, MenuLocalAction, MenuOutcome, MenuState, MetricCategory,
+        apply_menu_command, build_menu,
+    };
+    pub use crate::placement::{
+        MonitorDescriptor, ResolvedPlacement, SNAP_THRESHOLD_DIP, SnapResult, anchor_from_rect,
+        resize_preserving_anchor, resolve_placement, snap_drag_rect,
+    };
+    pub use crate::renderer::{
+        CompactScene, RenderError, RendererBackendKind, select_d3d_device_with_fallback,
+    };
+    pub use crate::theme::{ResolvedTheme, Rgba, ThemePalette, resolve_theme};
+    pub use crate::tray::{
+        TRAY_ICON_ID, TRAY_RETRY_COUNT, TRAY_RETRY_INTERVAL_MS, TrayNotice, TrayState,
+        TrayTransition, add_or_refresh_tray_icon, encode_utf16_fixed, init_tray_with_retries,
+    };
+    pub use crate::window::{
+        COMPACT_CARD_BORDER_WIDTH_DIP, COMPACT_CARD_CORNER_RADIUS_DIP,
+        COMPACT_CARD_DEFAULT_HEIGHT_DIP, COMPACT_CARD_WIDTH_DIP, FALLBACK_INSET_DIP, PixelRect,
+        SPI_SETWORKAREA_WPARAM, SettingChangeKind, WorkAreaRect, classify_setting_change,
+        dip_to_px, fallback_placement_rect, px_to_dip,
+    };
+}
 
 /// Read-only latest-value slot polled by the UI thread on wakeup (`C-04@v1`).
 pub trait StateReadSlot<T>: Send + Sync {
@@ -11,7 +102,7 @@ pub trait StateReadSlot<T>: Send + Sync {
 /// Thread-safe handle used by background workers to wake the UI thread (`C-04@v1`).
 #[derive(Clone)]
 pub struct UiWakeupHandle {
-    _private: (),
+    shared: Arc<WakeupShared>,
 }
 
 /// Failure modes for the Win32/Direct2D desktop UI host (`C-04@v1`).
@@ -43,43 +134,71 @@ pub struct DesktopUiHost;
 
 impl DesktopUiHost {
     pub fn run_message_loop(
-        _initial_config: AppConfig,
-        _initial_autostart: AutostartStatus,
-        _snapshot_slot: Arc<dyn StateReadSlot<Option<MetricSnapshot>>>,
-        _inventory_slot: Arc<dyn StateReadSlot<InventoryState>>,
-        _on_ready: impl FnOnce(UiWakeupHandle),
-        _on_event: impl FnMut(UiEvent) + 'static,
+        initial_config: AppConfig,
+        initial_autostart: AutostartStatus,
+        snapshot_slot: Arc<dyn StateReadSlot<Option<MetricSnapshot>>>,
+        inventory_slot: Arc<dyn StateReadSlot<InventoryState>>,
+        on_ready: impl FnOnce(UiWakeupHandle),
+        on_event: impl FnMut(UiEvent) + 'static,
     ) -> Result<(), UiError> {
-        todo!("C-04@v1: DesktopUiHost::run_message_loop")
+        #[cfg(windows)]
+        {
+            host::run_win32_message_loop(
+                initial_config,
+                initial_autostart,
+                snapshot_slot,
+                inventory_slot,
+                on_ready,
+                on_event,
+            )
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (
+                initial_config,
+                initial_autostart,
+                snapshot_slot,
+                inventory_slot,
+                on_ready,
+                on_event,
+            );
+            Err(UiError::WindowInitFailed(
+                "desktop_ui requires Windows".into(),
+            ))
+        }
     }
 }
 
 impl UiWakeupHandle {
+    pub(crate) fn from_shared(shared: Arc<WakeupShared>) -> Self {
+        Self { shared }
+    }
+
     pub fn notify_snapshot(&self) {
-        todo!("C-04@v1: UiWakeupHandle::notify_snapshot")
+        self.shared.notify_snapshot();
     }
 
     pub fn notify_inventory(&self) {
-        todo!("C-04@v1: UiWakeupHandle::notify_inventory")
+        self.shared.notify_inventory();
     }
 
-    pub fn notify_autostart(&self, _status: AutostartStatus) {
-        todo!("C-04@v1: UiWakeupHandle::notify_autostart")
+    pub fn notify_autostart(&self, status: AutostartStatus) {
+        self.shared.notify_autostart(status);
     }
 
-    pub fn show_tray_notice(&self, _title: &str, _body: &str) {
-        todo!("C-04@v1: UiWakeupHandle::show_tray_notice")
+    pub fn show_tray_notice(&self, title: &str, body: &str) {
+        self.shared.show_tray_notice(title, body);
     }
 
     pub fn reveal_compact_view(&self) {
-        todo!("C-04@v1: UiWakeupHandle::reveal_compact_view")
+        self.shared.reveal_compact_view();
     }
 
     pub fn request_exit(&self) {
-        todo!("C-04@v1: UiWakeupHandle::request_exit")
+        self.shared.request_exit();
     }
 
     pub fn cleanup_tray_best_effort(&self) {
-        todo!("C-04@v1: UiWakeupHandle::cleanup_tray_best_effort")
+        self.shared.cleanup_tray_best_effort();
     }
 }

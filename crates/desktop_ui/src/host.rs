@@ -1,0 +1,2231 @@
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use contracts::{
+    AppConfig, AutostartStatus, EdgeAnchor, InventoryState, MetricSnapshot, ThemeMode, UiEvent,
+    WindowLayer,
+};
+
+use crate::click_through::effective_click_through;
+use crate::compact_layout::CompactHitZone;
+use crate::desktop_layer::{
+    REVEAL_HIGHLIGHT_TICK_MS, RevealHighlight, RevealHighlightTransition,
+};
+use crate::host_state::{DeviceRecoveryTracker, RenderPauseState};
+use crate::menu_model::{MenuCommand, MenuLocalAction, MenuState, apply_menu_command};
+use crate::placement::{
+    MonitorDescriptor, SnapResult, anchor_from_rect, resize_preserving_anchor, resolve_placement,
+    snap_drag_rect,
+};
+use crate::renderer::{CompactScene, RenderError};
+use crate::theme::resolve_theme;
+use crate::tray::{
+    TRAY_RETRY_COUNT, TRAY_RETRY_INTERVAL_MS, TrayNotice, TrayState, TrayTransition,
+};
+use crate::window::{PixelRect, dip_to_px};
+use crate::{StateReadSlot, UiError, UiWakeupHandle};
+
+const MAX_QUEUED_TRAY_NOTICES: usize = 16;
+
+/// Coalesced cross-thread wakeup signal routed to the UI main thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WakeupMessage {
+    Snapshot,
+    Inventory,
+    Autostart,
+    TrayNotice,
+    Reveal,
+    Exit,
+}
+
+/// Platform wakeup delivery seam (Win32 `PostMessageW` in production, channel in headless tests).
+pub trait WakeupPoster: Send + Sync {
+    fn post(&self, msg: WakeupMessage);
+    fn cleanup_tray_best_effort(&self);
+}
+
+#[derive(Default)]
+struct WakeupMailbox {
+    latest_autostart: Option<AutostartStatus>,
+    tray_notices: VecDeque<(String, String)>,
+}
+
+/// Thread-safe coalescing state shared between [`UiWakeupHandle`] clones and the UI thread.
+pub(crate) struct WakeupShared {
+    closed: AtomicBool,
+    snapshot_dirty: AtomicBool,
+    inventory_dirty: AtomicBool,
+    autostart_dirty: AtomicBool,
+    notice_dirty: AtomicBool,
+    reveal_dirty: AtomicBool,
+    exit_requested: AtomicBool,
+    mailbox: Mutex<WakeupMailbox>,
+    poster: Arc<dyn WakeupPoster>,
+}
+
+impl WakeupShared {
+    pub(crate) fn new(poster: Arc<dyn WakeupPoster>) -> Self {
+        Self {
+            closed: AtomicBool::new(false),
+            snapshot_dirty: AtomicBool::new(false),
+            inventory_dirty: AtomicBool::new(false),
+            autostart_dirty: AtomicBool::new(false),
+            notice_dirty: AtomicBool::new(false),
+            reveal_dirty: AtomicBool::new(false),
+            exit_requested: AtomicBool::new(false),
+            mailbox: Mutex::new(WakeupMailbox::default()),
+            poster,
+        }
+    }
+
+    pub(crate) fn mark_closed(&self) {
+        self.closed.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn is_exit_requested(&self) -> bool {
+        self.exit_requested.load(Ordering::Acquire)
+    }
+
+    fn post_coalesced(&self, flag: &AtomicBool, msg: WakeupMessage) {
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        if !flag.swap(true, Ordering::AcqRel) {
+            self.poster.post(msg);
+        }
+    }
+
+    pub(crate) fn notify_snapshot(&self) {
+        self.post_coalesced(&self.snapshot_dirty, WakeupMessage::Snapshot);
+    }
+
+    pub(crate) fn notify_inventory(&self) {
+        self.post_coalesced(&self.inventory_dirty, WakeupMessage::Inventory);
+    }
+
+    pub(crate) fn notify_autostart(&self, status: AutostartStatus) {
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        if let Ok(mut guard) = self.mailbox.lock() {
+            guard.latest_autostart = Some(status);
+        }
+        self.post_coalesced(&self.autostart_dirty, WakeupMessage::Autostart);
+    }
+
+    pub(crate) fn show_tray_notice(&self, title: &str, body: &str) {
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        if let Ok(mut guard) = self.mailbox.lock() {
+            if guard.tray_notices.len() >= MAX_QUEUED_TRAY_NOTICES {
+                guard.tray_notices.pop_front();
+            }
+            guard.tray_notices.push_back((title.to_owned(), body.to_owned()));
+        }
+        self.post_coalesced(&self.notice_dirty, WakeupMessage::TrayNotice);
+    }
+
+    pub(crate) fn reveal_compact_view(&self) {
+        self.post_coalesced(&self.reveal_dirty, WakeupMessage::Reveal);
+    }
+
+    pub(crate) fn request_exit(&self) {
+        self.post_coalesced(&self.exit_requested, WakeupMessage::Exit);
+    }
+
+    pub(crate) fn cleanup_tray_best_effort(&self) {
+        self.poster.cleanup_tray_best_effort();
+    }
+
+    fn take_autostart(&self) -> Option<AutostartStatus> {
+        self.mailbox.lock().ok()?.latest_autostart.take()
+    }
+
+    fn drain_notices(&self) -> Vec<(String, String)> {
+        match self.mailbox.lock() {
+            Ok(mut guard) => guard.tray_notices.drain(..).collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+}
+
+/// Geometry and DPI metadata reported after window initialization.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowInfo {
+    pub placement: PixelRect,
+    pub dpi: u32,
+}
+
+/// Action returned by [`HostController::handle_wakeup`] for the backend to execute.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WakeupAction {
+    pub redraw: bool,
+    pub reveal: bool,
+    pub exit: bool,
+}
+
+/// Result of `WM_NCHITTEST` classification on the **Compact View** window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompactWindowHitTest {
+    Client,
+    Caption,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct DragSession {
+    start_rect_px: PixelRect,
+    last_snapped_anchor: EdgeAnchor,
+}
+
+/// Single-threaded UI state controller owned by the host message loop.
+pub struct HostController {
+    config: AppConfig,
+    autostart: AutostartStatus,
+    compact_visible: bool,
+    dirty_while_hidden: bool,
+    surface_dirty_while_hidden: bool,
+    system_is_light: bool,
+    effective_click_through: bool,
+    reveal_highlight: RevealHighlight,
+    current_rect_px: PixelRect,
+    current_dpi: u32,
+    is_fallback: bool,
+    drag_session: Option<DragSession>,
+    pending_size_sync_after_drag: bool,
+    latest_snapshot: Option<MetricSnapshot>,
+    latest_inventory: InventoryState,
+    tray_state: TrayState,
+    render_pause: RenderPauseState,
+    device_recovery: DeviceRecoveryTracker,
+    ready_notices: Vec<TrayNotice>,
+    end_session_handled: bool,
+    snapshot_slot: Arc<dyn StateReadSlot<Option<MetricSnapshot>>>,
+    inventory_slot: Arc<dyn StateReadSlot<InventoryState>>,
+    on_event: Box<dyn FnMut(UiEvent) + 'static>,
+    shared: Arc<WakeupShared>,
+    scene: CompactScene,
+    fatal_error: Option<UiError>,
+}
+
+impl HostController {
+    fn new(
+        config: AppConfig,
+        autostart: AutostartStatus,
+        system_is_light: bool,
+        snapshot_slot: Arc<dyn StateReadSlot<Option<MetricSnapshot>>>,
+        inventory_slot: Arc<dyn StateReadSlot<InventoryState>>,
+        on_event: Box<dyn FnMut(UiEvent) + 'static>,
+        shared: Arc<WakeupShared>,
+    ) -> Self {
+        let latest_snapshot = snapshot_slot.read_latest();
+        let latest_inventory = inventory_slot.read_latest();
+        let mut tray_state = TrayState::new();
+        tray_state.mark_startup_ready();
+        let effective_click_through =
+            effective_click_through(config.click_through, tray_state.is_present());
+        let resolved_theme = resolve_theme(config.theme, system_is_light);
+        let scene = CompactScene::from_state(
+            &config,
+            latest_snapshot.as_ref(),
+            resolved_theme,
+            effective_click_through,
+            0.0,
+        );
+        let is_fallback = config.display_anchor.is_none();
+
+        Self {
+            config,
+            autostart,
+            compact_visible: true,
+            dirty_while_hidden: false,
+            surface_dirty_while_hidden: false,
+            system_is_light,
+            effective_click_through,
+            reveal_highlight: RevealHighlight::new(),
+            current_rect_px: PixelRect {
+                x: 0,
+                y: 0,
+                width: dip_to_px(scene.width_dip, 96).max(1),
+                height: dip_to_px(scene.height_dip, 96).max(1),
+            },
+            current_dpi: 96,
+            is_fallback,
+            drag_session: None,
+            pending_size_sync_after_drag: false,
+            latest_snapshot,
+            latest_inventory,
+            tray_state,
+            render_pause: RenderPauseState::new(),
+            device_recovery: DeviceRecoveryTracker::new(),
+            ready_notices: Vec::new(),
+            end_session_handled: false,
+            snapshot_slot,
+            inventory_slot,
+            on_event,
+            shared,
+            scene,
+            fatal_error: None,
+        }
+    }
+
+    pub fn scene(&self) -> &CompactScene {
+        &self.scene
+    }
+
+    /// Returns whether the system tray icon is currently present.
+    pub fn tray_present(&self) -> bool {
+        self.tray_state.is_present()
+    }
+
+    /// Returns the effective **Click-Through** state (`config.click_through && tray_present`).
+    pub fn effective_click_through(&self) -> bool {
+        self.effective_click_through
+    }
+
+    #[allow(dead_code)]
+    pub fn compact_visible(&self) -> bool {
+        self.compact_visible
+    }
+
+    pub fn is_render_paused(&self) -> bool {
+        self.render_pause.is_paused()
+    }
+
+    #[allow(dead_code)]
+    pub fn autostart(&self) -> AutostartStatus {
+        self.autostart
+    }
+
+    #[allow(dead_code)]
+    pub fn config(&self) -> &AppConfig {
+        &self.config
+    }
+
+    #[allow(dead_code)]
+    pub fn current_rect_px(&self) -> PixelRect {
+        self.current_rect_px
+    }
+
+    #[allow(dead_code)]
+    pub fn current_dpi(&self) -> u32 {
+        self.current_dpi
+    }
+
+    #[allow(dead_code)]
+    pub fn is_fallback_placement(&self) -> bool {
+        self.is_fallback
+    }
+
+    fn set_placement_state(&mut self, rect_px: PixelRect, dpi: u32, is_fallback: bool) {
+        self.current_rect_px = rect_px;
+        self.current_dpi = dpi.max(1);
+        self.is_fallback = is_fallback;
+    }
+
+    fn is_dragging(&self) -> bool {
+        self.drag_session.is_some()
+    }
+
+    /// Classifies a client-area DIP point for `WM_NCHITTEST`.
+    ///
+    /// - When `config.locked` is `true`, always returns [`CompactWindowHitTest::Client`] so
+    ///   dragging is disabled while `详细 ↗` clicks and right-click menus keep working.
+    /// - Otherwise, `CardBody` returns [`CompactWindowHitTest::Caption`] and `DetailButton`
+    ///   returns [`CompactWindowHitTest::Client`].
+    pub fn compact_hit_test(&self, x_dip: f32, y_dip: f32) -> CompactWindowHitTest {
+        if self.config.locked {
+            return CompactWindowHitTest::Client;
+        }
+        match self.scene.layout.hit_test(x_dip, y_dip) {
+            CompactHitZone::CardBody => CompactWindowHitTest::Caption,
+            CompactHitZone::DetailButton | CompactHitZone::Outside => CompactWindowHitTest::Client,
+        }
+    }
+
+    fn handle_enter_size_move(&mut self, rect_px: PixelRect) {
+        self.current_rect_px = rect_px;
+        if self.config.locked {
+            self.drag_session = None;
+            return;
+        }
+        self.drag_session = Some(DragSession {
+            start_rect_px: rect_px,
+            last_snapped_anchor: EdgeAnchor::None,
+        });
+    }
+
+    fn handle_moving(
+        &mut self,
+        monitors: &[MonitorDescriptor],
+        candidate_rect_px: PixelRect,
+        alt_pressed: bool,
+    ) -> SnapResult {
+        if self.config.locked {
+            return SnapResult {
+                rect_px: self.current_rect_px,
+                anchor: EdgeAnchor::None,
+                monitor_index: 0,
+            };
+        }
+        let start_rect = self.current_rect_px;
+        let snap = snap_drag_rect(monitors, candidate_rect_px, alt_pressed);
+        self.current_rect_px = snap.rect_px;
+        let session = self.drag_session.get_or_insert(DragSession {
+            start_rect_px: start_rect,
+            last_snapped_anchor: EdgeAnchor::None,
+        });
+        session.last_snapped_anchor = snap.anchor;
+        snap
+    }
+
+    /// Finalizes a user drag (`WM_EXITSIZEMOVE`).
+    ///
+    /// Emits **exactly one** `UiEvent::ConfigChanged` when unlocked and the window actually moved
+    /// (including when dragging out of **Fallback Placement**, which overwrites the saved anchor).
+    fn handle_exit_size_move(
+        &mut self,
+        monitors: &[MonitorDescriptor],
+        final_rect_px: PixelRect,
+    ) -> bool {
+        let session = self.drag_session.take();
+        self.current_rect_px = final_rect_px;
+        if self.config.locked {
+            return false;
+        }
+        let Some(session) = session else {
+            return false;
+        };
+        let moved = final_rect_px.x != session.start_rect_px.x
+            || final_rect_px.y != session.start_rect_px.y;
+        if !moved {
+            return false;
+        }
+
+        let Some(new_anchor) =
+            anchor_from_rect(monitors, final_rect_px, session.last_snapped_anchor)
+        else {
+            return false;
+        };
+        if let Some(mon) = monitors
+            .iter()
+            .find(|m| m.device_path.eq_ignore_ascii_case(&new_anchor.monitor_device_path))
+        {
+            self.current_dpi = mon.dpi.max(1);
+        }
+        self.config.display_anchor = Some(new_anchor);
+        self.is_fallback = false;
+        let updated = self.config.clone();
+        self.emit_event(UiEvent::ConfigChanged(updated));
+        true
+    }
+
+    pub fn menu_state(&self) -> MenuState<'_> {
+        let (available_gpus, available_nics) = match &self.latest_snapshot {
+            Some(snapshot) => (
+                snapshot.available_gpus.as_slice(),
+                snapshot.available_nics.as_slice(),
+            ),
+            None => (&[][..], &[][..]),
+        };
+        MenuState {
+            config: self.config.clone(),
+            autostart: self.autostart,
+            compact_visible: self.compact_visible,
+            available_gpus,
+            available_nics,
+        }
+    }
+
+    pub fn set_fatal_error(&mut self, err: UiError) {
+        self.fatal_error = Some(err);
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn has_fatal_error(&self) -> bool {
+        self.fatal_error.is_some()
+    }
+
+    fn take_fatal_error(&mut self) -> Option<UiError> {
+        self.fatal_error.take()
+    }
+
+    fn drain_ready_notices(&mut self) -> Vec<TrayNotice> {
+        std::mem::take(&mut self.ready_notices)
+    }
+
+    /// Rebuilds the rendered scene from current controller state.
+    ///
+    /// Returns `true` only when the visible scene actually changed.
+    fn rebuild_scene(&mut self) -> bool {
+        let resolved_theme = resolve_theme(self.config.theme, self.system_is_light);
+        let next_scene = CompactScene::from_state(
+            &self.config,
+            self.latest_snapshot.as_ref(),
+            resolved_theme,
+            self.effective_click_through,
+            self.reveal_highlight.alpha(),
+        );
+        if next_scene == self.scene {
+            return false;
+        }
+        self.scene = next_scene;
+        true
+    }
+
+    fn flush_dirty_scene_for_show(&mut self) -> bool {
+        let surface_dirty = std::mem::take(&mut self.surface_dirty_while_hidden);
+        let logical_dirty = std::mem::take(&mut self.dirty_while_hidden);
+        if !surface_dirty && !logical_dirty {
+            return false;
+        }
+        let scene_changed = self.rebuild_scene();
+        surface_dirty || scene_changed
+    }
+
+    /// Updates the observed OS light-theme preference.
+    ///
+    /// Always tracks the latest OS preference so switching back to [`ThemeMode::System`]
+    /// immediately uses the up-to-date value. Returns `true` only when the visible
+    /// **Compact View** scene actually changed and requires an immediate redraw.
+    pub fn set_system_is_light(&mut self, system_is_light: bool) -> bool {
+        if self.system_is_light == system_is_light {
+            return false;
+        }
+        self.system_is_light = system_is_light;
+        if self.config.theme != ThemeMode::System {
+            return false;
+        }
+        if !self.compact_visible {
+            self.dirty_while_hidden = true;
+            return false;
+        }
+        if self.render_pause.is_paused() {
+            return false;
+        }
+        self.rebuild_scene()
+    }
+
+    /// Applies an updated [`AppConfig`] and rebuilds the scene when visible.
+    /// Returns `true` only when an immediate redraw is required.
+    pub fn apply_config(&mut self, config: AppConfig) -> bool {
+        self.effective_click_through =
+            effective_click_through(config.click_through, self.tray_state.is_present());
+        self.config = config;
+        if !self.compact_visible {
+            self.dirty_while_hidden = true;
+            return false;
+        }
+        if self.render_pause.is_paused() {
+            return false;
+        }
+        self.rebuild_scene()
+    }
+
+    /// Recomputes effective **Click-Through** after tray presence changes (**Click-Through Suspension**).
+    ///
+    /// Never mutates persisted `config.click_through` and never emits `UiEvent::ConfigChanged`.
+    /// Returns `(Some(next_effective), needs_redraw)` when effective **Click-Through** changed.
+    fn sync_click_through_for_tray_presence(&mut self) -> (Option<bool>, bool) {
+        let next = effective_click_through(self.config.click_through, self.tray_state.is_present());
+        if next == self.effective_click_through {
+            return (None, false);
+        }
+        self.effective_click_through = next;
+        if !self.compact_visible {
+            self.dirty_while_hidden = true;
+            return (Some(next), false);
+        }
+        if self.render_pause.is_paused() {
+            return (Some(next), false);
+        }
+        (Some(next), self.rebuild_scene())
+    }
+
+    /// Handles a left-click inside the **Compact View** client area (in logical DIPs).
+    ///
+    /// Returns `true` when the click hit the `详细 ↗` button and invoked the Part 1 internal
+    /// no-op detail hook (replaced with Detail View toggle in Part 2 #17).
+    pub fn handle_compact_click(&mut self, x_dip: f32, y_dip: f32) -> bool {
+        match self.scene.layout.hit_test(x_dip, y_dip) {
+            CompactHitZone::DetailButton => {
+                self.on_detail_button_clicked();
+                true
+            }
+            CompactHitZone::CardBody | CompactHitZone::Outside => false,
+        }
+    }
+
+    /// Part 1 internal hook for the `详细 ↗` button and `详细信息…` menu item (no-op until Part 2 #17).
+    fn on_detail_button_clicked(&mut self) {
+        log::debug!("Compact View detail action invoked (Part 1 internal no-op hook)");
+    }
+
+    fn emit_event(&mut self, event: UiEvent) {
+        (self.on_event)(event);
+    }
+
+    fn handle_taskbar_created(&mut self, immediate_add_succeeded: bool) -> TrayTransition {
+        self.tray_state.on_taskbar_created(immediate_add_succeeded)
+    }
+
+    fn handle_tray_retry_tick(&mut self, add_succeeded: bool) -> TrayTransition {
+        self.tray_state.on_retry_timer_tick(add_succeeded)
+    }
+
+    fn tray_retry_timer_active(&self) -> bool {
+        self.tray_state.retry_timer_active()
+    }
+
+    fn handle_end_session(&mut self) {
+        self.shared.mark_closed();
+        if !self.end_session_handled {
+            self.end_session_handled = true;
+            self.emit_event(UiEvent::ExitRequested);
+        }
+        self.on_exit();
+    }
+
+    fn handle_reveal_highlight_tick(&mut self) -> RevealHighlightTransition {
+        self.reveal_highlight.on_tick()
+    }
+
+    fn cancel_reveal_highlight(&mut self) -> RevealHighlightTransition {
+        let transition = self.reveal_highlight.cancel();
+        if transition.alpha_changed {
+            self.dirty_while_hidden = true;
+        }
+        transition
+    }
+
+    fn on_exit(&mut self) {
+        self.ready_notices.clear();
+        let _ = self.reveal_highlight.cancel();
+        self.tray_state.on_exit();
+    }
+
+    /// Processes a single coalesced wakeup on the UI thread.
+    ///
+    /// Dirty flags are cleared *before* polling slots so concurrent updates from
+    /// background threads can never be lost. Identical snapshots, hidden-category changes,
+    /// and updates arriving while **Compact View** is hidden skip redraw cleanly.
+    pub fn handle_wakeup(&mut self, msg: WakeupMessage) -> WakeupAction {
+        match msg {
+            WakeupMessage::Snapshot => {
+                self.shared.snapshot_dirty.swap(false, Ordering::AcqRel);
+                if self.render_pause.is_paused() {
+                    return WakeupAction::default();
+                }
+                let next_snapshot = self.snapshot_slot.read_latest();
+                if next_snapshot == self.latest_snapshot {
+                    return WakeupAction::default();
+                }
+                self.latest_snapshot = next_snapshot;
+                if !self.compact_visible {
+                    self.dirty_while_hidden = true;
+                    return WakeupAction::default();
+                }
+                let redraw = self.rebuild_scene();
+                WakeupAction {
+                    redraw,
+                    reveal: false,
+                    exit: false,
+                }
+            }
+            WakeupMessage::Inventory => {
+                self.shared.inventory_dirty.swap(false, Ordering::AcqRel);
+                self.latest_inventory = self.inventory_slot.read_latest();
+                WakeupAction::default()
+            }
+            WakeupMessage::Autostart => {
+                self.shared.autostart_dirty.swap(false, Ordering::AcqRel);
+                if let Some(status) = self.shared.take_autostart() {
+                    self.autostart = status;
+                }
+                WakeupAction::default()
+            }
+            WakeupMessage::TrayNotice => {
+                self.shared.notice_dirty.swap(false, Ordering::AcqRel);
+                for (title, body) in self.shared.drain_notices() {
+                    if let Some(ready) = self.tray_state.enqueue_notice(TrayNotice { title, body })
+                    {
+                        self.ready_notices.push(ready);
+                    }
+                }
+                WakeupAction::default()
+            }
+            WakeupMessage::Reveal => {
+                self.shared.reveal_dirty.swap(false, Ordering::AcqRel);
+                let surface_dirty = if !self.compact_visible {
+                    self.compact_visible = true;
+                    self.dirty_while_hidden = false;
+                    std::mem::take(&mut self.surface_dirty_while_hidden)
+                } else {
+                    false
+                };
+                let _ = self.reveal_highlight.start();
+                let redraw = if self.render_pause.is_paused() {
+                    if surface_dirty {
+                        self.surface_dirty_while_hidden = true;
+                    }
+                    false
+                } else {
+                    self.rebuild_scene() || surface_dirty
+                };
+                WakeupAction {
+                    redraw,
+                    reveal: true,
+                    exit: false,
+                }
+            }
+            WakeupMessage::Exit => WakeupAction {
+                redraw: false,
+                reveal: false,
+                exit: true,
+            },
+        }
+    }
+}
+
+/// Platform host backend abstraction implemented by Win32 in production and fakes in tests.
+pub trait HostBackend {
+    fn init_windows(&mut self, config: &AppConfig) -> Result<WindowInfo, UiError>;
+    fn init_renderer(&mut self, window: &WindowInfo) -> Result<(), UiError>;
+    /// Drops and recreates the Direct2D/DXGI/DirectComposition renderer on the existing window
+    /// after a recoverable device loss (`D2DERR_RECREATE_TARGET`, `DXGI_ERROR_DEVICE_REMOVED`,
+    /// `DXGI_ERROR_DEVICE_RESET`).
+    fn recreate_renderer(&mut self) -> Result<(), UiError> {
+        Ok(())
+    }
+    fn init_tray(&mut self) -> Result<(), UiError> {
+        Ok(())
+    }
+    fn try_add_tray_icon(&mut self) -> Result<(), UiError> {
+        Ok(())
+    }
+    fn show_tray_balloon(&mut self, _notice: &TrayNotice) {}
+    fn start_tray_retry_timer(&mut self, _interval_ms: u32) {}
+    fn stop_tray_retry_timer(&mut self) {}
+    fn apply_window_layer(&mut self, _layer: WindowLayer) {}
+    fn apply_click_through(&mut self, _enabled: bool) {}
+    fn start_reveal_highlight_timer(&mut self, _interval_ms: u32) {}
+    fn stop_reveal_highlight_timer(&mut self) {}
+    fn sync_window_size(&mut self, _width_dip: f32, _height_dip: f32) -> Result<(), RenderError> {
+        Ok(())
+    }
+    /// Refreshes and returns the active monitor topology.
+    ///
+    /// Returns an empty list for headless backends that do not model multi-monitor geometry.
+    fn enumerate_monitors(&mut self) -> Vec<MonitorDescriptor> {
+        Vec::new()
+    }
+    /// Returns the most recently cached monitor topology for hot-path `WM_MOVING` snapping.
+    fn cached_monitors(&mut self) -> Vec<MonitorDescriptor> {
+        self.enumerate_monitors()
+    }
+    /// Moves and resizes the **Compact View** window to `rect` and synchronizes swap-chain `dpi`.
+    fn apply_window_placement(&mut self, _rect: PixelRect, _dpi: u32) -> Result<(), RenderError> {
+        Ok(())
+    }
+    fn render_frame(&mut self, scene: &CompactScene) -> Result<(), RenderError>;
+    fn show_compact_no_activate(&mut self);
+    fn hide_compact(&mut self) {}
+    fn system_is_light_theme(&self) -> bool;
+    fn wakeup_poster(&self) -> Arc<dyn WakeupPoster>;
+    fn run_event_loop(&mut self, controller: &mut HostController);
+    /// Extension hook invoked on `TaskbarCreated` so #45 can recheck desktop-layer pinning.
+    fn on_taskbar_created_recheck(&mut self) {}
+    /// Extension hook invoked when tray presence changes so #47 can manage **Click-Through Suspension**.
+    fn on_tray_presence_changed(&mut self, _present: bool) {}
+    fn destroy_tray(&mut self) {}
+    fn destroy_renderer(&mut self);
+    fn destroy_desktop_layer(&mut self) {}
+    fn destroy_windows(&mut self);
+}
+
+fn run_with_device_recovery<B, F>(
+    backend: &mut B,
+    controller: &mut HostController,
+    mut op: F,
+) -> Result<(), UiError>
+where
+    B: HostBackend + ?Sized,
+    F: FnMut(&mut B, &mut HostController, bool) -> Result<(), RenderError>,
+{
+    match op(backend, controller, false) {
+        Ok(()) => {
+            controller.device_recovery.record_success();
+            return Ok(());
+        }
+        Err(RenderError::Fatal(err)) => return Err(err),
+        Err(RenderError::DeviceLost(reason)) => {
+            log::warn!("Direct2D/DXGI device lost ({reason}); starting silent recovery");
+        }
+    }
+
+    loop {
+        match backend.recreate_renderer() {
+            Ok(()) => match op(backend, controller, true) {
+                Ok(()) => {
+                    controller.device_recovery.record_success();
+                    log::info!("Direct2D/DXGI device recovered cleanly");
+                    return Ok(());
+                }
+                Err(RenderError::Fatal(err)) => return Err(err),
+                Err(RenderError::DeviceLost(reason)) => {
+                    let exhausted = controller.device_recovery.record_failure();
+                    log::warn!(
+                        "Direct2D/DXGI retry render lost device again ({reason}); consecutive failures = {}/{}",
+                        controller.device_recovery.consecutive_failures(),
+                        DeviceRecoveryTracker::MAX_CONSECUTIVE_FAILURES
+                    );
+                    if exhausted {
+                        return Err(UiError::DeviceLostExhausted);
+                    }
+                }
+            },
+            Err(recreate_err) => {
+                let exhausted = controller.device_recovery.record_failure();
+                log::warn!(
+                    "Direct2D/DXGI renderer recreate failed ({recreate_err}); consecutive failures = {}/{}",
+                    controller.device_recovery.consecutive_failures(),
+                    DeviceRecoveryTracker::MAX_CONSECUTIVE_FAILURES
+                );
+                if exhausted {
+                    return Err(UiError::DeviceLostExhausted);
+                }
+            }
+        }
+    }
+}
+
+fn sync_placement_for_scene_size<B: HostBackend + ?Sized>(
+    backend: &mut B,
+    controller: &mut HostController,
+) -> Result<(), RenderError> {
+    let width_dip = controller.scene().width_dip;
+    let height_dip = controller.scene().height_dip;
+    let expected_w = dip_to_px(width_dip, controller.current_dpi).max(1);
+    let expected_h = dip_to_px(height_dip, controller.current_dpi).max(1);
+
+    if controller.is_dragging() {
+        if expected_w != controller.current_rect_px.width
+            || expected_h != controller.current_rect_px.height
+        {
+            controller.pending_size_sync_after_drag = true;
+        }
+        return Ok(());
+    }
+
+    let monitors = backend.cached_monitors();
+    if monitors.is_empty() {
+        return backend.sync_window_size(width_dip, height_dip);
+    }
+
+    if expected_w == controller.current_rect_px.width
+        && expected_h == controller.current_rect_px.height
+    {
+        return Ok(());
+    }
+
+    let resolved = resize_preserving_anchor(
+        &monitors,
+        controller.current_rect_px,
+        controller.config.display_anchor.as_ref(),
+        controller.is_fallback,
+        (width_dip, height_dip),
+    );
+    controller.set_placement_state(resolved.rect_px, resolved.dpi, resolved.is_fallback);
+    backend.apply_window_placement(resolved.rect_px, resolved.dpi)
+}
+
+fn render_current_scene<B: HostBackend + ?Sized>(
+    backend: &mut B,
+    controller: &mut HostController,
+) -> bool {
+    if controller.end_session_handled {
+        return false;
+    }
+    let result = run_with_device_recovery(backend, controller, |backend, controller, _recovered| {
+        sync_placement_for_scene_size(backend, controller)?;
+        backend.render_frame(controller.scene())
+    });
+    if let Err(err) = result {
+        controller.set_fatal_error(err);
+        return true;
+    }
+    false
+}
+
+fn apply_resolved_placement<B: HostBackend + ?Sized>(
+    backend: &mut B,
+    controller: &mut HostController,
+    rect_px: PixelRect,
+    dpi: u32,
+    is_fallback: bool,
+    force_redraw: bool,
+) -> bool {
+    if controller.end_session_handled {
+        return false;
+    }
+    let prev_rect = controller.current_rect_px;
+    let prev_dpi = controller.current_dpi;
+    controller.set_placement_state(rect_px, dpi, is_fallback);
+
+    let needs_redraw = force_redraw
+        || prev_rect.width != rect_px.width
+        || prev_rect.height != rect_px.height
+        || prev_dpi != dpi;
+
+    let result = run_with_device_recovery(backend, controller, |backend, controller, recovered| {
+        backend.apply_window_placement(rect_px, dpi)?;
+        if needs_redraw || recovered {
+            if !controller.compact_visible || controller.is_render_paused() {
+                controller.surface_dirty_while_hidden = true;
+            } else {
+                backend.render_frame(controller.scene())?;
+            }
+        }
+        Ok(())
+    });
+
+    if let Err(err) = result {
+        controller.set_fatal_error(err);
+        return true;
+    }
+    false
+}
+
+fn reset_position_to_primary<B: HostBackend + ?Sized>(
+    backend: &mut B,
+    controller: &mut HostController,
+) -> bool {
+    let monitors = backend.enumerate_monitors();
+    if monitors.is_empty() {
+        controller.is_fallback = true;
+        return false;
+    }
+    let resolved = resolve_placement(
+        &monitors,
+        None,
+        (controller.scene().width_dip, controller.scene().height_dip),
+    );
+    apply_resolved_placement(
+        backend,
+        controller,
+        resolved.rect_px,
+        resolved.dpi,
+        true,
+        false,
+    )
+}
+
+fn apply_compact_visibility<B: HostBackend + ?Sized>(
+    backend: &mut B,
+    controller: &mut HostController,
+    visible: bool,
+) -> bool {
+    if controller.compact_visible == visible {
+        return false;
+    }
+    controller.compact_visible = visible;
+    if !visible {
+        let transition = controller.cancel_reveal_highlight();
+        if transition.stop_timer {
+            backend.stop_reveal_highlight_timer();
+        }
+        backend.hide_compact();
+        return false;
+    }
+    if !controller.is_render_paused()
+        && controller.flush_dirty_scene_for_show()
+        && render_current_scene(backend, controller)
+    {
+        return true;
+    }
+    backend.show_compact_no_activate();
+    false
+}
+
+fn apply_tray_transition<B: HostBackend + ?Sized>(
+    backend: &mut B,
+    controller: &mut HostController,
+    transition: TrayTransition,
+) -> bool {
+    if transition.start_retry_timer {
+        backend.start_tray_retry_timer(TRAY_RETRY_INTERVAL_MS);
+    }
+    if transition.stop_retry_timer {
+        backend.stop_tray_retry_timer();
+    }
+    if transition.retries_exhausted {
+        log::warn!(
+            "tray icon rebuild failed after {TRAY_RETRY_COUNT} retries; waiting for next TaskbarCreated"
+        );
+    }
+    let mut needs_redraw = false;
+    if transition.presence_changed {
+        let (effective_change, scene_changed) = controller.sync_click_through_for_tray_presence();
+        if let Some(enabled) = effective_change {
+            backend.apply_click_through(enabled);
+        }
+        needs_redraw = scene_changed;
+        backend.on_tray_presence_changed(controller.tray_present());
+    }
+    if let Some(notice) = transition.flush_notice {
+        backend.show_tray_balloon(&notice);
+    }
+    needs_redraw && render_current_scene(backend, controller)
+}
+
+/// Executes one wakeup message against `controller` and `backend`.
+///
+/// Returns `true` when the message loop should exit (either due to [`WakeupMessage::Exit`]
+/// or a fatal render error recorded on `controller`).
+pub fn dispatch_wakeup<B: HostBackend + ?Sized>(
+    backend: &mut B,
+    controller: &mut HostController,
+    msg: WakeupMessage,
+) -> bool {
+    if controller.end_session_handled {
+        return matches!(msg, WakeupMessage::Exit);
+    }
+    let action = controller.handle_wakeup(msg);
+    for notice in controller.drain_ready_notices() {
+        backend.show_tray_balloon(&notice);
+    }
+    if action.redraw && render_current_scene(backend, controller) {
+        return true;
+    }
+    if action.reveal {
+        backend.show_compact_no_activate();
+        backend.start_reveal_highlight_timer(REVEAL_HIGHLIGHT_TICK_MS);
+    }
+    action.exit
+}
+
+/// Handles one `150 ms` reveal-highlight blink timer tick (`timer::REVEAL_HIGHLIGHT`).
+///
+/// Updates `CompactScene::highlight_alpha`, repaints when visible, and stops the timer cleanly
+/// once the 2-flash sequence settles back to `0.0` (guaranteeing zero idle frames).
+pub fn dispatch_reveal_highlight_tick<B: HostBackend + ?Sized>(
+    backend: &mut B,
+    controller: &mut HostController,
+) -> bool {
+    let transition = controller.handle_reveal_highlight_tick();
+    if transition.stop_timer {
+        backend.stop_reveal_highlight_timer();
+    }
+    if !transition.alpha_changed || !controller.compact_visible() || controller.is_render_paused() {
+        return false;
+    }
+    if controller.rebuild_scene() {
+        return render_current_scene(backend, controller);
+    }
+    false
+}
+
+/// Executes a chosen context menu command against `controller` and `backend`.
+///
+/// Returns `true` only if a fatal render error occurred; `MenuCommand::Exit` emits
+/// `UiEvent::ExitRequested` and returns `false` so teardown waits for `request_exit()`.
+pub fn dispatch_menu_command<B: HostBackend + ?Sized>(
+    backend: &mut B,
+    controller: &mut HostController,
+    command: MenuCommand,
+) -> bool {
+    let prev_layer = controller.config().window_layer;
+    let prev_effective_click_through = controller.effective_click_through();
+    let outcome = apply_menu_command(&controller.menu_state(), command);
+    if let Some(new_config) = outcome.new_config {
+        let next_layer = new_config.window_layer;
+        let needs_redraw = controller.apply_config(new_config);
+        let next_effective_click_through = controller.effective_click_through();
+        if next_layer != prev_layer {
+            backend.apply_window_layer(next_layer);
+        }
+        if next_effective_click_through != prev_effective_click_through {
+            backend.apply_click_through(next_effective_click_through);
+        }
+        if needs_redraw && render_current_scene(backend, controller) {
+            return true;
+        }
+    }
+    for event in outcome.events {
+        controller.emit_event(event);
+    }
+    match outcome.local_action {
+        MenuLocalAction::None => false,
+        MenuLocalAction::SetCompactVisible(visible) => {
+            apply_compact_visibility(backend, controller, visible)
+        }
+        MenuLocalAction::OpenDetailView => {
+            controller.on_detail_button_clicked();
+            false
+        }
+        MenuLocalAction::ResetPositionToPrimary => reset_position_to_primary(backend, controller),
+    }
+}
+
+/// Handles `WM_ENTERSIZEMOVE` on the **Compact View** window: refreshes monitor geometry and
+/// records the drag start rectangle.
+pub fn dispatch_enter_size_move<B: HostBackend + ?Sized>(
+    backend: &mut B,
+    controller: &mut HostController,
+    rect_px: PixelRect,
+) {
+    let _ = backend.enumerate_monitors();
+    controller.handle_enter_size_move(rect_px);
+}
+
+/// Handles `WM_MOVING` on the **Compact View** window: snaps `candidate_rect_px` within `14 DIP`
+/// unless `alt_pressed` is `true`, emitting zero `ConfigChanged` events.
+pub fn dispatch_moving<B: HostBackend + ?Sized>(
+    backend: &mut B,
+    controller: &mut HostController,
+    candidate_rect_px: PixelRect,
+    alt_pressed: bool,
+) -> SnapResult {
+    let monitors = backend.cached_monitors();
+    controller.handle_moving(&monitors, candidate_rect_px, alt_pressed)
+}
+
+/// Handles `WM_EXITSIZEMOVE` on the **Compact View** window: computes the inverse `DisplayAnchor`,
+/// overwrites `config.display_anchor` (even when dragging out of **Fallback Placement**), and emits
+/// **exactly one** `UiEvent::ConfigChanged` if the window actually moved.
+///
+/// Any snapshot-driven size change deferred during the active drag is applied cleanly here at the
+/// final dragged monitor/anchor.
+pub fn dispatch_exit_size_move<B: HostBackend + ?Sized>(
+    backend: &mut B,
+    controller: &mut HostController,
+    final_rect_px: PixelRect,
+) -> bool {
+    let monitors = backend.cached_monitors();
+    let moved = controller.handle_exit_size_move(&monitors, final_rect_px);
+    if std::mem::take(&mut controller.pending_size_sync_after_drag) && !controller.end_session_handled
+    {
+        if controller.compact_visible && !controller.is_render_paused() {
+            let _ = render_current_scene(backend, controller);
+        } else {
+            let res =
+                run_with_device_recovery(backend, controller, |backend, controller, _recovered| {
+                    sync_placement_for_scene_size(backend, controller)?;
+                    controller.surface_dirty_while_hidden = true;
+                    Ok(())
+                });
+            if let Err(err) = res {
+                controller.set_fatal_error(err);
+            }
+        }
+    }
+    moved
+}
+
+/// Handles `WM_DPICHANGED` on the **Compact View** window.
+///
+/// - During an active user drag, preserves the cursor-anchored `suggested_rect_px` origin while
+///   scaling dimensions to `new_dpi` and resizing the swap chain.
+/// - Outside a drag, re-enumerates monitors and re-resolves against the saved `DisplayAnchor`
+///   without mutating it.
+pub fn dispatch_dpi_changed<B: HostBackend + ?Sized>(
+    backend: &mut B,
+    controller: &mut HostController,
+    new_dpi: u32,
+    suggested_rect_px: PixelRect,
+) -> bool {
+    let monitors = backend.enumerate_monitors();
+    let width_dip = controller.scene().width_dip;
+    let height_dip = controller.scene().height_dip;
+
+    if controller.is_dragging() {
+        let effective_dpi = new_dpi.max(96);
+        let rect = PixelRect {
+            x: suggested_rect_px.x,
+            y: suggested_rect_px.y,
+            width: dip_to_px(width_dip, effective_dpi).max(1),
+            height: dip_to_px(height_dip, effective_dpi).max(1),
+        };
+        return apply_resolved_placement(
+            backend,
+            controller,
+            rect,
+            effective_dpi,
+            controller.is_fallback,
+            true,
+        );
+    }
+
+    if !monitors.is_empty() {
+        let resolved = resolve_placement(
+            &monitors,
+            controller.config.display_anchor.as_ref(),
+            (width_dip, height_dip),
+        );
+        return apply_resolved_placement(
+            backend,
+            controller,
+            resolved.rect_px,
+            resolved.dpi,
+            resolved.is_fallback,
+            true,
+        );
+    }
+
+    let effective_dpi = new_dpi.max(96);
+    let rect = PixelRect {
+        x: suggested_rect_px.x,
+        y: suggested_rect_px.y,
+        width: dip_to_px(width_dip, effective_dpi).max(1),
+        height: dip_to_px(height_dip, effective_dpi).max(1),
+    };
+    apply_resolved_placement(
+        backend,
+        controller,
+        rect,
+        effective_dpi,
+        controller.is_fallback,
+        true,
+    )
+}
+
+/// Handles `WM_SETTINGCHANGE`: re-queries the OS light-theme preference and immediately
+/// repaints if `ThemeMode::System` resolved to a different theme while visible.
+///
+/// Returns `true` only if a fatal render error occurred.
+pub fn dispatch_setting_change<B: HostBackend + ?Sized>(
+    backend: &mut B,
+    controller: &mut HostController,
+) -> bool {
+    let is_light = backend.system_is_light_theme();
+    if controller.set_system_is_light(is_light) {
+        return render_current_scene(backend, controller);
+    }
+    false
+}
+
+/// Handles `WM_DISPLAYCHANGE`: re-enumerates monitors and re-resolves placement against the saved
+/// `DisplayAnchor` (entering **Fallback Placement** without overwriting it on disconnect, and
+/// restoring the original position on reconnect).
+pub fn dispatch_display_change<B: HostBackend + ?Sized>(
+    backend: &mut B,
+    controller: &mut HostController,
+) -> bool {
+    let monitors = backend.enumerate_monitors();
+    if monitors.is_empty() {
+        return false;
+    }
+    let resolved = resolve_placement(
+        &monitors,
+        controller.config.display_anchor.as_ref(),
+        (controller.scene().width_dip, controller.scene().height_dip),
+    );
+    apply_resolved_placement(
+        backend,
+        controller,
+        resolved.rect_px,
+        resolved.dpi,
+        resolved.is_fallback,
+        false,
+    )
+}
+
+/// Handles `WM_SETTINGCHANGE(SPI_SETWORKAREA)`: re-enumerates monitor work areas and
+/// re-resolves edge-anchored placement when the taskbar resizes, moves, or toggles auto-hide.
+pub fn dispatch_work_area_change<B: HostBackend + ?Sized>(
+    backend: &mut B,
+    controller: &mut HostController,
+) -> bool {
+    dispatch_display_change(backend, controller)
+}
+
+/// Handles a system tray left-click by toggling **Compact View** visibility.
+pub fn dispatch_tray_left_click<B: HostBackend + ?Sized>(
+    backend: &mut B,
+    controller: &mut HostController,
+) -> bool {
+    dispatch_menu_command(backend, controller, MenuCommand::ToggleCompactVisibility)
+}
+
+/// Handles a `TaskbarCreated` broadcast: invokes the desktop-layer recheck hook, attempts
+/// immediate tray re-registration, starts `5 × 500 ms` retries on failure, and synchronizes
+/// **Click-Through Suspension** when tray presence changes.
+///
+/// Returns `true` only if a fatal render error occurred while repainting the updated badge.
+pub fn dispatch_taskbar_created<B: HostBackend + ?Sized>(
+    backend: &mut B,
+    controller: &mut HostController,
+) -> bool {
+    backend.on_taskbar_created_recheck();
+    let ok = backend.try_add_tray_icon().is_ok();
+    let transition = controller.handle_taskbar_created(ok);
+    apply_tray_transition(backend, controller, transition)
+}
+
+/// Handles one `500 ms` `TaskbarCreated` retry timer tick, restoring **Click-Through** once the
+/// tray icon returns.
+///
+/// Returns `true` only if a fatal render error occurred while repainting the updated badge.
+pub fn dispatch_tray_retry_tick<B: HostBackend + ?Sized>(
+    backend: &mut B,
+    controller: &mut HostController,
+) -> bool {
+    if !controller.tray_retry_timer_active() {
+        return false;
+    }
+    let ok = backend.try_add_tray_icon().is_ok();
+    let transition = controller.handle_tray_retry_tick(ok);
+    apply_tray_transition(backend, controller, transition)
+}
+
+/// Handles `WM_ENDSESSION`: when `ending` is `true`, emits `UiEvent::ExitRequested`, discards
+/// buffered tray notices, and returns `true` so the host tears down and exits immediately.
+pub fn dispatch_end_session<B: HostBackend + ?Sized>(
+    _backend: &mut B,
+    controller: &mut HostController,
+    ending: bool,
+) -> bool {
+    if !ending {
+        return false;
+    }
+    controller.handle_end_session();
+    true
+}
+
+fn apply_pause_transition<B: HostBackend + ?Sized>(
+    backend: &mut B,
+    controller: &mut HostController,
+    transition: Option<bool>,
+) -> bool {
+    let Some(paused) = transition else {
+        return false;
+    };
+    controller.emit_event(UiEvent::PowerPauseChanged { paused });
+    if paused {
+        return false;
+    }
+
+    // Exiting Render Pause: clear snapshot dirty flag before reading the latest snapshot so
+    // concurrent updates cannot be missed, rebuild scene, and render once if visible.
+    controller
+        .shared
+        .snapshot_dirty
+        .swap(false, Ordering::AcqRel);
+    controller.latest_snapshot = controller.snapshot_slot.read_latest();
+
+    if controller.compact_visible {
+        let _ = controller.rebuild_scene();
+        controller.dirty_while_hidden = false;
+        controller.surface_dirty_while_hidden = false;
+        render_current_scene(backend, controller)
+    } else {
+        controller.dirty_while_hidden = true;
+        false
+    }
+}
+
+/// Handles `WM_WTSSESSION_CHANGE` (`WTS_SESSION_LOCK` / `WTS_SESSION_UNLOCK`).
+///
+/// Emits `UiEvent::PowerPauseChanged` only when combined **Render Pause** flips; when leaving
+/// **Render Pause**, polls the latest snapshot and renders once (unless user-hidden).
+pub fn dispatch_session_lock<B: HostBackend + ?Sized>(
+    backend: &mut B,
+    controller: &mut HostController,
+    locked: bool,
+) -> bool {
+    let transition = controller.render_pause.set_session_locked(locked);
+    apply_pause_transition(backend, controller, transition)
+}
+
+/// Handles `WM_POWERBROADCAST` system suspend/resume (`PBT_APMSUSPEND` /
+/// `PBT_APMRESUMEAUTOMATIC` / `PBT_APMRESUMESUSPEND`).
+pub fn dispatch_power_suspend<B: HostBackend + ?Sized>(
+    backend: &mut B,
+    controller: &mut HostController,
+    suspended: bool,
+) -> bool {
+    let transition = controller.render_pause.set_system_suspended(suspended);
+    apply_pause_transition(backend, controller, transition)
+}
+
+/// Handles `WM_POWERBROADCAST` (`PBT_POWERSETTINGCHANGE` for `GUID_CONSOLE_DISPLAY_STATE`).
+pub fn dispatch_display_power<B: HostBackend + ?Sized>(
+    backend: &mut B,
+    controller: &mut HostController,
+    off: bool,
+) -> bool {
+    let transition = controller.render_pause.set_display_off(off);
+    apply_pause_transition(backend, controller, transition)
+}
+
+/// Handles `WM_DEVICECHANGE`, forwarding every event verbatim as
+/// `UiEvent::DeviceTopologyChanged` with zero UI-side debouncing.
+pub fn dispatch_device_change(controller: &mut HostController) {
+    controller.emit_event(UiEvent::DeviceTopologyChanged);
+}
+
+/// Runs the full `DesktopUiHost` lifecycle against a [`HostBackend`].
+///
+/// Guarantees:
+/// - Renderer is never initialized if window creation fails (`WindowInitFailed`).
+/// - Windows are destroyed if renderer initialization fails (`RendererInitFailed`).
+/// - Renderer and windows are destroyed if tray initialization fails (`TrayInitFailed`),
+///   without calling `on_ready`.
+/// - `on_ready` executes once on the UI thread after initial frame presentation and before
+///   entering the event loop.
+/// - Tray and renderer are always destroyed before windows on exit.
+pub fn run_host_with_backend<B: HostBackend>(
+    mut backend: B,
+    initial_config: AppConfig,
+    initial_autostart: AutostartStatus,
+    snapshot_slot: Arc<dyn StateReadSlot<Option<MetricSnapshot>>>,
+    inventory_slot: Arc<dyn StateReadSlot<InventoryState>>,
+    on_ready: impl FnOnce(UiWakeupHandle),
+    on_event: impl FnMut(UiEvent) + 'static,
+) -> Result<(), UiError> {
+    let window_info = backend.init_windows(&initial_config)?;
+
+    if let Err(err) = backend.init_renderer(&window_info) {
+        backend.destroy_desktop_layer();
+        backend.destroy_windows();
+        return Err(err);
+    }
+
+    if let Err(err) = backend.init_tray() {
+        backend.destroy_renderer();
+        backend.destroy_desktop_layer();
+        backend.destroy_windows();
+        return Err(err);
+    }
+
+    let shared = Arc::new(WakeupShared::new(backend.wakeup_poster()));
+    let system_is_light = backend.system_is_light_theme();
+    let mut controller = HostController::new(
+        initial_config,
+        initial_autostart,
+        system_is_light,
+        snapshot_slot,
+        inventory_slot,
+        Box::new(on_event),
+        Arc::clone(&shared),
+    );
+
+    let initial_monitors = backend.cached_monitors();
+    let initial_render_result = if !initial_monitors.is_empty() {
+        let resolved = resolve_placement(
+            &initial_monitors,
+            controller.config().display_anchor.as_ref(),
+            (controller.scene().width_dip, controller.scene().height_dip),
+        );
+        controller.set_placement_state(resolved.rect_px, resolved.dpi, resolved.is_fallback);
+        run_with_device_recovery(&mut backend, &mut controller, |backend, controller, _| {
+            backend.apply_window_placement(resolved.rect_px, resolved.dpi)?;
+            backend.render_frame(controller.scene())
+        })
+    } else {
+        controller.set_placement_state(
+            window_info.placement,
+            window_info.dpi,
+            controller.config().display_anchor.is_none(),
+        );
+        run_with_device_recovery(&mut backend, &mut controller, |backend, controller, _| {
+            backend.sync_window_size(controller.scene().width_dip, controller.scene().height_dip)?;
+            backend.render_frame(controller.scene())
+        })
+    };
+
+    if let Err(err) = initial_render_result {
+        shared.mark_closed();
+        controller.on_exit();
+        backend.destroy_tray();
+        backend.destroy_renderer();
+        backend.destroy_desktop_layer();
+        backend.destroy_windows();
+        return Err(err);
+    }
+
+    backend.apply_window_layer(controller.config().window_layer);
+    backend.apply_click_through(controller.effective_click_through());
+    backend.show_compact_no_activate();
+    on_ready(UiWakeupHandle::from_shared(Arc::clone(&shared)));
+
+    if !shared.is_exit_requested() {
+        backend.run_event_loop(&mut controller);
+    }
+
+    shared.mark_closed();
+    controller.on_exit();
+    backend.destroy_tray();
+    backend.destroy_renderer();
+    backend.destroy_desktop_layer();
+    backend.destroy_windows();
+
+    match controller.take_fatal_error() {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn run_win32_message_loop(
+    initial_config: AppConfig,
+    initial_autostart: AutostartStatus,
+    snapshot_slot: Arc<dyn StateReadSlot<Option<MetricSnapshot>>>,
+    inventory_slot: Arc<dyn StateReadSlot<InventoryState>>,
+    on_ready: impl FnOnce(UiWakeupHandle),
+    on_event: impl FnMut(UiEvent) + 'static,
+) -> Result<(), UiError> {
+    let backend = win32::Win32HostBackend::new();
+    run_host_with_backend(
+        backend,
+        initial_config,
+        initial_autostart,
+        snapshot_slot,
+        inventory_slot,
+        on_ready,
+        on_event,
+    )
+}
+
+#[cfg(windows)]
+mod win32 {
+    use std::cell::{Cell, RefCell};
+    use std::ffi::c_void;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
+
+    use contracts::{AppConfig, WindowLayer};
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, S_FALSE, S_OK, WPARAM};
+    use windows::Win32::System::Com::{
+        COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+    };
+    use windows::Win32::UI::Shell::{NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, EndMenu, GetMessageW, HTCAPTION, HTCLIENT, MSG, PostMessageW,
+        PostQuitMessage, TranslateMessage,
+    };
+
+    use super::{
+        CompactWindowHitTest, HostBackend, HostController, WakeupMessage, WakeupPoster, WindowInfo,
+        dispatch_device_change, dispatch_display_change, dispatch_display_power,
+        dispatch_dpi_changed, dispatch_end_session, dispatch_enter_size_move,
+        dispatch_exit_size_move, dispatch_menu_command, dispatch_moving, dispatch_power_suspend,
+        dispatch_reveal_highlight_tick, dispatch_session_lock, dispatch_setting_change,
+        dispatch_taskbar_created, dispatch_tray_left_click, dispatch_tray_retry_tick,
+        dispatch_wakeup, dispatch_work_area_change,
+    };
+    use crate::UiError;
+    use crate::click_through::win32::Win32ClickThroughController;
+    use crate::compact_layout::compute_compact_layout;
+    use crate::desktop_layer::win32::DesktopLayerController;
+    use crate::menu_model::build_menu;
+    use crate::placement::MonitorDescriptor;
+    use crate::renderer::{CompactScene, RenderError};
+    use crate::renderer::win32::DCompRenderer;
+    use crate::theme::query_system_apps_use_light_theme;
+    use crate::tray::win32::{Win32Tray, show_popup_menu};
+    use crate::tray::{TRAY_ICON_ID, TrayNotice};
+    use crate::window::win32::{
+        HostDispatchTrampoline, HostWindows, Win32WindowEvent, wakeup_to_win32_msg,
+    };
+    use crate::window::{COMPACT_CARD_WIDTH_DIP, PixelRect, timer};
+
+    struct ComGuard {
+        should_uninitialize: bool,
+    }
+
+    impl ComGuard {
+        fn init_sta() -> Self {
+            // SAFETY: Single-threaded STA COM init for DirectComposition / Shell APIs on UI thread.
+            let hr = unsafe {
+                CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
+            };
+            Self {
+                should_uninitialize: hr == S_OK || hr == S_FALSE,
+            }
+        }
+    }
+
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.should_uninitialize {
+                // SAFETY: Paired with successful `CoInitializeEx` on this same thread.
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    /// Thread-safe Win32 `PostMessageW` poster with atomic HWND disconnect and
+    /// best-effort tray icon removal identity (usable synchronously from panic hooks).
+    pub(crate) struct Win32WakeupPoster {
+        host_hwnd: AtomicIsize,
+        tray_hwnd: AtomicIsize,
+        tray_icon_id: AtomicU32,
+    }
+
+    impl Win32WakeupPoster {
+        fn new() -> Self {
+            Self {
+                host_hwnd: AtomicIsize::new(0),
+                tray_hwnd: AtomicIsize::new(0),
+                tray_icon_id: AtomicU32::new(0),
+            }
+        }
+
+        fn set_host_hwnd(&self, hwnd: HWND) {
+            self.host_hwnd.store(hwnd.0 as isize, Ordering::Release);
+            self.tray_hwnd.store(hwnd.0 as isize, Ordering::Release);
+        }
+
+        fn set_tray_identity(&self, hwnd: HWND, icon_id: u32) {
+            self.tray_hwnd.store(hwnd.0 as isize, Ordering::Release);
+            self.tray_icon_id.store(icon_id, Ordering::Release);
+        }
+
+        fn clear_tray_identity(&self) {
+            self.tray_icon_id.store(0, Ordering::Release);
+        }
+
+        fn disconnect(&self) {
+            self.host_hwnd.store(0, Ordering::Release);
+            self.tray_icon_id.store(0, Ordering::Release);
+            self.tray_hwnd.store(0, Ordering::Release);
+        }
+    }
+
+    impl WakeupPoster for Win32WakeupPoster {
+        fn post(&self, msg: WakeupMessage) {
+            let raw = self.host_hwnd.load(Ordering::Acquire);
+            if raw == 0 {
+                return;
+            }
+            let hwnd = HWND(raw as *mut c_void);
+            let msg_id = wakeup_to_win32_msg(msg);
+            // SAFETY: `PostMessageW` is thread-safe and harmlessly returns an error if the
+            // target HWND is concurrently closing.
+            let _ = unsafe { PostMessageW(hwnd, msg_id, WPARAM(0), LPARAM(0)) };
+        }
+
+        fn cleanup_tray_best_effort(&self) {
+            let icon_id = self.tray_icon_id.swap(0, Ordering::AcqRel);
+            if icon_id == 0 {
+                return;
+            }
+            let raw_hwnd = self.tray_hwnd.load(Ordering::Acquire);
+            if raw_hwnd == 0 {
+                return;
+            }
+            let data = NOTIFYICONDATAW {
+                cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: HWND(raw_hwnd as *mut c_void),
+                uID: icon_id,
+                ..Default::default()
+            };
+            // SAFETY: `Shell_NotifyIconW(NIM_DELETE, ...)` is safe to invoke synchronously on any
+            // thread (including panic hooks) to avoid leaving a ghost tray icon behind.
+            let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &data) };
+        }
+    }
+
+    struct LoopContext<'a> {
+        backend: &'a mut Win32HostBackend,
+        controller: &'a mut HostController,
+    }
+
+    struct LoopState<'a> {
+        ctx: RefCell<LoopContext<'a>>,
+        host_hwnd: HWND,
+        menu_open: Cell<bool>,
+        end_session_handled: Cell<bool>,
+    }
+
+    struct MenuOpenGuard<'a>(&'a Cell<bool>);
+
+    impl Drop for MenuOpenGuard<'_> {
+        fn drop(&mut self) {
+            self.0.set(false);
+        }
+    }
+
+    fn signal_quit(menu_open: bool) {
+        if menu_open {
+            // Dismiss any active TrackPopupMenuEx modal loop so exit proceeds immediately.
+            // SAFETY: Safe on the UI thread owning the popup menu.
+            let _ = unsafe { EndMenu() };
+        }
+        // SAFETY: Signals the UI thread's `GetMessageW` loop to exit cleanly.
+        unsafe { PostQuitMessage(0) };
+    }
+
+    fn dispatch_mut<F>(state: &LoopState<'_>, f: F)
+    where
+        F: FnOnce(&mut Win32HostBackend, &mut HostController) -> bool,
+    {
+        let should_quit = match state.ctx.try_borrow_mut() {
+            Ok(mut guard) => {
+                let LoopContext {
+                    backend,
+                    controller,
+                } = &mut *guard;
+                f(backend, controller)
+            }
+            Err(_) => false,
+        };
+        if should_quit {
+            signal_quit(state.menu_open.get());
+        }
+    }
+
+    unsafe fn on_win32_window_event(ctx: *const (), event: Win32WindowEvent) -> Option<LRESULT> {
+        let state = unsafe { &*(ctx as *const LoopState<'_>) };
+        if state.end_session_handled.get() {
+            return None;
+        }
+        match event {
+            Win32WindowEvent::Wakeup(msg) => {
+                let should_quit = match state.ctx.try_borrow_mut() {
+                    Ok(mut guard) => {
+                        let LoopContext {
+                            backend,
+                            controller,
+                        } = &mut *guard;
+                        dispatch_wakeup(*backend, controller, msg)
+                    }
+                    Err(_) => {
+                        if !state.end_session_handled.get() && !state.host_hwnd.0.is_null() {
+                            log::debug!(
+                                "re-entrant wakeup {msg:?} deferred via PostMessageW while host context is borrowed"
+                            );
+                            // SAFETY: Re-posting our custom wakeup message to our own UI thread
+                            // HWND guarantees the outer message loop drains it once the borrow ends.
+                            let _ = unsafe {
+                                PostMessageW(
+                                    state.host_hwnd,
+                                    wakeup_to_win32_msg(msg),
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                )
+                            };
+                        }
+                        false
+                    }
+                };
+                if should_quit {
+                    signal_quit(state.menu_open.get());
+                }
+                None
+            }
+            Win32WindowEvent::CompactLeftClick { x_dip, y_dip } => {
+                dispatch_mut(state, |_, controller| {
+                    let _ = controller.handle_compact_click(x_dip, y_dip);
+                    false
+                });
+                None
+            }
+            Win32WindowEvent::CompactHitTest { x_dip, y_dip } => {
+                let hit = match state.ctx.try_borrow() {
+                    Ok(guard) => guard.controller.compact_hit_test(x_dip, y_dip),
+                    Err(_) => CompactWindowHitTest::Client,
+                };
+                let code = match hit {
+                    CompactWindowHitTest::Caption => HTCAPTION,
+                    CompactWindowHitTest::Client => HTCLIENT,
+                };
+                Some(LRESULT(code as isize))
+            }
+            Win32WindowEvent::EnterSizeMove { rect_px } => {
+                dispatch_mut(state, |backend, controller| {
+                    if let Some(windows) = backend.windows.as_mut() {
+                        windows.sync_observed_rect(rect_px);
+                    }
+                    dispatch_enter_size_move(backend, controller, rect_px);
+                    false
+                });
+                None
+            }
+            Win32WindowEvent::Moving {
+                rect_ptr,
+                alt_pressed,
+            } => {
+                if let Ok(mut guard) = state.ctx.try_borrow_mut() {
+                    let LoopContext {
+                        backend,
+                        controller,
+                    } = &mut *guard;
+                    // SAFETY: `rect_ptr` is a valid non-null `*mut RECT` provided by Windows for `WM_MOVING`.
+                    let raw = unsafe { *rect_ptr };
+                    let candidate = PixelRect::from_ltrb(raw.left, raw.top, raw.right, raw.bottom);
+                    let snap = dispatch_moving(*backend, controller, candidate, alt_pressed);
+                    // SAFETY: Writing snapped rectangle back into Windows' `WM_MOVING` `RECT`.
+                    unsafe {
+                        *rect_ptr = RECT {
+                            left: snap.rect_px.x,
+                            top: snap.rect_px.y,
+                            right: snap.rect_px.right(),
+                            bottom: snap.rect_px.bottom(),
+                        };
+                    }
+                    if let Some(windows) = backend.windows.as_mut() {
+                        windows.sync_observed_rect(snap.rect_px);
+                    }
+                    return Some(LRESULT(1));
+                }
+                None
+            }
+            Win32WindowEvent::ExitSizeMove { rect_px } => {
+                dispatch_mut(state, |backend, controller| {
+                    if let Some(windows) = backend.windows.as_mut() {
+                        windows.sync_observed_rect(rect_px);
+                    }
+                    let _ = dispatch_exit_size_move(backend, controller, rect_px);
+                    controller.has_fatal_error()
+                });
+                None
+            }
+            Win32WindowEvent::DpiChanged {
+                new_dpi,
+                suggested_rect_px,
+            } => {
+                dispatch_mut(state, |backend, controller| {
+                    dispatch_dpi_changed(backend, controller, new_dpi, suggested_rect_px)
+                });
+                None
+            }
+            Win32WindowEvent::DisplayChange => {
+                dispatch_mut(state, dispatch_display_change);
+                None
+            }
+            Win32WindowEvent::WorkAreaChange => {
+                dispatch_mut(state, dispatch_work_area_change);
+                None
+            }
+            Win32WindowEvent::SettingChange => {
+                dispatch_mut(state, dispatch_setting_change);
+                None
+            }
+            Win32WindowEvent::TrayLeftClick => {
+                dispatch_mut(state, dispatch_tray_left_click);
+                None
+            }
+            Win32WindowEvent::TrayContextMenu { screen_x, screen_y }
+            | Win32WindowEvent::CompactContextMenu { screen_x, screen_y } => {
+                if state.menu_open.get() {
+                    return None;
+                }
+
+                let chosen_command = {
+                    state.menu_open.set(true);
+                    let _guard = MenuOpenGuard(&state.menu_open);
+
+                    // Materialize menu entries during a short borrow, then release the RefCell
+                    // BEFORE entering Win32's nested modal loop (`TrackPopupMenuEx`) so background
+                    // wakeups and `WM_ENDSESSION` still execute cleanly while the menu is open.
+                    let menu_snapshot = match state.ctx.try_borrow() {
+                        Ok(guard) => {
+                            let host_hwnd =
+                                guard.backend.windows.as_ref().map(HostWindows::host_hwnd);
+                            host_hwnd.map(|hwnd| (hwnd, build_menu(&guard.controller.menu_state())))
+                        }
+                        Err(_) => None,
+                    };
+
+                    menu_snapshot.and_then(|(host_hwnd, entries)| {
+                        show_popup_menu(host_hwnd, screen_x, screen_y, &entries)
+                    })
+                };
+
+                if !state.end_session_handled.get()
+                    && let Some(command) = chosen_command
+                {
+                    dispatch_mut(state, |backend, controller| {
+                        dispatch_menu_command(backend, controller, command)
+                    });
+                }
+                None
+            }
+            Win32WindowEvent::TaskbarCreated => {
+                dispatch_mut(state, dispatch_taskbar_created);
+                None
+            }
+            Win32WindowEvent::Timer { timer_id } => {
+                if timer_id == timer::TRAY_RETRY {
+                    dispatch_mut(state, dispatch_tray_retry_tick);
+                } else if timer_id == timer::REVEAL_HIGHLIGHT {
+                    dispatch_mut(state, dispatch_reveal_highlight_tick);
+                }
+                None
+            }
+            Win32WindowEvent::EndSession { ending } => {
+                if !ending {
+                    return None;
+                }
+                state.end_session_handled.set(true);
+                if let Ok(mut guard) = state.ctx.try_borrow_mut() {
+                    let LoopContext {
+                        backend,
+                        controller,
+                    } = &mut *guard;
+                    if dispatch_end_session(*backend, controller, true) {
+                        // Eagerly release tray and GPU resources in case Windows terminates
+                        // the process right after WM_ENDSESSION returns.
+                        backend.destroy_tray();
+                        backend.destroy_renderer();
+                    }
+                }
+                signal_quit(state.menu_open.get());
+                None
+            }
+            Win32WindowEvent::SessionLockChanged { locked } => {
+                dispatch_mut(state, |backend, controller| {
+                    dispatch_session_lock(backend, controller, locked)
+                });
+                None
+            }
+            Win32WindowEvent::PowerSuspendChanged { suspended } => {
+                dispatch_mut(state, |backend, controller| {
+                    dispatch_power_suspend(backend, controller, suspended)
+                });
+                None
+            }
+            Win32WindowEvent::DisplayPowerChanged { off } => {
+                dispatch_mut(state, |backend, controller| {
+                    dispatch_display_power(backend, controller, off)
+                });
+                None
+            }
+            Win32WindowEvent::DeviceChange => {
+                dispatch_mut(state, |_, controller| {
+                    dispatch_device_change(controller);
+                    false
+                });
+                None
+            }
+        }
+    }
+
+    pub(crate) struct Win32HostBackend {
+        _com: ComGuard,
+        windows: Option<HostWindows>,
+        desktop_layer: Option<DesktopLayerController>,
+        click_through: Option<Win32ClickThroughController>,
+        renderer: Option<DCompRenderer>,
+        tray: Option<Win32Tray>,
+        monitors: Vec<MonitorDescriptor>,
+        poster: Arc<Win32WakeupPoster>,
+    }
+
+    impl Win32HostBackend {
+        pub(crate) fn new() -> Self {
+            Self {
+                _com: ComGuard::init_sta(),
+                windows: None,
+                desktop_layer: None,
+                click_through: None,
+                renderer: None,
+                tray: None,
+                monitors: Vec::new(),
+                poster: Arc::new(Win32WakeupPoster::new()),
+            }
+        }
+    }
+
+    impl HostBackend for Win32HostBackend {
+        fn init_windows(&mut self, config: &AppConfig) -> Result<WindowInfo, UiError> {
+            let initial_height =
+                compute_compact_layout(config, None, config.click_through).card_height_dip;
+            let (mut windows, monitors, _resolved) = HostWindows::create(
+                config.display_anchor.as_ref(),
+                COMPACT_CARD_WIDTH_DIP,
+                initial_height,
+            )?;
+            let desktop_layer = match DesktopLayerController::new(
+                windows.host_hwnd(),
+                windows.compact_hwnd(),
+                config.window_layer,
+            ) {
+                Ok(layer) => layer,
+                Err(err) => {
+                    windows.destroy();
+                    return Err(err);
+                }
+            };
+            let click_through = Win32ClickThroughController::for_hwnd(windows.compact_hwnd());
+            self.poster.set_host_hwnd(windows.host_hwnd());
+            let info = WindowInfo {
+                placement: windows.placement(),
+                dpi: windows.dpi(),
+            };
+            self.monitors = monitors;
+            self.windows = Some(windows);
+            self.desktop_layer = Some(desktop_layer);
+            self.click_through = Some(click_through);
+            Ok(info)
+        }
+
+        fn init_renderer(&mut self, window: &WindowInfo) -> Result<(), UiError> {
+            let compact_hwnd = self
+                .windows
+                .as_ref()
+                .map(HostWindows::compact_hwnd)
+                .ok_or_else(|| {
+                    UiError::RendererInitFailed(
+                        "compact window missing during renderer init".into(),
+                    )
+                })?;
+
+            let renderer = DCompRenderer::new(
+                compact_hwnd,
+                window.placement.width.max(1) as u32,
+                window.placement.height.max(1) as u32,
+                window.dpi,
+            )?;
+            self.renderer = Some(renderer);
+            Ok(())
+        }
+
+        fn recreate_renderer(&mut self) -> Result<(), UiError> {
+            // Drop the previous DCompRenderer FIRST so its IDCompositionTarget detaches cleanly
+            // from `compact_hwnd` before creating a fresh target and D3D11/D2D1/DXGI stack.
+            self.renderer = None;
+            let windows = self.windows.as_ref().ok_or_else(|| {
+                UiError::RendererInitFailed("compact window missing during renderer recreate".into())
+            })?;
+            let placement = windows.placement();
+            let renderer = DCompRenderer::new(
+                windows.compact_hwnd(),
+                placement.width.max(1) as u32,
+                placement.height.max(1) as u32,
+                windows.dpi(),
+            )?;
+            self.renderer = Some(renderer);
+            Ok(())
+        }
+
+        fn init_tray(&mut self) -> Result<(), UiError> {
+            let (host_hwnd, dpi) = self
+                .windows
+                .as_ref()
+                .map(|w| (w.host_hwnd(), w.dpi()))
+                .ok_or_else(|| {
+                    UiError::TrayInitFailed("host window missing during tray init".into())
+                })?;
+
+            let mut tray = Win32Tray::new(host_hwnd, dpi)?;
+            tray.init_with_retries()?;
+            self.poster.set_tray_identity(host_hwnd, TRAY_ICON_ID);
+            self.tray = Some(tray);
+            Ok(())
+        }
+
+        fn try_add_tray_icon(&mut self) -> Result<(), UiError> {
+            self.poster.clear_tray_identity();
+            let host_hwnd = self
+                .windows
+                .as_ref()
+                .map(HostWindows::host_hwnd)
+                .ok_or_else(|| UiError::TrayInitFailed("host window missing".into()))?;
+            let tray = self
+                .tray
+                .as_mut()
+                .ok_or_else(|| UiError::TrayInitFailed("tray not initialized".into()))?;
+            tray.try_add_icon().map_err(UiError::TrayInitFailed)?;
+            self.poster.set_tray_identity(host_hwnd, TRAY_ICON_ID);
+            Ok(())
+        }
+
+        fn show_tray_balloon(&mut self, notice: &TrayNotice) {
+            if let Some(tray) = &self.tray {
+                tray.show_balloon(notice);
+            }
+        }
+
+        fn start_tray_retry_timer(&mut self, interval_ms: u32) {
+            if let Some(windows) = &self.windows {
+                windows.start_timer(timer::TRAY_RETRY, interval_ms);
+            }
+        }
+
+        fn stop_tray_retry_timer(&mut self) {
+            if let Some(windows) = &self.windows {
+                windows.stop_timer(timer::TRAY_RETRY);
+            }
+        }
+
+        fn apply_window_layer(&mut self, layer: WindowLayer) {
+            if let Some(desktop_layer) = self.desktop_layer.as_mut() {
+                desktop_layer.apply_layer(layer);
+            }
+        }
+
+        fn apply_click_through(&mut self, enabled: bool) {
+            if let Some(click_through) = self.click_through.as_mut()
+                && let Err(err) = click_through.set_enabled(enabled)
+            {
+                log::warn!("failed to apply click-through ({enabled}): {err}");
+            }
+        }
+
+        fn start_reveal_highlight_timer(&mut self, interval_ms: u32) {
+            if let Some(windows) = &self.windows {
+                windows.start_timer(timer::REVEAL_HIGHLIGHT, interval_ms);
+            }
+        }
+
+        fn stop_reveal_highlight_timer(&mut self) {
+            if let Some(windows) = &self.windows {
+                windows.stop_timer(timer::REVEAL_HIGHLIGHT);
+            }
+        }
+
+        fn on_taskbar_created_recheck(&mut self) {
+            if let Some(desktop_layer) = self.desktop_layer.as_mut() {
+                desktop_layer.recheck_after_taskbar_created();
+            }
+        }
+
+        fn sync_window_size(&mut self, width_dip: f32, height_dip: f32) -> Result<(), RenderError> {
+            let Some(windows) = self.windows.as_mut() else {
+                return Ok(());
+            };
+            let (width_px, height_px, dpi) = windows.resize_compact(width_dip, height_dip);
+            if let Some(renderer) = self.renderer.as_mut() {
+                renderer.resize(width_px, height_px, dpi)?;
+            }
+            Ok(())
+        }
+
+        fn enumerate_monitors(&mut self) -> Vec<MonitorDescriptor> {
+            self.monitors = crate::placement::win32::enumerate_monitors();
+            self.monitors.clone()
+        }
+
+        fn cached_monitors(&mut self) -> Vec<MonitorDescriptor> {
+            if self.monitors.is_empty() {
+                self.enumerate_monitors()
+            } else {
+                self.monitors.clone()
+            }
+        }
+
+        fn apply_window_placement(&mut self, rect: PixelRect, dpi: u32) -> Result<(), RenderError> {
+            let Some(windows) = self.windows.as_mut() else {
+                return Ok(());
+            };
+            let (width_px, height_px, effective_dpi) = windows.apply_placement(rect, dpi);
+            if let Some(renderer) = self.renderer.as_mut() {
+                renderer.resize(width_px, height_px, effective_dpi)?;
+            }
+            Ok(())
+        }
+
+        fn render_frame(&mut self, scene: &CompactScene) -> Result<(), RenderError> {
+            let renderer = self.renderer.as_mut().ok_or_else(|| {
+                RenderError::Fatal(UiError::RendererInitFailed(
+                    "renderer unavailable during render_frame".into(),
+                ))
+            })?;
+            renderer.render(scene)
+        }
+
+        fn show_compact_no_activate(&mut self) {
+            if let Some(windows) = &self.windows {
+                windows.show_compact_no_activate();
+            }
+            if let Some(desktop_layer) = self.desktop_layer.as_mut() {
+                desktop_layer.sync_after_show();
+            }
+        }
+
+        fn hide_compact(&mut self) {
+            if let Some(windows) = &self.windows {
+                windows.hide_compact();
+            }
+        }
+
+        fn system_is_light_theme(&self) -> bool {
+            query_system_apps_use_light_theme()
+        }
+
+        fn wakeup_poster(&self) -> Arc<dyn WakeupPoster> {
+            self.poster.clone()
+        }
+
+        fn run_event_loop(&mut self, controller: &mut HostController) {
+            let Some((host_hwnd, compact_hwnd)) = self
+                .windows
+                .as_ref()
+                .map(|w| (w.host_hwnd(), w.compact_hwnd()))
+            else {
+                return;
+            };
+
+            let state = LoopState {
+                ctx: RefCell::new(LoopContext {
+                    backend: self,
+                    controller,
+                }),
+                host_hwnd,
+                menu_open: Cell::new(false),
+                end_session_handled: Cell::new(false),
+            };
+            let trampoline = HostDispatchTrampoline {
+                on_event: on_win32_window_event,
+                ctx: (&state as *const LoopState<'_>).cast::<()>(),
+            };
+
+            // SAFETY: `trampoline` and `state` live on this stack frame until `_guard` drops;
+            // `host_hwnd` and `compact_hwnd` are `Copy` Win32 handles (no aliasing references).
+            let _guard = unsafe {
+                HostWindows::attach_dispatch_trampoline_for_hwnds(
+                    host_hwnd,
+                    compact_hwnd,
+                    &trampoline,
+                )
+            };
+
+            let mut msg = MSG::default();
+            loop {
+                // SAFETY: Blocking wait on this thread's message queue (0% idle CPU, 0 idle frames).
+                let status = unsafe { GetMessageW(&mut msg, None, 0, 0) };
+                if status.0 <= 0 {
+                    if status.0 < 0 {
+                        log::error!("GetMessageW returned -1; exiting message loop");
+                    }
+                    break;
+                }
+                // SAFETY: Standard message dispatch on the UI thread.
+                unsafe {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+        }
+
+        fn destroy_tray(&mut self) {
+            self.stop_tray_retry_timer();
+            self.poster.clear_tray_identity();
+            if let Some(mut tray) = self.tray.take() {
+                tray.remove_icon();
+            }
+        }
+
+        fn destroy_renderer(&mut self) {
+            self.renderer = None;
+        }
+
+        fn destroy_desktop_layer(&mut self) {
+            self.desktop_layer = None;
+        }
+
+        fn destroy_windows(&mut self) {
+            self.stop_reveal_highlight_timer();
+            self.click_through = None;
+            self.desktop_layer = None;
+            self.poster.disconnect();
+            if let Some(mut windows) = self.windows.take() {
+                windows.destroy();
+            }
+        }
+    }
+}

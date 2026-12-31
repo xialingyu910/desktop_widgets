@@ -1,0 +1,17 @@
+# desktop_ui (module tier)
+
+Internal vocabulary of `crates/desktop_ui`. Refines, never redefines, the root `GLOSSARY.md`.
+
+## Language
+
+**Fallback Placement**:
+The temporary position of the **Compact View** at the primary monitor's top-right work-area corner (`16 DIP` inset), used while the monitor named by the saved **Display Anchor** is absent; it is never persisted and never replaces the saved **Display Anchor**.
+_Avoid_: Default position, reset position, recovery rect
+
+**Render Pause**:
+The combined state that is active while the session is locked, the system is suspended, or the console display is off; the **Compact View** stops repainting and the host reports only its transitions.
+_Avoid_: Sleep mode, idle state, power state
+
+**Click-Through Suspension**:
+A temporary, unpersisted override that disables **Click-Through** while no system tray icon exists, so the user is never left without a way to interact with the **Compact View**; it ends when the tray icon returns.
+_Avoid_: Click-Through reset, safe mode
