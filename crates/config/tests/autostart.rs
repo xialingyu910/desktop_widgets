@@ -271,6 +271,81 @@ fn reconcile_does_not_preempt_when_recorded_target_file_still_exists() {
 }
 
 #[test]
+fn reconcile_expands_env_vars_in_run_path_preserving_existing_and_updating_missing() {
+    let (env_var_name, base_dir) = ["TEMP", "TMP", "TMPDIR", "HOME"]
+        .into_iter()
+        .find_map(|name| {
+            let val = std::env::var(name).ok()?;
+            let path = std::path::PathBuf::from(&val);
+            path.is_dir().then_some((name, path))
+        })
+        .expect("at least one standard temp/home env var must exist");
+
+    let env_subdir = TempDir::new_in(&base_dir).expect("create temp subdir under env var");
+    let sub_name = env_subdir
+        .path()
+        .file_name()
+        .expect("subdir name")
+        .to_str()
+        .expect("valid UTF-8 subdir name");
+
+    let existing_exe = env_subdir.path().join("desktop-widgets.exe");
+    fs::write(&existing_exe, b"real-binary").expect("create existing exe under env var dir");
+
+    let new_dir = TempDir::new().expect("create new install dir");
+    let app_data = TempDir::new().expect("create temp appdata dir");
+    let current_exe = new_dir.path().join("desktop-widgets.exe");
+    let expected_current_cmd = format!("\"{}\"", current_exe.display());
+
+    // 1. Existing target referenced via %ENV_VAR% (quoted and unquoted with args) must NOT be overwritten.
+    let existing_env_commands = [
+        format!("\"%{env_var_name}%\\{sub_name}\\desktop-widgets.exe\""),
+        format!("\"%{env_var_name}%\\{sub_name}\\desktop-widgets.exe\" --minimized"),
+        format!("%{env_var_name}%\\{sub_name}\\desktop-widgets.exe --minimized"),
+    ];
+    for cmd in existing_env_commands {
+        let reg = Arc::new(MemoryRegistry::new());
+        reg.set_string(RUN_SUBKEY, VALUE_NAME, &cmd)
+            .expect("seed %ENV_VAR% Run value");
+        let service = ConfigService::with_env(TestEnv::with_registry(
+            current_exe.clone(),
+            app_data.path().to_path_buf(),
+            Arc::clone(&reg),
+        ));
+
+        let status = service
+            .reconcile_autostart_on_startup()
+            .expect("reconcile existing %ENV_VAR% target");
+        assert_eq!(status, AutostartStatus::Enabled, "for command: {cmd}");
+        assert_eq!(
+            reg.get_string(RUN_SUBKEY, VALUE_NAME).expect("read Run"),
+            Some(cmd.clone()),
+            "reconcile must preserve valid %ENV_VAR% Run path when expanded target exists: {cmd}"
+        );
+    }
+
+    // 2. Missing target referenced via %ENV_VAR% MUST reconcile to current exe.
+    let missing_env_cmd = format!("\"%{env_var_name}%\\{sub_name}\\does-not-exist.exe\"");
+    let reg = Arc::new(MemoryRegistry::new());
+    reg.set_string(RUN_SUBKEY, VALUE_NAME, &missing_env_cmd)
+        .expect("seed missing %ENV_VAR% Run value");
+    let service = ConfigService::with_env(TestEnv::with_registry(
+        current_exe,
+        app_data.path().to_path_buf(),
+        Arc::clone(&reg),
+    ));
+
+    let status = service
+        .reconcile_autostart_on_startup()
+        .expect("reconcile missing %ENV_VAR% target");
+    assert_eq!(status, AutostartStatus::Enabled);
+    assert_eq!(
+        reg.get_string(RUN_SUBKEY, VALUE_NAME).expect("read updated Run"),
+        Some(expected_current_cmd)
+    );
+}
+
+#[test]
 fn reconcile_preserves_disabled_by_system_flag_whether_target_missing_or_present() {
     let old_dir = TempDir::new().expect("create old install dir");
     let new_dir = TempDir::new().expect("create new install dir");

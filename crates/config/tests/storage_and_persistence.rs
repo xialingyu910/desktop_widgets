@@ -79,6 +79,29 @@ fn portable_mode_triggered_by_portable_marker_file_in_exe_dir() {
 }
 
 #[test]
+fn portable_directory_does_not_trigger_portable_mode() {
+    let exe_dir = TempDir::new().expect("create temp exe dir");
+    let app_data = TempDir::new().expect("create temp appdata dir");
+    fs::create_dir(exe_dir.path().join("portable")).expect("create portable subdirectory");
+
+    let service = ConfigService::with_env(TestEnv::new(
+        exe_dir.path().join("desktop-widgets.exe"),
+        app_data.path().to_path_buf(),
+    ));
+
+    let expected_standard_dir = app_data.path().join("DesktopWidgets");
+    assert_eq!(service.logs_dir(), expected_standard_dir.join("logs"));
+
+    let outcome = service
+        .load_or_init()
+        .expect("portable directory must not trigger portable mode");
+    assert_eq!(outcome.storage_mode, StorageMode::Standard);
+    assert_eq!(outcome.warning, None);
+    assert!(expected_standard_dir.join("config.toml").is_file());
+    assert!(!exe_dir.path().join("config.toml").exists());
+}
+
+#[test]
 fn storage_location_is_resolved_once_and_pinned_for_service_lifetime() {
     let exe_dir = TempDir::new().expect("create temp exe dir");
     let app_data = TempDir::new().expect("create temp appdata dir");
@@ -161,8 +184,8 @@ fn save_and_load_or_init_round_trip_all_fields_and_stamp_schema_version() {
 fn load_fills_missing_fields_with_defaults_and_ignores_unknown_fields() {
     let exe_dir = TempDir::new().expect("create temp exe dir");
     let app_data = TempDir::new().expect("create temp appdata dir");
-    let config_dir = app_data.path().join("DesktopWidgets");
-    fs::create_dir_all(&config_dir).expect("create config dir");
+    let storage_dir = app_data.path().join("DesktopWidgets");
+    fs::create_dir_all(&storage_dir).expect("create storage dir");
 
     let partial_toml = r#"
 theme = "light"
@@ -180,7 +203,7 @@ future_selector = "ignored"
 [unknown_section]
 key = "value"
 "#;
-    fs::write(config_dir.join("config.toml"), partial_toml).expect("write partial config.toml");
+    fs::write(storage_dir.join("config.toml"), partial_toml).expect("write partial config.toml");
 
     let service = ConfigService::with_env(TestEnv::new(
         exe_dir.path().join("desktop-widgets.exe"),
@@ -219,6 +242,8 @@ fn load_or_init_cleans_up_stale_tmp_file_in_storage_location() {
     fs::write(exe_dir.path().join("portable"), "").expect("seed portable marker");
     fs::write(exe_dir.path().join("config.toml.tmp"), "half written...")
         .expect("seed stale tmp file");
+    fs::write(exe_dir.path().join("config.toml.99999.7.tmp"), "half written pid tmp...")
+        .expect("seed stale unique tmp file");
 
     let service = ConfigService::with_env(TestEnv::new(
         exe_dir.path().join("desktop-widgets.exe"),
@@ -231,15 +256,93 @@ fn load_or_init_cleans_up_stale_tmp_file_in_storage_location() {
     assert_eq!(outcome.storage_mode, StorageMode::Portable);
     assert_eq!(outcome.config, AppConfig::default());
     assert!(!exe_dir.path().join("config.toml.tmp").exists());
+    assert!(!exe_dir.path().join("config.toml.99999.7.tmp").exists());
     assert!(exe_dir.path().join("config.toml").is_file());
 
-    // Also verify stale .tmp is removed when a valid config.toml already exists.
+    // Also verify stale .tmp files are removed when a valid config.toml already exists.
     fs::write(exe_dir.path().join("config.toml.tmp"), "leftover").expect("seed second stale tmp");
+    fs::write(exe_dir.path().join("config.toml.88888.3.tmp"), "leftover unique")
+        .expect("seed second stale unique tmp");
     let reloaded = service
         .load_or_init()
         .expect("load_or_init should clean stale tmp alongside existing config");
     assert_eq!(reloaded.config, AppConfig::default());
     assert!(!exe_dir.path().join("config.toml.tmp").exists());
+    assert!(!exe_dir.path().join("config.toml.88888.3.tmp").exists());
+}
+
+#[test]
+fn concurrent_saves_and_loads_never_corrupt_config_or_leave_tmp_files() {
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    let exe_dir = TempDir::new().expect("create temp exe dir");
+    let app_data = TempDir::new().expect("create temp appdata dir");
+    let service = Arc::new(ConfigService::with_env(TestEnv::new(
+        exe_dir.path().join("desktop-widgets.exe"),
+        app_data.path().to_path_buf(),
+    )));
+
+    service.load_or_init().expect("initial load_or_init");
+
+    let thread_count = 8usize;
+    let iterations = 20usize;
+    let barrier = Arc::new(Barrier::new(thread_count));
+
+    let handles: Vec<_> = (0..thread_count)
+        .map(|tid| {
+            let svc = Arc::clone(&service);
+            let bar = Arc::clone(&barrier);
+            thread::spawn(move || {
+                bar.wait();
+                let themes = [ThemeMode::System, ThemeMode::Dark, ThemeMode::Light];
+                for iter in 0..iterations {
+                    let cfg = AppConfig {
+                        theme: themes[(tid + iter) % themes.len()],
+                        locked: (tid + iter) % 2 == 0,
+                        click_through: tid % 2 == 1,
+                        selection: MetricsSelection {
+                            gpu_id: Some(format!("gpu-{tid}-{iter}")),
+                            nic_id: Some(format!("nic-{tid}")),
+                        },
+                        ..AppConfig::default()
+                    };
+                    svc.save(&cfg)
+                        .unwrap_or_else(|e| panic!("thread {tid} iter {iter} save failed: {e}"));
+                    if iter % 4 == 0 {
+                        let loaded = svc.load_or_init().unwrap_or_else(|e| {
+                            panic!("thread {tid} iter {iter} load_or_init failed: {e}")
+                        });
+                        assert_eq!(
+                            loaded.warning, None,
+                            "concurrent load must never observe corrupt config"
+                        );
+                    }
+                }
+            })
+        })
+        .collect();
+
+    for handle in handles {
+        handle.join().expect("worker thread panicked");
+    }
+
+    let storage_dir = app_data.path().join("DesktopWidgets");
+    let raw = fs::read_to_string(storage_dir.join("config.toml")).expect("read final config.toml");
+    let parsed: AppConfig = toml::from_str(&raw).expect("final config.toml must be valid TOML");
+    assert_eq!(parsed.schema_version, SCHEMA_VERSION);
+
+    let leftover_tmps: Vec<String> = fs::read_dir(&storage_dir)
+        .expect("read storage dir")
+        .filter_map(|e| {
+            let name = e.ok()?.file_name().to_string_lossy().into_owned();
+            name.ends_with(".tmp").then_some(name)
+        })
+        .collect();
+    assert!(
+        leftover_tmps.is_empty(),
+        "no leftover .tmp files should remain after concurrent saves: {leftover_tmps:?}"
+    );
 }
 
 #[test]
@@ -331,8 +434,8 @@ mod windows_atomicity {
         };
         service.save(&initial).expect("write initial config");
 
-        let config_dir = app_data.path().join("DesktopWidgets");
-        let config_path = config_dir.join("config.toml");
+        let storage_dir = app_data.path().join("DesktopWidgets");
+        let config_path = storage_dir.join("config.toml");
         let original_bytes = fs::read(&config_path).expect("read original bytes");
 
         // Hold an exclusive lock for the entire duration of save().
@@ -359,6 +462,80 @@ mod windows_atomicity {
             fs::read(&config_path).expect("read config after failed save"),
             original_bytes
         );
-        assert!(!config_dir.join("config.toml.tmp").exists());
+        let leftover_tmps: Vec<_> = fs::read_dir(&storage_dir)
+            .expect("read storage dir")
+            .filter_map(|e| {
+                let name = e.ok()?.file_name().to_string_lossy().into_owned();
+                name.ends_with(".tmp").then_some(name)
+            })
+            .collect();
+        assert!(
+            leftover_tmps.is_empty(),
+            "no leftover .tmp files should remain: {leftover_tmps:?}"
+        );
+    }
+
+    #[test]
+    fn failed_save_over_newer_schema_leaves_newer_config_intact() {
+        use contracts::SCHEMA_VERSION;
+
+        let future_version = SCHEMA_VERSION + 1;
+        let newer_schema_toml = format!(
+            "schema_version = {future_version}\ntheme = \"v2_hologram\"\nlocked = true\n"
+        );
+
+        // Test both exclusive lock (share_mode = 0) and read-shared lock without
+        // FILE_SHARE_DELETE (share_mode = 1, where backup copy runs before rename fails).
+        for share_mode in [0u32, 1u32] {
+            let exe_dir = TempDir::new().expect("create temp exe dir");
+            let app_data = TempDir::new().expect("create temp appdata dir");
+            let storage_dir = app_data.path().join("DesktopWidgets");
+            fs::create_dir_all(&storage_dir).expect("create storage dir");
+
+            let config_path = storage_dir.join("config.toml");
+            fs::write(&config_path, &newer_schema_toml).expect("seed newer-schema config.toml");
+
+            let service = ConfigService::with_env(TestEnv::new(
+                exe_dir.path().join("desktop-widgets.exe"),
+                app_data.path().to_path_buf(),
+            ));
+
+            let _lock = OpenOptions::new()
+                .read(true)
+                .share_mode(share_mode)
+                .open(&config_path)
+                .expect("lock newer-schema config.toml");
+
+            let err = service
+                .save(&AppConfig {
+                    theme: ThemeMode::Dark,
+                    ..AppConfig::default()
+                })
+                .expect_err("save over locked newer-schema config must fail");
+            assert!(matches!(err, ConfigError::Io(_)));
+
+            drop(_lock);
+
+            assert!(
+                config_path.is_file(),
+                "newer-schema config.toml must still exist on disk (share_mode={share_mode})"
+            );
+            assert_eq!(
+                fs::read_to_string(&config_path).expect("read intact newer-schema config"),
+                newer_schema_toml,
+                "newer-schema config.toml contents must be intact (share_mode={share_mode})"
+            );
+            let leftover_tmps: Vec<_> = fs::read_dir(&storage_dir)
+                .expect("read storage dir")
+                .filter_map(|e| {
+                    let name = e.ok()?.file_name().to_string_lossy().into_owned();
+                    name.ends_with(".tmp").then_some(name)
+                })
+                .collect();
+            assert!(
+                leftover_tmps.is_empty(),
+                "no leftover .tmp files should remain (share_mode={share_mode}): {leftover_tmps:?}"
+            );
+        }
     }
 }

@@ -12,6 +12,7 @@ use crate::{ConfigError, LogHandle, autostart, logging, storage};
 pub struct ConfigService<E: ConfigEnv> {
     env: E,
     storage_location: OnceLock<StorageLocation>,
+    io_lock: Mutex<()>,
     suppressed_warnings: Mutex<Vec<ConfigWarning>>,
 }
 
@@ -26,6 +27,7 @@ impl<E: ConfigEnv> ConfigService<E> {
         Self {
             env,
             storage_location: OnceLock::new(),
+            io_lock: Mutex::new(()),
             suppressed_warnings: Mutex::new(Vec::new()),
         }
     }
@@ -45,6 +47,10 @@ impl<E: ConfigEnv> ConfigService<E> {
 
     pub fn load_or_init(&self) -> Result<ConfigLoadOutcome, ConfigError> {
         let location = self.resolve_location()?;
+        let _io_guard = self
+            .io_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let result = storage::load_or_init(location)?;
         let mut suppressed = self
             .suppressed_warnings
@@ -86,6 +92,10 @@ impl<E: ConfigEnv> ConfigService<E> {
 
     pub fn save(&self, config: &AppConfig) -> Result<(), ConfigError> {
         let location = self.resolve_location()?;
+        let _io_guard = self
+            .io_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         storage::save(location, config)
     }
 

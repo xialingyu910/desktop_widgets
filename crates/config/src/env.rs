@@ -214,10 +214,12 @@ mod win_registry {
         Ok(RegKeyGuard(hkey))
     }
 
-    pub(super) fn get_string(
+    fn query_value_raw(
         subkey: &str,
         value_name: &str,
-    ) -> Result<Option<String>, ConfigError> {
+        expected_types: &[REG_VALUE_TYPE],
+        expected_label: &str,
+    ) -> Result<Option<Vec<u8>>, ConfigError> {
         let Some(key) = open_key(subkey, KEY_QUERY_VALUE)? else {
             return Ok(None);
         };
@@ -246,43 +248,39 @@ mod win_registry {
             }
         }
 
-        if value_type != REG_SZ && value_type != REG_EXPAND_SZ {
+        if !expected_types.contains(&value_type) {
             return Err(ConfigError::Registry(format!(
-                "expected REG_SZ at HKCU\\{subkey}\\{value_name}, found registry type {value_type}"
+                "expected {expected_label} at HKCU\\{subkey}\\{value_name}, found registry type {value_type}"
             )));
         }
         if byte_len == 0 {
-            return Ok(Some(String::new()));
+            return Ok(Some(Vec::new()));
         }
 
         for _ in 0..MAX_QUERY_RETRIES {
-            let u16_len = (byte_len as usize).div_ceil(2);
-            let mut buf = vec![0u16; u16_len];
-            let mut actual_bytes = u32::try_from(buf.len() * std::mem::size_of::<u16>())
-                .map_err(|_| ConfigError::Registry("registry string buffer overflow".into()))?;
+            let mut buf = vec![0u8; byte_len as usize];
+            let mut actual_bytes = byte_len;
             let mut actual_type: REG_VALUE_TYPE = 0;
-            // SAFETY: `buf` has capacity `actual_bytes` bytes for RegQueryValueExW to populate.
+            // SAFETY: `buf` has length `actual_bytes` bytes for RegQueryValueExW to populate.
             let status = unsafe {
                 RegQueryValueExW(
                     key.0,
                     name_w.as_ptr(),
                     ptr::null_mut(),
                     &mut actual_type,
-                    buf.as_mut_ptr().cast::<u8>(),
+                    buf.as_mut_ptr(),
                     &mut actual_bytes,
                 )
             };
             match status {
                 ERROR_SUCCESS => {
-                    if actual_type != REG_SZ && actual_type != REG_EXPAND_SZ {
+                    if !expected_types.contains(&actual_type) {
                         return Err(ConfigError::Registry(format!(
-                            "expected REG_SZ at HKCU\\{subkey}\\{value_name}, found registry type {actual_type}"
+                            "expected {expected_label} at HKCU\\{subkey}\\{value_name}, found registry type {actual_type}"
                         )));
                     }
-                    let units = (actual_bytes as usize) / std::mem::size_of::<u16>();
-                    let slice = &buf[..units.min(buf.len())];
-                    let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
-                    return Ok(Some(String::from_utf16_lossy(&slice[..end])));
+                    buf.truncate(actual_bytes as usize);
+                    return Ok(Some(buf));
                 }
                 ERROR_MORE_DATA => {
                     byte_len = actual_bytes;
@@ -299,6 +297,20 @@ mod win_registry {
         Err(ConfigError::Registry(format!(
             "RegQueryValueExW(HKCU\\{subkey}\\{value_name}) exceeded retry budget on ERROR_MORE_DATA"
         )))
+    }
+
+    pub(super) fn get_string(
+        subkey: &str,
+        value_name: &str,
+    ) -> Result<Option<String>, ConfigError> {
+        let Some(raw) = query_value_raw(subkey, value_name, &[REG_SZ, REG_EXPAND_SZ], "REG_SZ")?
+        else {
+            return Ok(None);
+        };
+        let (chunks, _) = raw.as_chunks::<2>();
+        let units: Vec<u16> = chunks.iter().map(|&pair| u16::from_ne_bytes(pair)).collect();
+        let end = units.iter().position(|&c| c == 0).unwrap_or(units.len());
+        Ok(Some(String::from_utf16_lossy(&units[..end])))
     }
 
     pub(super) fn set_string(
@@ -334,83 +346,7 @@ mod win_registry {
         subkey: &str,
         value_name: &str,
     ) -> Result<Option<Vec<u8>>, ConfigError> {
-        let Some(key) = open_key(subkey, KEY_QUERY_VALUE)? else {
-            return Ok(None);
-        };
-        let name_w = encode_wide(value_name, "registry value name")?;
-
-        let mut value_type: REG_VALUE_TYPE = 0;
-        let mut byte_len: u32 = 0;
-        // SAFETY: Valid HKEY, NUL-terminated UTF-16 name, and valid out-pointers for size query.
-        let status = unsafe {
-            RegQueryValueExW(
-                key.0,
-                name_w.as_ptr(),
-                ptr::null_mut(),
-                &mut value_type,
-                ptr::null_mut(),
-                &mut byte_len,
-            )
-        };
-        match status {
-            ERROR_SUCCESS => {}
-            ERROR_FILE_NOT_FOUND => return Ok(None),
-            code => {
-                return Err(ConfigError::Registry(format!(
-                    "RegQueryValueExW(HKCU\\{subkey}\\{value_name}) size query failed with Win32 error {code}"
-                )));
-            }
-        }
-
-        if value_type != REG_BINARY {
-            return Err(ConfigError::Registry(format!(
-                "expected REG_BINARY at HKCU\\{subkey}\\{value_name}, found registry type {value_type}"
-            )));
-        }
-        if byte_len == 0 {
-            return Ok(Some(Vec::new()));
-        }
-
-        for _ in 0..MAX_QUERY_RETRIES {
-            let mut buf = vec![0u8; byte_len as usize];
-            let mut actual_bytes = byte_len;
-            let mut actual_type: REG_VALUE_TYPE = 0;
-            // SAFETY: `buf` has length `actual_bytes` bytes for RegQueryValueExW to populate.
-            let status = unsafe {
-                RegQueryValueExW(
-                    key.0,
-                    name_w.as_ptr(),
-                    ptr::null_mut(),
-                    &mut actual_type,
-                    buf.as_mut_ptr(),
-                    &mut actual_bytes,
-                )
-            };
-            match status {
-                ERROR_SUCCESS => {
-                    if actual_type != REG_BINARY {
-                        return Err(ConfigError::Registry(format!(
-                            "expected REG_BINARY at HKCU\\{subkey}\\{value_name}, found registry type {actual_type}"
-                        )));
-                    }
-                    buf.truncate(actual_bytes as usize);
-                    return Ok(Some(buf));
-                }
-                ERROR_MORE_DATA => {
-                    byte_len = actual_bytes;
-                }
-                ERROR_FILE_NOT_FOUND => return Ok(None),
-                code => {
-                    return Err(ConfigError::Registry(format!(
-                        "RegQueryValueExW(HKCU\\{subkey}\\{value_name}) failed with Win32 error {code}"
-                    )));
-                }
-            }
-        }
-
-        Err(ConfigError::Registry(format!(
-            "RegQueryValueExW(HKCU\\{subkey}\\{value_name}) exceeded retry budget on ERROR_MORE_DATA"
-        )))
+        query_value_raw(subkey, value_name, &[REG_BINARY], "REG_BINARY")
     }
 
     pub(super) fn delete_value(subkey: &str, value_name: &str) -> Result<(), ConfigError> {

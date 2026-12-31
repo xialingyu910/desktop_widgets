@@ -312,6 +312,109 @@ fn writer_redacts_mac_addresses_guids_in_device_paths_and_user_profile_paths() {
     );
 }
 
+#[test]
+fn user_profile_redaction_handles_mixed_separators_and_windows_username_punctuation() {
+    let _guard = lock_logging();
+
+    let (_exe_dir, _app_data, service) = new_standard_service();
+    let handle = service
+        .init_logging(Some(LogLevel::Warn), &AppConfig::default())
+        .expect("init_logging for mixed-separator and punctuation redaction test");
+
+    log::warn!(
+        target: "redact::mixed",
+        "m1=C:/Users\\Alice\\AppData\\config.toml m2=C:\\Users/Bob/AppData/config.toml m3=C:/Users/John Doe\\AppData\\config.toml"
+    );
+    log::warn!(
+        target: "redact::punct",
+        "p1=C:\\Users\\O'Brien\\AppData\\Roaming\\DesktopWidgets\\config.toml p2=C:\\Users\\Carol (Work)\\Desktop\\w.exe p3=C:\\Users\\Smith, Jane [Admin]\\AppData\\c.toml"
+    );
+    drop(handle);
+
+    let content = fs::read_to_string(service.logs_dir().join("desktop-widgets.log"))
+        .expect("read redacted log");
+
+    for line in content.lines() {
+        assert_valid_log_line_format(line);
+    }
+
+    for leaked in [
+        "Alice",
+        "Bob",
+        "John Doe",
+        "O'Brien",
+        "Carol (Work)",
+        "Carol",
+        "Smith, Jane [Admin]",
+        "Jane",
+    ] {
+        assert!(
+            !content.contains(leaked),
+            "username {leaked:?} leaked into log:\n{content}"
+        );
+    }
+
+    assert!(
+        content.contains(r"m1=%USERPROFILE%\AppData\config.toml"),
+        "expected m1 rewrite:\n{content}"
+    );
+    assert!(
+        content.contains("m2=%USERPROFILE%/AppData/config.toml"),
+        "expected m2 rewrite:\n{content}"
+    );
+    assert!(
+        content.contains(r"m3=%USERPROFILE%\AppData\config.toml"),
+        "expected m3 rewrite:\n{content}"
+    );
+    assert!(
+        content.contains(r"p1=%USERPROFILE%\AppData\Roaming\DesktopWidgets\config.toml"),
+        "expected p1 rewrite:\n{content}"
+    );
+    assert!(
+        content.contains(r"p2=%USERPROFILE%\Desktop\w.exe"),
+        "expected p2 rewrite:\n{content}"
+    );
+    assert!(
+        content.contains(r"p3=%USERPROFILE%\AppData\c.toml"),
+        "expected p3 rewrite:\n{content}"
+    );
+}
+
+#[test]
+fn dropping_log_handle_detaches_sink_prevents_reopen_and_allows_immediate_delete() {
+    let _guard = lock_logging();
+
+    let (_exe_dir, _app_data, service) = new_standard_service();
+    let handle = service
+        .init_logging(Some(LogLevel::Warn), &AppConfig::default())
+        .expect("init_logging for drop-detach test");
+
+    log::error!(target: "drop_test", "before-drop-line");
+    drop(handle);
+
+    let log_path = service.logs_dir().join("desktop-widgets.log");
+    let content_after_drop = fs::read_to_string(&log_path).expect("read log after drop");
+    assert!(content_after_drop.contains("before-drop-line"));
+
+    // Logging after LogHandle is dropped must neither append to nor reopen the log file.
+    log::error!(target: "drop_test", "after-drop-must-not-appear");
+    assert_eq!(
+        fs::read_to_string(&log_path).expect("read log after post-drop error"),
+        content_after_drop,
+        "logging after LogHandle drop must not append to log file"
+    );
+
+    // Deleting the log file must succeed immediately on Windows (no leaked handle).
+    fs::remove_file(&log_path).expect("delete log file immediately after LogHandle drop");
+
+    // Subsequent log calls must not recreate the deleted log file.
+    log::error!(target: "drop_test", "after-delete-must-not-recreate");
+    assert!(
+        !log_path.exists(),
+        "logging after LogHandle drop must not recreate deleted log file"
+    );
+}
+
 const MAX_LOG_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_TOTAL_LOG_BYTES: u64 = 6 * 1024 * 1024;
 
@@ -585,6 +688,154 @@ fn standard_mode_unwritable_dir_returns_config_error_io_and_preserves_suppressed
         vec![ConfigWarning::SchemaTooNew { found_version: 5 }],
         "failed init_logging must not discard buffered suppressed warnings"
     );
+}
+
+#[cfg(windows)]
+#[test]
+fn rotation_retries_transient_lock_and_handles_persistent_locks_without_data_loss() {
+    use std::fs::OpenOptions;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    let _guard = lock_logging();
+
+    // Case A: transient lock on active log during rotation succeeds via bounded retry.
+    {
+        let (_exe_dir, _app_data, service) = new_standard_service();
+        let logs_dir = service.logs_dir();
+        fs::create_dir_all(&logs_dir).expect("create logs dir");
+
+        let active_path = logs_dir.join("desktop-widgets.log");
+        let seeded = format!(
+            "TRANSIENT_LOCK_MARKER\n{}",
+            "T".repeat((MAX_LOG_FILE_BYTES as usize) - 32)
+        );
+        fs::write(&active_path, &seeded).expect("seed near-limit active log");
+
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let lock_path = active_path.clone();
+        let holder = thread::spawn(move || {
+            // FILE_SHARE_READ (1): blocks rename/write briefly, released before 3x50ms retries expire.
+            let file = OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(&lock_path)
+                .expect("open active log with FILE_SHARE_READ");
+            locked_tx.send(()).expect("signal lock acquired");
+            thread::sleep(Duration::from_millis(70));
+            drop(file);
+        });
+        locked_rx.recv().expect("wait for transient lock");
+
+        let handle = service
+            .init_logging(Some(LogLevel::Warn), &AppConfig::default())
+            .expect("init_logging should wait out transient lock on rotate");
+        log::warn!(target: "rotate::transient", "post-transient-rotate");
+        drop(handle);
+        holder.join().expect("lock holder finished");
+
+        let arch1 = fs::read_to_string(logs_dir.join("desktop-widgets.log.1"))
+            .expect("transiently locked active log should rotate to .1");
+        assert!(arch1.starts_with("TRANSIENT_LOCK_MARKER"));
+        let active = fs::read_to_string(&active_path).expect("read new active log");
+        assert!(active.contains("post-transient-rotate"));
+    }
+
+    // Case B: persistent lock on active log without FILE_SHARE_DELETE (FILE_SHARE_READ | FILE_SHARE_WRITE = 3).
+    // Rename fails, so rotation copies active -> .1 before truncating active.
+    {
+        let (_exe_dir, _app_data, service) = new_standard_service();
+        let logs_dir = service.logs_dir();
+        fs::create_dir_all(&logs_dir).expect("create logs dir");
+
+        let active_path = logs_dir.join("desktop-widgets.log");
+        let seeded = format!(
+            "COPY_FALLBACK_MARKER\n{}",
+            "C".repeat((MAX_LOG_FILE_BYTES as usize) - 32)
+        );
+        fs::write(&active_path, &seeded).expect("seed near-limit active log");
+
+        let _reader_without_delete_share = OpenOptions::new()
+            .read(true)
+            .share_mode(3)
+            .open(&active_path)
+            .expect("open active log without FILE_SHARE_DELETE");
+
+        let handle = service
+            .init_logging(Some(LogLevel::Warn), &AppConfig::default())
+            .expect("init_logging with active log held without FILE_SHARE_DELETE");
+        log::warn!(target: "rotate::copy_fallback", "after-copy-fallback");
+        drop(handle);
+        drop(_reader_without_delete_share);
+
+        let arch1 = fs::read_to_string(logs_dir.join("desktop-widgets.log.1"))
+            .expect("copy fallback should preserve active log in .1");
+        assert!(
+            arch1.starts_with("COPY_FALLBACK_MARKER"),
+            "copy fallback must preserve original log data in .1"
+        );
+        let active = fs::read_to_string(&active_path).expect("read active log");
+        assert!(active.contains("after-copy-fallback"));
+        assert!(active.len() as u64 <= MAX_LOG_FILE_BYTES);
+    }
+
+    // Case C: persistent exclusive lock on .1 archive (share_mode = 0).
+    // Neither rename nor copy to .1 can succeed: active log MUST NOT be truncated,
+    // and subsequent writes must not spin-rotate on every single line.
+    {
+        let (_exe_dir, _app_data, service) = new_standard_service();
+        let logs_dir = service.logs_dir();
+        fs::create_dir_all(&logs_dir).expect("create logs dir");
+
+        let active_path = logs_dir.join("desktop-widgets.log");
+        let arch1_path = logs_dir.join("desktop-widgets.log.1");
+        let seeded = format!(
+            "PRESERVED_WHEN_ARCH1_LOCKED\n{}",
+            "P".repeat((MAX_LOG_FILE_BYTES as usize) - 40)
+        );
+        fs::write(&active_path, &seeded).expect("seed near-limit active log");
+        fs::write(&arch1_path, "LOCKED_ARCHIVE_1\n").expect("seed .1 archive");
+
+        let _arch1_lock = OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&arch1_path)
+            .expect("exclusively lock .1 archive");
+
+        let handle = service
+            .init_logging(Some(LogLevel::Warn), &AppConfig::default())
+            .expect("init_logging with locked .1");
+
+        // Emit 10 more lines; if rotation spin-retried on every line (3x50ms x 3 ops = 450ms/line),
+        // 10 lines would take >4 seconds. With backoff it finishes in milliseconds.
+        let started = Instant::now();
+        for i in 0..10 {
+            log::warn!(target: "rotate::locked_arch1", "post-lock-line-{i}");
+        }
+        let elapsed = started.elapsed();
+        drop(handle);
+        drop(_arch1_lock);
+
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "subsequent writes should not spin-rotate on every line (took {elapsed:?})"
+        );
+        let active = fs::read_to_string(&active_path).expect("read active log");
+        assert!(
+            active.starts_with("PRESERVED_WHEN_ARCH1_LOCKED"),
+            "active log must NOT be truncated when archiving to .1 fails"
+        );
+        assert!(
+            active.contains("post-lock-line-9"),
+            "subsequent writes should still append cleanly after failed rotation"
+        );
+        assert_eq!(
+            fs::read_to_string(&arch1_path).expect("read .1 archive"),
+            "LOCKED_ARCHIVE_1\n"
+        );
+    }
 }
 
 

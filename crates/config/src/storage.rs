@@ -21,6 +21,7 @@ const MAX_SHARING_RETRIES: usize = 3;
 const SHARING_RETRY_DELAY: Duration = Duration::from_millis(50);
 
 static PROBE_COUNTER: AtomicU64 = AtomicU64::new(0);
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Resolved process-wide **Storage Location** for `config.toml` and `logs\`.
 #[derive(Clone, Debug)]
@@ -43,7 +44,7 @@ impl StorageLocation {
         };
 
         let has_portable_trigger = exe_dir.join(CONFIG_FILE_NAME).is_file()
-            || exe_dir.join(PORTABLE_MARKER_NAME).exists();
+            || exe_dir.join(PORTABLE_MARKER_NAME).is_file();
         if has_portable_trigger {
             let mode = if is_dir_writable(&exe_dir) {
                 StorageMode::Portable
@@ -185,7 +186,7 @@ pub(crate) fn load_or_init(location: &StorageLocation) -> Result<LoadResult, Con
                     });
                 } else {
                     let bak_path = location.bak_path();
-                    backup_existing_config(&config_path, &bak_path)?;
+                    backup_existing_config_atomically(&location.dir, &config_path, &bak_path)?;
                     write_config_atomically(&location.dir, &default_config, false)?;
                     warnings.push(ConfigWarning::CorruptBackedUp {
                         backup_path: bak_path.display().to_string(),
@@ -220,14 +221,79 @@ pub(crate) fn load_or_init(location: &StorageLocation) -> Result<LoadResult, Con
     })
 }
 
-fn backup_existing_config(config_path: &Path, bak_path: &Path) -> Result<(), ConfigError> {
-    retry_on_sharing_violation(true, || fs::rename(config_path, bak_path)).map_err(|err| {
-        ConfigError::Io(format!(
+fn create_unique_tmp_file(dir: &Path, stem: &str) -> Result<(PathBuf, File), ConfigError> {
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = dir.join(format!("{stem}.{pid}.{seq}.tmp"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
+            Ok(file) => return Ok((tmp_path, file)),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(ConfigError::Io(format!(
+                    "failed to create {}: {err}",
+                    tmp_path.display()
+                )));
+            }
+        }
+    }
+    Err(ConfigError::Io(format!(
+        "failed to allocate unique temporary file in {}",
+        dir.display()
+    )))
+}
+
+fn write_bytes_to_unique_tmp(
+    dir: &Path,
+    stem: &str,
+    bytes: &[u8],
+) -> Result<PathBuf, ConfigError> {
+    let (tmp_path, mut tmp_file) = create_unique_tmp_file(dir, stem)?;
+    if let Err(err) = tmp_file
+        .write_all(bytes)
+        .and_then(|()| tmp_file.sync_all())
+    {
+        drop(tmp_file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(ConfigError::Io(format!(
+            "failed to write {}: {err}",
+            tmp_path.display()
+        )));
+    }
+    // Close the temporary file handle before renaming on Windows.
+    drop(tmp_file);
+    Ok(tmp_path)
+}
+
+/// Atomically snapshots `config_path` into `bak_path` via a copy + temp rename,
+/// keeping `config_path` intact on disk so a subsequent replace failure never
+/// leaves `config.toml` missing.
+fn backup_existing_config_atomically(
+    dir: &Path,
+    config_path: &Path,
+    bak_path: &Path,
+) -> Result<(), ConfigError> {
+    let existing_bytes =
+        retry_on_sharing_violation(false, || fs::read(config_path)).map_err(|err| {
+            ConfigError::Io(format!(
+                "failed to read {} for backup: {err}",
+                config_path.display()
+            ))
+        })?;
+    let bak_tmp_path = write_bytes_to_unique_tmp(dir, CONFIG_BAK_FILE_NAME, &existing_bytes)?;
+    if let Err(err) = retry_on_sharing_violation(true, || fs::rename(&bak_tmp_path, bak_path)) {
+        let _ = fs::remove_file(&bak_tmp_path);
+        return Err(ConfigError::Io(format!(
             "failed to back up {} to {}: {err}",
             config_path.display(),
             bak_path.display()
-        ))
-    })
+        )));
+    }
+    Ok(())
 }
 
 fn existing_has_newer_schema(config_path: &Path) -> Result<bool, ConfigError> {
@@ -254,13 +320,32 @@ pub(crate) fn save(location: &StorageLocation, config: &AppConfig) -> Result<(),
     write_config_atomically(&location.dir, config, backup_before_replace)
 }
 
+fn is_stale_config_tmp_name(name: &str) -> bool {
+    name == CONFIG_TMP_FILE_NAME || (name.starts_with("config.toml.") && name.ends_with(".tmp"))
+}
+
 fn cleanup_stale_tmp(dir: &Path) {
-    let tmp_path = dir.join(CONFIG_TMP_FILE_NAME);
-    let _ = retry_on_sharing_violation(true, || match fs::remove_file(&tmp_path) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(err),
-    });
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if !is_stale_config_tmp_name(name) {
+            continue;
+        }
+        if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+            continue;
+        }
+        let path = entry.path();
+        let _ = retry_on_sharing_violation(true, || match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err),
+        });
+    }
 }
 
 fn write_config_atomically(
@@ -277,29 +362,12 @@ fn write_config_atomically(
     let serialized = toml::to_string_pretty(&normalized)
         .map_err(|err| ConfigError::Io(format!("failed to serialize config.toml: {err}")))?;
 
-    let tmp_path = dir.join(CONFIG_TMP_FILE_NAME);
     let config_path = dir.join(CONFIG_FILE_NAME);
-
-    let mut tmp_file = retry_on_sharing_violation(false, || File::create(&tmp_path))
-        .map_err(|err| ConfigError::Io(format!("failed to create {}: {err}", tmp_path.display())))?;
-
-    if let Err(err) = tmp_file
-        .write_all(serialized.as_bytes())
-        .and_then(|()| tmp_file.sync_all())
-    {
-        drop(tmp_file);
-        let _ = fs::remove_file(&tmp_path);
-        return Err(ConfigError::Io(format!(
-            "failed to write {}: {err}",
-            tmp_path.display()
-        )));
-    }
-    // Close the temporary file handle before renaming on Windows.
-    drop(tmp_file);
+    let tmp_path = write_bytes_to_unique_tmp(dir, CONFIG_FILE_NAME, serialized.as_bytes())?;
 
     if backup_existing {
         let bak_path = dir.join(CONFIG_BAK_FILE_NAME);
-        if let Err(err) = backup_existing_config(&config_path, &bak_path) {
+        if let Err(err) = backup_existing_config_atomically(dir, &config_path, &bak_path) {
             let _ = fs::remove_file(&tmp_path);
             return Err(err);
         }
@@ -316,7 +384,7 @@ fn write_config_atomically(
     Ok(())
 }
 
-fn retry_on_sharing_violation<T, F>(allow_access_denied: bool, mut op: F) -> io::Result<T>
+pub(crate) fn retry_on_sharing_violation<T, F>(allow_access_denied: bool, mut op: F) -> io::Result<T>
 where
     F: FnMut() -> io::Result<T>,
 {
