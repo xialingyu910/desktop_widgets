@@ -12,15 +12,15 @@ use std::time::{Duration, Instant};
 
 use contracts::{
     AppConfig, AutostartStatus, CpuMetrics, DiskMetrics, GpuMetrics, InventoryState, MemoryMetrics,
-    MetricSnapshot, MetricValue, NetworkMetrics,
+    MetricSnapshot, MetricValue, NetworkMetrics, UiEvent,
 };
 use desktop_ui::{DesktopUiHost, StateReadSlot, UiWakeupHandle};
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, GWL_EXSTYLE, GWL_STYLE, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
-    IsWindow, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_MINIMIZEBOX,
-    WS_POPUP,
+    IsWindow, IsWindowVisible, PostMessageW, RegisterWindowMessageW, WM_ENDSESSION, WM_LBUTTONUP,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_MINIMIZEBOX, WS_POPUP,
 };
 use windows::core::w;
 
@@ -282,4 +282,129 @@ fn smoke_renders_live_metrics_and_resizes_swap_chain() {
         join.join().expect("worker panicked");
     }
     assert!(result.is_ok(), "live metric render smoke failed: {result:?}");
+}
+
+#[test]
+#[ignore = "requires interactive Windows desktop session"]
+fn smoke_tray_lifecycle_left_click_toggle_cleanup_best_effort_and_endsession() {
+    const WM_TRAY_CALLBACK: u32 = 0x8000 + 20;
+
+    let snap_slot = CountingSlot::new(None);
+    let inv_slot = CountingSlot::new(InventoryState::Loading);
+    let emitted = Arc::new(Mutex::new(Vec::<UiEvent>::new()));
+    let emitted_cb = Arc::clone(&emitted);
+
+    let mut worker: Option<thread::JoinHandle<()>> = None;
+    let mut observed_host = HWND(std::ptr::null_mut());
+    let mut observed_compact = HWND(std::ptr::null_mut());
+
+    let result = DesktopUiHost::run_message_loop(
+        AppConfig::default(),
+        AutostartStatus::Disabled,
+        snap_slot,
+        inv_slot,
+        |handle| {
+            // SAFETY: Read-only lookup of the windows just created on this UI thread.
+            unsafe {
+                observed_host = FindWindowW(w!("DesktopWidgetsHostWindow"), None)
+                    .expect("host window must exist");
+                observed_compact = FindWindowW(w!("DesktopWidgetsCompactWindow"), None)
+                    .expect("compact window must exist");
+                assert!(
+                    IsWindowVisible(observed_compact).as_bool(),
+                    "compact view must start visible"
+                );
+            }
+
+            let host_raw = observed_host.0 as usize;
+            let compact_raw = observed_compact.0 as usize;
+            let h = handle.clone();
+            worker = Some(thread::spawn(move || {
+                let host_hwnd = HWND(host_raw as *mut std::ffi::c_void);
+                let compact_hwnd = HWND(compact_raw as *mut std::ffi::c_void);
+
+                // 1. Simulate tray left-click -> hides Compact View.
+                // SAFETY: Posting tray callback message to our live host window.
+                unsafe {
+                    let _ = PostMessageW(
+                        host_hwnd,
+                        WM_TRAY_CALLBACK,
+                        WPARAM(1),
+                        LPARAM(WM_LBUTTONUP as isize),
+                    );
+                }
+                thread::sleep(Duration::from_millis(80));
+                assert!(
+                    !unsafe { IsWindowVisible(compact_hwnd).as_bool() },
+                    "tray left-click must hide compact view"
+                );
+
+                // 2. Simulate second tray left-click -> re-shows Compact View without activating.
+                unsafe {
+                    let _ = PostMessageW(
+                        host_hwnd,
+                        WM_TRAY_CALLBACK,
+                        WPARAM(1),
+                        LPARAM(WM_LBUTTONUP as isize),
+                    );
+                }
+                thread::sleep(Duration::from_millis(80));
+                unsafe {
+                    assert!(
+                        IsWindowVisible(compact_hwnd).as_bool(),
+                        "second tray left-click must re-show compact view"
+                    );
+                    assert_ne!(
+                        GetForegroundWindow(),
+                        compact_hwnd,
+                        "re-showing compact view must not steal foreground focus"
+                    );
+                }
+
+                // 3. Deliver a balloon notice and run synchronous off-thread cleanup_tray_best_effort.
+                h.show_tray_notice("Desktop Widgets", "Smoke tray lifecycle");
+                thread::sleep(Duration::from_millis(60));
+                h.cleanup_tray_best_effort();
+                // Calling cleanup_tray_best_effort a second time must remain a safe no-op.
+                h.cleanup_tray_best_effort();
+
+                // 4. Simulate TaskbarCreated broadcast -> rebuilds tray icon cleanly.
+                let taskbar_msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
+                if taskbar_msg != 0 {
+                    unsafe {
+                        let _ = PostMessageW(host_hwnd, taskbar_msg, WPARAM(0), LPARAM(0));
+                    }
+                    thread::sleep(Duration::from_millis(80));
+                }
+
+                // 5. Simulate WM_ENDSESSION(wparam=1) -> emits ExitRequested and tears down immediately.
+                unsafe {
+                    let _ = PostMessageW(host_hwnd, WM_ENDSESSION, WPARAM(1), LPARAM(0));
+                }
+
+                // Safety fallback so a regression cannot hang the test runner.
+                thread::sleep(Duration::from_millis(500));
+                h.request_exit();
+            }));
+        },
+        move |ev| {
+            emitted_cb.lock().unwrap().push(ev);
+        },
+    );
+
+    if let Some(join) = worker {
+        join.join().expect("worker panicked");
+    }
+
+    assert!(result.is_ok(), "tray lifecycle smoke failed: {result:?}");
+    assert_eq!(
+        *emitted.lock().unwrap(),
+        vec![UiEvent::ExitRequested],
+        "WM_ENDSESSION must emit UiEvent::ExitRequested"
+    );
+
+    unsafe {
+        assert!(!IsWindow(observed_compact).as_bool());
+        assert!(!IsWindow(observed_host).as_bool());
+    }
 }

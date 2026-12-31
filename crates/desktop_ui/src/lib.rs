@@ -2,8 +2,11 @@ pub(crate) mod click_through;
 mod compact_layout;
 mod format;
 mod host;
+mod icon;
+mod menu_model;
 mod renderer;
 mod theme;
+mod tray;
 mod window;
 
 use std::fmt;
@@ -38,12 +41,24 @@ pub mod test_support {
     };
     pub use crate::host::{
         HostBackend, HostController, WakeupAction, WakeupMessage, WakeupPoster, WindowInfo,
-        dispatch_wakeup, run_host_with_backend,
+        dispatch_end_session, dispatch_menu_command, dispatch_taskbar_created,
+        dispatch_tray_left_click, dispatch_tray_retry_tick, dispatch_wakeup, run_host_with_backend,
+    };
+    pub use crate::icon::{
+        EMBEDDED_ICON_SIZES, build_icon_dib_resource, select_embedded_icon_size,
+    };
+    pub use crate::menu_model::{
+        MenuCommand, MenuEntry, MenuLocalAction, MenuOutcome, MenuState, apply_menu_command,
+        build_menu,
     };
     pub use crate::renderer::{
         CompactScene, RendererBackendKind, select_d3d_device_with_fallback,
     };
     pub use crate::theme::{ResolvedTheme, Rgba, ThemePalette, resolve_theme};
+    pub use crate::tray::{
+        TRAY_ICON_ID, TRAY_RETRY_COUNT, TRAY_RETRY_INTERVAL_MS, TrayNotice, TrayState,
+        TrayTransition, encode_utf16_fixed, init_tray_with_retries,
+    };
     pub use crate::window::{
         COMPACT_CARD_BORDER_WIDTH_DIP, COMPACT_CARD_CORNER_RADIUS_DIP,
         COMPACT_CARD_DEFAULT_HEIGHT_DIP, COMPACT_CARD_WIDTH_DIP, FALLBACK_INSET_DIP, PixelRect,

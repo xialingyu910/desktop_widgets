@@ -86,6 +86,7 @@ pub fn fallback_placement_rect(
 #[cfg(windows)]
 pub(crate) mod win32 {
     use std::ptr;
+    use std::sync::atomic::{AtomicU32, Ordering};
 
     use windows::Win32::Foundation::{
         ERROR_CLASS_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM,
@@ -100,11 +101,13 @@ pub(crate) mod win32 {
         MDT_EFFECTIVE_DPI, SetProcessDpiAwarenessContext,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW,
-        IDC_ARROW, IsWindow, LoadCursorW, MA_NOACTIVATE, RegisterClassExW, SW_SHOWNOACTIVATE,
-        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-        WM_ERASEBKGND, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_PAINT, WNDCLASSEXW, WS_EX_NOACTIVATE,
-        WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP,
+        ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, DestroyWindow,
+        GWLP_USERDATA, GetCursorPos, GetWindowLongPtrW, IDC_ARROW, IsWindow, KillTimer,
+        LoadCursorW, MA_NOACTIVATE, MSGFLT_ALLOW, RegisterClassExW, RegisterWindowMessageW,
+        SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetTimer,
+        SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_CONTEXTMENU, WM_ENDSESSION, WM_ERASEBKGND,
+        WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_NCRBUTTONUP, WM_PAINT, WM_RBUTTONUP, WM_TIMER,
+        WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP,
     };
     use windows::core::{PCWSTR, w};
 
@@ -115,11 +118,28 @@ pub(crate) mod win32 {
     pub(crate) const HOST_WINDOW_CLASS: PCWSTR = w!("DesktopWidgetsHostWindow");
     pub(crate) const COMPACT_WINDOW_CLASS: PCWSTR = w!("DesktopWidgetsCompactWindow");
 
+    static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
+
+    /// Typed Win32 window events dispatched from `host_wnd_proc` and `compact_wnd_proc`
+    /// into [`crate::host`].
+    ///
+    /// Downstream slices (#44–#48) extend this enum without changing [`HostDispatchTrampoline`].
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) enum Win32WindowEvent {
+        Wakeup(WakeupMessage),
+        CompactLeftClick { x_dip: f32, y_dip: f32 },
+        CompactContextMenu { screen_x: i32, screen_y: i32 },
+        TrayLeftClick,
+        TrayContextMenu { screen_x: i32, screen_y: i32 },
+        TaskbarCreated,
+        Timer { timer_id: usize },
+        EndSession { ending: bool },
+    }
+
     /// Type-erased callback trampoline stored in `host_hwnd` and `compact_hwnd`'s `GWLP_USERDATA`
     /// for the duration of the Win32 message loop.
     pub(crate) struct HostDispatchTrampoline {
-        pub(crate) on_wakeup: unsafe fn(*const (), WakeupMessage),
-        pub(crate) on_compact_click: unsafe fn(*const (), f32, f32),
+        pub(crate) on_event: unsafe fn(*const (), Win32WindowEvent) -> Option<LRESULT>,
         pub(crate) ctx: *const (),
     }
 
@@ -134,6 +154,7 @@ pub(crate) mod win32 {
     impl HostWindows {
         pub(crate) fn create(card_width_dip: f32, card_height_dip: f32) -> Result<Self, UiError> {
             enable_per_monitor_dpi_awareness();
+            let taskbar_created_msg = register_taskbar_created_message();
 
             let hinstance = current_hinstance()?;
             register_window_class(hinstance, HOST_WINDOW_CLASS, Some(host_wnd_proc))?;
@@ -159,6 +180,14 @@ pub(crate) mod win32 {
                 )
             }
             .map_err(|e| UiError::WindowInitFailed(format!("failed to create host window: {e}")))?;
+
+            if taskbar_created_msg != 0 {
+                // Allow TaskbarCreated even if the process runs at a higher integrity level than explorer.exe.
+                // SAFETY: `host_hwnd` is valid on this thread.
+                let _ = unsafe {
+                    ChangeWindowMessageFilterEx(host_hwnd, taskbar_created_msg, MSGFLT_ALLOW, None)
+                };
+            }
 
             let (work_area, primary_dpi) = query_primary_work_area_and_dpi();
             let placement =
@@ -249,6 +278,27 @@ pub(crate) mod win32 {
             if !self.compact_hwnd.0.is_null() {
                 // SAFETY: `compact_hwnd` belongs to this UI thread; SW_SHOWNOACTIVATE never steals focus.
                 let _ = unsafe { ShowWindow(self.compact_hwnd, SW_SHOWNOACTIVATE) };
+            }
+        }
+
+        pub(crate) fn hide_compact(&self) {
+            if !self.compact_hwnd.0.is_null() {
+                // SAFETY: `compact_hwnd` belongs to this UI thread.
+                let _ = unsafe { ShowWindow(self.compact_hwnd, SW_HIDE) };
+            }
+        }
+
+        pub(crate) fn start_timer(&self, timer_id: usize, interval_ms: u32) {
+            if !self.host_hwnd.0.is_null() {
+                // SAFETY: `host_hwnd` belongs to this UI thread; `SetTimer` replaces an existing timer with the same ID.
+                let _ = unsafe { SetTimer(self.host_hwnd, timer_id, interval_ms, None) };
+            }
+        }
+
+        pub(crate) fn stop_timer(&self, timer_id: usize) {
+            if !self.host_hwnd.0.is_null() {
+                // SAFETY: `host_hwnd` belongs to this UI thread.
+                let _ = unsafe { KillTimer(self.host_hwnd, timer_id) };
             }
         }
 
@@ -350,6 +400,19 @@ pub(crate) mod win32 {
         let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     }
 
+    fn register_taskbar_created_message() -> u32 {
+        let cached = TASKBAR_CREATED_MSG.load(Ordering::Acquire);
+        if cached != 0 {
+            return cached;
+        }
+        // SAFETY: Static NUL-terminated literal.
+        let registered = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
+        if registered != 0 {
+            TASKBAR_CREATED_MSG.store(registered, Ordering::Release);
+        }
+        registered
+    }
+
     fn current_hinstance() -> Result<HINSTANCE, UiError> {
         // SAFETY: Passing `None` retrieves the current executable module handle.
         let hmodule = unsafe { GetModuleHandleW(None) }
@@ -425,6 +488,29 @@ pub(crate) mod win32 {
         }
     }
 
+    fn cursor_screen_pos() -> (i32, i32) {
+        let mut pt = POINT::default();
+        // SAFETY: Standard read-only Win32 cursor query.
+        if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+            (pt.x, pt.y)
+        } else {
+            (0, 0)
+        }
+    }
+
+    unsafe fn dispatch_trampoline(hwnd: HWND, event: Win32WindowEvent) -> Option<LRESULT> {
+        // SAFETY: `GWLP_USERDATA` is either 0 or points to a live `HostDispatchTrampoline`
+        // on the UI thread stack guarded by `DispatchTrampolineGuard`.
+        let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const HostDispatchTrampoline;
+        if ptr.is_null() {
+            return None;
+        }
+        unsafe {
+            let trampoline = &*ptr;
+            (trampoline.on_event)(trampoline.ctx, event)
+        }
+    }
+
     pub(crate) fn wakeup_to_win32_msg(msg_kind: WakeupMessage) -> u32 {
         match msg_kind {
             WakeupMessage::Snapshot => msg::WM_WAKEUP_SNAPSHOT,
@@ -455,20 +541,60 @@ pub(crate) mod win32 {
         lparam: LPARAM,
     ) -> LRESULT {
         if let Some(wakeup) = win32_msg_to_wakeup(message) {
-            // SAFETY: `GWLP_USERDATA` is either 0 or points to a live `HostDispatchTrampoline`
-            // on the UI thread stack guarded by `DispatchTrampolineGuard`.
-            let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const HostDispatchTrampoline;
-            if !ptr.is_null() {
-                unsafe {
-                    let trampoline = &*ptr;
-                    (trampoline.on_wakeup)(trampoline.ctx, wakeup);
-                }
+            unsafe {
+                let _ = dispatch_trampoline(hwnd, Win32WindowEvent::Wakeup(wakeup));
             }
             return LRESULT(0);
         }
 
-        // SAFETY: Standard Win32 default window procedure fallback.
-        unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+        let taskbar_msg = TASKBAR_CREATED_MSG.load(Ordering::Acquire);
+        if taskbar_msg != 0 && message == taskbar_msg {
+            unsafe {
+                let _ = dispatch_trampoline(hwnd, Win32WindowEvent::TaskbarCreated);
+            }
+            return LRESULT(0);
+        }
+
+        match message {
+            msg::WM_TRAY_CALLBACK => {
+                let tray_msg = (lparam.0 as u32) & 0xFFFF;
+                match tray_msg {
+                    WM_LBUTTONUP => unsafe {
+                        let _ = dispatch_trampoline(hwnd, Win32WindowEvent::TrayLeftClick);
+                    },
+                    WM_RBUTTONUP | WM_CONTEXTMENU => {
+                        let (screen_x, screen_y) = cursor_screen_pos();
+                        unsafe {
+                            let _ = dispatch_trampoline(
+                                hwnd,
+                                Win32WindowEvent::TrayContextMenu { screen_x, screen_y },
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+                LRESULT(0)
+            }
+            WM_TIMER => {
+                unsafe {
+                    let _ = dispatch_trampoline(hwnd, Win32WindowEvent::Timer { timer_id: wparam.0 });
+                }
+                LRESULT(0)
+            }
+            WM_ENDSESSION => {
+                unsafe {
+                    let _ = dispatch_trampoline(
+                        hwnd,
+                        Win32WindowEvent::EndSession {
+                            ending: wparam.0 != 0,
+                        },
+                    );
+                }
+                LRESULT(0)
+            }
+            // SAFETY: Standard Win32 default window procedure fallback.
+            _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
+        }
     }
 
     unsafe extern "system" fn compact_wnd_proc(
@@ -481,20 +607,54 @@ pub(crate) mod win32 {
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
             WM_ERASEBKGND => LRESULT(1),
             WM_LBUTTONUP => {
-                // SAFETY: `GWLP_USERDATA` is either 0 or points to a live `HostDispatchTrampoline`
-                // on the UI thread stack guarded by `DispatchTrampolineGuard`.
-                let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) }
-                    as *const HostDispatchTrampoline;
-                if !ptr.is_null() {
-                    let x_px = (lparam.0 & 0xFFFF) as i16 as f32;
-                    let y_px = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
-                    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32;
-                    let x_dip = x_px * 96.0 / dpi;
-                    let y_dip = y_px * 96.0 / dpi;
-                    unsafe {
-                        let trampoline = &*ptr;
-                        (trampoline.on_compact_click)(trampoline.ctx, x_dip, y_dip);
-                    }
+                let x_px = (lparam.0 & 0xFFFF) as i16 as f32;
+                let y_px = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+                // SAFETY: `hwnd` is a valid Compact View window on this UI thread.
+                let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32;
+                let x_dip = x_px * 96.0 / dpi;
+                let y_dip = y_px * 96.0 / dpi;
+                unsafe {
+                    let _ = dispatch_trampoline(
+                        hwnd,
+                        Win32WindowEvent::CompactLeftClick { x_dip, y_dip },
+                    );
+                }
+                LRESULT(0)
+            }
+            WM_RBUTTONUP | WM_NCRBUTTONUP => {
+                let (screen_x, screen_y) = cursor_screen_pos();
+                unsafe {
+                    let _ = dispatch_trampoline(
+                        hwnd,
+                        Win32WindowEvent::CompactContextMenu { screen_x, screen_y },
+                    );
+                }
+                LRESULT(0)
+            }
+            WM_CONTEXTMENU => {
+                let raw_x = (lparam.0 & 0xFFFF) as i16 as i32;
+                let raw_y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                let (screen_x, screen_y) = if raw_x == -1 && raw_y == -1 {
+                    cursor_screen_pos()
+                } else {
+                    (raw_x, raw_y)
+                };
+                unsafe {
+                    let _ = dispatch_trampoline(
+                        hwnd,
+                        Win32WindowEvent::CompactContextMenu { screen_x, screen_y },
+                    );
+                }
+                LRESULT(0)
+            }
+            WM_ENDSESSION => {
+                unsafe {
+                    let _ = dispatch_trampoline(
+                        hwnd,
+                        Win32WindowEvent::EndSession {
+                            ending: wparam.0 != 0,
+                        },
+                    );
                 }
                 LRESULT(0)
             }
