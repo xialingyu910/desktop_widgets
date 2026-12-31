@@ -71,8 +71,8 @@ fn find_monitor_by_path<'a>(
 fn clamp_rect_to_work_area(rect: PixelRect, work_area: PixelRect) -> PixelRect {
     let width = rect.width.max(1);
     let height = rect.height.max(1);
-    let max_x = (work_area.right() - width).max(work_area.x);
-    let max_y = (work_area.bottom() - height).max(work_area.y);
+    let max_x = work_area.right().saturating_sub(width).max(work_area.x);
+    let max_y = work_area.bottom().saturating_sub(height).max(work_area.y);
     PixelRect {
         x: rect.x.clamp(work_area.x, max_x),
         y: rect.y.clamp(work_area.y, max_y),
@@ -135,14 +135,14 @@ pub fn resolve_placement(
     let wa = monitor.work_area_px;
 
     let raw_x = if is_right_anchored(anchor.anchor) {
-        wa.right() - ox_px - width
+        wa.right().saturating_sub(ox_px).saturating_sub(width)
     } else {
-        wa.x + ox_px
+        wa.x.saturating_add(ox_px)
     };
     let raw_y = if is_bottom_anchored(anchor.anchor) {
-        wa.bottom() - oy_px - height
+        wa.bottom().saturating_sub(oy_px).saturating_sub(height)
     } else {
-        wa.y + oy_px
+        wa.y.saturating_add(oy_px)
     };
 
     let rect_px = clamp_rect_to_work_area(
@@ -255,35 +255,47 @@ pub fn snap_drag_rect(
     let monitor = &monitors[monitor_index];
     let wa = monitor.work_area_px;
     let dpi = monitor.dpi.max(1);
-    let threshold = dip_to_px(SNAP_THRESHOLD_DIP, dpi).max(0);
+    let threshold = dip_to_px(SNAP_THRESHOLD_DIP, dpi).max(0) as u32;
 
-    let dist_left = (candidate_rect_px.x - wa.x).abs();
-    let dist_right = (candidate_rect_px.right() - wa.right()).abs();
+    let dist_left = candidate_rect_px.x.abs_diff(wa.x);
+    let dist_right = candidate_rect_px.right().abs_diff(wa.right());
     let (snapped_x, h_snap) = match (dist_left <= threshold, dist_right <= threshold) {
         (true, true) => {
             if dist_left <= dist_right {
                 (wa.x, HorizontalSnap::Left)
             } else {
-                (wa.right() - candidate_rect_px.width, HorizontalSnap::Right)
+                (
+                    wa.right().saturating_sub(candidate_rect_px.width),
+                    HorizontalSnap::Right,
+                )
             }
         }
         (true, false) => (wa.x, HorizontalSnap::Left),
-        (false, true) => (wa.right() - candidate_rect_px.width, HorizontalSnap::Right),
+        (false, true) => (
+            wa.right().saturating_sub(candidate_rect_px.width),
+            HorizontalSnap::Right,
+        ),
         (false, false) => (candidate_rect_px.x, HorizontalSnap::None),
     };
 
-    let dist_top = (candidate_rect_px.y - wa.y).abs();
-    let dist_bottom = (candidate_rect_px.bottom() - wa.bottom()).abs();
+    let dist_top = candidate_rect_px.y.abs_diff(wa.y);
+    let dist_bottom = candidate_rect_px.bottom().abs_diff(wa.bottom());
     let (snapped_y, v_snap) = match (dist_top <= threshold, dist_bottom <= threshold) {
         (true, true) => {
             if dist_top <= dist_bottom {
                 (wa.y, VerticalSnap::Top)
             } else {
-                (wa.bottom() - candidate_rect_px.height, VerticalSnap::Bottom)
+                (
+                    wa.bottom().saturating_sub(candidate_rect_px.height),
+                    VerticalSnap::Bottom,
+                )
             }
         }
         (true, false) => (wa.y, VerticalSnap::Top),
-        (false, true) => (wa.bottom() - candidate_rect_px.height, VerticalSnap::Bottom),
+        (false, true) => (
+            wa.bottom().saturating_sub(candidate_rect_px.height),
+            VerticalSnap::Bottom,
+        ),
         (false, false) => (candidate_rect_px.y, VerticalSnap::None),
     };
 
@@ -316,15 +328,15 @@ pub fn anchor_from_rect(
     let dpi = monitor.dpi.max(1);
 
     let ox_px = if is_right_anchored(snapped_anchor) {
-        wa.right() - final_rect_px.right()
+        wa.right().saturating_sub(final_rect_px.right())
     } else {
-        final_rect_px.x - wa.x
+        final_rect_px.x.saturating_sub(wa.x)
     };
 
     let oy_px = if is_bottom_anchored(snapped_anchor) {
-        wa.bottom() - final_rect_px.bottom()
+        wa.bottom().saturating_sub(final_rect_px.bottom())
     } else {
-        final_rect_px.y - wa.y
+        final_rect_px.y.saturating_sub(wa.y)
     };
 
     Some(DisplayAnchor {
@@ -371,12 +383,12 @@ pub fn resize_preserving_anchor(
     let new_h = dip_to_px(new_size_dip.1, dpi).max(1);
 
     let raw_x = if is_right_anchored(edge) {
-        current_rect_px.right() - new_w
+        current_rect_px.right().saturating_sub(new_w)
     } else {
         current_rect_px.x
     };
     let raw_y = if is_bottom_anchored(edge) {
-        current_rect_px.bottom() - new_h
+        current_rect_px.bottom().saturating_sub(new_h)
     } else {
         current_rect_px.y
     };

@@ -8,7 +8,7 @@ use crate::format::{
     format_temperature_celsius, format_throughput_bytes_per_sec, format_vram_gb,
     sanitize_percent_fraction, unavailable_reason,
 };
-use crate::window::COMPACT_CARD_WIDTH_DIP;
+use crate::window::{COMPACT_CARD_DEFAULT_HEIGHT_DIP, COMPACT_CARD_WIDTH_DIP};
 
 pub const CARD_PAD_TOP_DIP: f32 = 11.0;
 pub const CARD_PAD_X_DIP: f32 = 12.0;
@@ -68,7 +68,12 @@ impl DipRect {
     }
 
     pub fn contains(&self, x: f32, y: f32) -> bool {
-        x >= self.x && x <= self.right() && y >= self.y && y <= self.bottom()
+        self.width > 0.0
+            && self.height > 0.0
+            && x >= self.x
+            && x <= self.right()
+            && y >= self.y
+            && y <= self.bottom()
     }
 }
 
@@ -180,6 +185,28 @@ pub struct CompactLayout {
 }
 
 impl CompactLayout {
+    /// Returns an empty card layout containing only default card dimensions and no rings,
+    /// throughput pills, or footer controls (used by compositor/backdrop probes).
+    #[allow(dead_code)]
+    pub fn empty_card() -> Self {
+        let zero = DipRect::new(0.0, 0.0, 0.0, 0.0);
+        Self {
+            card_width_dip: COMPACT_CARD_WIDTH_DIP,
+            card_height_dip: COMPACT_CARD_DEFAULT_HEIGHT_DIP,
+            rings: Vec::new(),
+            io_pills: Vec::new(),
+            footer: FooterLayout {
+                divider_y: None,
+                rect: zero,
+                badges: Vec::new(),
+                detail_button: DetailButtonLayout {
+                    label: "",
+                    rect: zero,
+                },
+            },
+        }
+    }
+
     /// Classifies a client-area coordinate in DIPs into an interactive hit zone.
     pub fn hit_test(&self, x_dip: f32, y_dip: f32) -> CompactHitZone {
         if self.footer.detail_button.rect.contains(x_dip, y_dip) {
@@ -228,7 +255,9 @@ impl CompactLayout {
         for badge in &self.footer.badges {
             texts.push(badge.label);
         }
-        texts.push(self.footer.detail_button.label);
+        if !self.footer.detail_button.label.is_empty() {
+            texts.push(self.footer.detail_button.label);
+        }
         texts
     }
 }

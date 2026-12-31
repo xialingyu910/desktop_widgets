@@ -74,11 +74,17 @@ impl CompactScene {
 
     #[allow(dead_code)]
     pub fn empty_card(theme: ResolvedTheme, opacity: OpacityPreset) -> Self {
-        let config = AppConfig {
+        let layout = CompactLayout::empty_card();
+        Self {
+            width_dip: layout.card_width_dip,
+            height_dip: layout.card_height_dip,
+            corner_radius_dip: COMPACT_CARD_CORNER_RADIUS_DIP,
+            border_width_dip: COMPACT_CARD_BORDER_WIDTH_DIP,
+            theme,
             opacity,
-            ..AppConfig::default()
-        };
-        Self::from_state(&config, None, theme, false, 0.0)
+            highlight_alpha: 0.0,
+            layout,
+        }
     }
 }
 
@@ -1011,19 +1017,21 @@ pub(crate) mod win32 {
                 }
 
                 let btn = &footer.detail_button;
-                let btn_rr = rounded_rect(btn.rect, 6.0, 0.5);
-                self.set_brush(palette.subtle_surface);
-                self.d2d_context.FillRoundedRectangle(&btn_rr, &self.brush);
-                self.set_brush(palette.card_border);
-                self.d2d_context
-                    .DrawRoundedRectangle(&btn_rr, &self.brush, 1.0, None);
-                self.draw_text(
-                    btn.label,
-                    &self.text.detail_btn,
-                    btn.rect,
-                    palette.text_primary,
-                    false,
-                );
+                if btn.rect.width > 0.0 && btn.rect.height > 0.0 {
+                    let btn_rr = rounded_rect(btn.rect, 6.0, 0.5);
+                    self.set_brush(palette.subtle_surface);
+                    self.d2d_context.FillRoundedRectangle(&btn_rr, &self.brush);
+                    self.set_brush(palette.card_border);
+                    self.d2d_context
+                        .DrawRoundedRectangle(&btn_rr, &self.brush, 1.0, None);
+                    self.draw_text(
+                        btn.label,
+                        &self.text.detail_btn,
+                        btn.rect,
+                        palette.text_primary,
+                        false,
+                    );
+                }
             }
         }
 

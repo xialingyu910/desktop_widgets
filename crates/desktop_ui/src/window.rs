@@ -54,19 +54,19 @@ pub struct PixelRect {
 
 impl PixelRect {
     pub const fn right(&self) -> i32 {
-        self.x + self.width
+        self.x.saturating_add(self.width)
     }
 
     pub const fn bottom(&self) -> i32 {
-        self.y + self.height
+        self.y.saturating_add(self.height)
     }
 
     pub const fn from_ltrb(left: i32, top: i32, right: i32, bottom: i32) -> Self {
         Self {
             x: left,
             y: top,
-            width: right - left,
-            height: bottom - top,
+            width: right.saturating_sub(left),
+            height: bottom.saturating_sub(top),
         }
     }
 
@@ -105,9 +105,13 @@ pub fn fallback_placement_rect(
     let height = dip_to_px(card_height_dip, dpi).max(1);
     let inset = dip_to_px(FALLBACK_INSET_DIP, dpi);
 
-    let x = (work_area.right - inset - width).max(work_area.left);
-    let max_y = (work_area.bottom - height).max(work_area.top);
-    let y = (work_area.top + inset).min(max_y);
+    let x = work_area
+        .right
+        .saturating_sub(inset)
+        .saturating_sub(width)
+        .max(work_area.left);
+    let max_y = work_area.bottom.saturating_sub(height).max(work_area.top);
+    let y = work_area.top.saturating_add(inset).min(max_y);
 
     PixelRect {
         x,
