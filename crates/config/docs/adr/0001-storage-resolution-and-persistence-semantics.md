@@ -9,3 +9,8 @@ Inside `crates/config` (`C-03@v1`), the **Storage Location** (mode, directory, w
 - **Environment-variable overrides for paths and registry keys**: trivially testable, but leaves a back door in the shipped binary.
 - **Crate-private `#[cfg(test)]` seam only**: keeps the public surface exactly at `C-03@v1`, but cannot drive black-box acceptance tests from `crates/config/tests/`; the `test-support` feature is off in production builds and follows the `metrics` precedent.
 - **Injecting a writability probe through `ConfigEnv`**: would leave the real probe untested.
+
+## Consequences
+
+- File logging is built on the `log` facade with a config-owned `log::Log` implementation (size-based rolling writer plus line-level redaction of MAC addresses, GUIDs/UUIDs and `C:\Users\<name>\` paths), chosen over `tracing` + `tracing-subscriber` and `flexi_logger` for the smallest binary and resident-memory cost. Other crates do not log yet; whether they adopt `log` is left to the parent Feature Spec (#11) or the composition slice rather than fixed here.
+- `log::set_logger` is process-global, so the first `init_logging` installs a dispatcher with a swappable sink: the public `init_logging` returns `ConfigError::Io` on a second call, while `test-support` instances may swap the sink, and logging tests run serialised.
