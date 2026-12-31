@@ -1,3 +1,4 @@
+pub(crate) mod click_through;
 mod host;
 mod renderer;
 mod theme;
@@ -13,6 +14,16 @@ use crate::host::WakeupShared;
 /// Opt-in test seam exposing internal pure-logic helpers and fault-injection hooks.
 #[cfg(feature = "test-support")]
 pub mod test_support {
+    #[cfg(windows)]
+    pub use crate::click_through::win32::{
+        DCompClickThroughProbe, Win32ClickThroughBackend, Win32ClickThroughController,
+        apply_click_through, read_click_through_active,
+    };
+    pub use crate::click_through::{
+        CLICK_THROUGH_EX_STYLE_MASK, ClickThroughBackend, ClickThroughController,
+        ClickThroughStrategy, EX_STYLE_LAYERED, EX_STYLE_TRANSPARENT,
+        compute_click_through_ex_style, is_click_through_ex_style,
+    };
     pub use crate::host::{
         HostBackend, HostController, WakeupAction, WakeupMessage, WakeupPoster, WindowInfo,
         dispatch_wakeup, run_host_with_backend,
