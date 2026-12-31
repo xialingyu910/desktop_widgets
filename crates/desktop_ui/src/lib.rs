@@ -4,6 +4,7 @@ mod format;
 mod host;
 mod icon;
 mod menu_model;
+mod placement;
 mod renderer;
 mod theme;
 mod tray;
@@ -40,9 +41,11 @@ pub mod test_support {
         sanitize_percent_fraction, unavailable_reason,
     };
     pub use crate::host::{
-        HostBackend, HostController, WakeupAction, WakeupMessage, WakeupPoster, WindowInfo,
-        dispatch_end_session, dispatch_menu_command, dispatch_taskbar_created,
-        dispatch_tray_left_click, dispatch_tray_retry_tick, dispatch_wakeup, run_host_with_backend,
+        CompactWindowHitTest, HostBackend, HostController, WakeupAction, WakeupMessage,
+        WakeupPoster, WindowInfo, dispatch_display_change, dispatch_dpi_changed,
+        dispatch_end_session, dispatch_enter_size_move, dispatch_exit_size_move,
+        dispatch_menu_command, dispatch_moving, dispatch_taskbar_created, dispatch_tray_left_click,
+        dispatch_tray_retry_tick, dispatch_wakeup, run_host_with_backend,
     };
     pub use crate::icon::{
         EMBEDDED_ICON_SIZES, build_icon_dib_resource, select_embedded_icon_size,
@@ -50,6 +53,10 @@ pub mod test_support {
     pub use crate::menu_model::{
         MenuCommand, MenuEntry, MenuLocalAction, MenuOutcome, MenuState, apply_menu_command,
         build_menu,
+    };
+    pub use crate::placement::{
+        MonitorDescriptor, ResolvedPlacement, SNAP_THRESHOLD_DIP, SnapResult, anchor_from_rect,
+        resize_preserving_anchor, resolve_placement, snap_drag_rect,
     };
     pub use crate::renderer::{
         CompactScene, RendererBackendKind, select_d3d_device_with_fallback,
@@ -62,7 +69,7 @@ pub mod test_support {
     pub use crate::window::{
         COMPACT_CARD_BORDER_WIDTH_DIP, COMPACT_CARD_CORNER_RADIUS_DIP,
         COMPACT_CARD_DEFAULT_HEIGHT_DIP, COMPACT_CARD_WIDTH_DIP, FALLBACK_INSET_DIP, PixelRect,
-        WorkAreaRect, dip_to_px, fallback_placement_rect,
+        WorkAreaRect, dip_to_px, fallback_placement_rect, px_to_dip,
     };
 }
 

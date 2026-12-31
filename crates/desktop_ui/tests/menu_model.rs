@@ -32,7 +32,7 @@ fn action_ids(entries: &[MenuEntry]) -> Vec<MenuCommand> {
 }
 
 #[test]
-fn menu_contains_only_ticket_43_items_in_expected_order() {
+fn menu_contains_shared_items_in_expected_order() {
     let state = MenuState {
         config: AppConfig::default(),
         autostart: AutostartStatus::Disabled,
@@ -45,18 +45,20 @@ fn menu_contains_only_ticket_43_items_in_expected_order() {
         vec![
             MenuCommand::ToggleCompactVisibility,
             MenuCommand::OpenDetailView,
+            MenuCommand::ToggleLocked,
+            MenuCommand::ResetPositionToPrimary,
             MenuCommand::ToggleAutostart,
             MenuCommand::OpenLogsDir,
             MenuCommand::Exit,
         ]
     );
 
-    // Separators divide the visibility/detail group, system actions group, and exit action.
+    // Separators divide visibility/detail, placement controls, system actions, and exit.
     let separator_count = entries
         .iter()
         .filter(|e| matches!(e, MenuEntry::Separator))
         .count();
-    assert_eq!(separator_count, 2);
+    assert_eq!(separator_count, 3);
 
     let (vis_label, vis_checked, vis_enabled) =
         find_action(&entries, MenuCommand::ToggleCompactVisibility);
@@ -69,6 +71,18 @@ fn menu_contains_only_ticket_43_items_in_expected_order() {
     assert_eq!(detail_label, "详细信息…");
     assert!(!detail_checked);
     assert!(detail_enabled);
+
+    let (lock_label, lock_checked, lock_enabled) =
+        find_action(&entries, MenuCommand::ToggleLocked);
+    assert_eq!(lock_label, "锁定位置");
+    assert!(!lock_checked);
+    assert!(lock_enabled);
+
+    let (reset_label, reset_checked, reset_enabled) =
+        find_action(&entries, MenuCommand::ResetPositionToPrimary);
+    assert_eq!(reset_label, "重置位置到主屏");
+    assert!(!reset_checked);
+    assert!(reset_enabled);
 
     let (logs_label, logs_checked, logs_enabled) = find_action(&entries, MenuCommand::OpenLogsDir);
     assert_eq!(logs_label, "打开日志目录");

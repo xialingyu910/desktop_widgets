@@ -2,16 +2,20 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use contracts::{AppConfig, AutostartStatus, InventoryState, MetricSnapshot, UiEvent};
+use contracts::{AppConfig, AutostartStatus, EdgeAnchor, InventoryState, MetricSnapshot, UiEvent};
 
 use crate::compact_layout::CompactHitZone;
 use crate::menu_model::{MenuCommand, MenuLocalAction, MenuState, apply_menu_command};
+use crate::placement::{
+    MonitorDescriptor, SnapResult, anchor_from_rect, resize_preserving_anchor, resolve_placement,
+    snap_drag_rect,
+};
 use crate::renderer::CompactScene;
 use crate::theme::resolve_theme;
 use crate::tray::{
     TRAY_RETRY_COUNT, TRAY_RETRY_INTERVAL_MS, TrayNotice, TrayState, TrayTransition,
 };
-use crate::window::PixelRect;
+use crate::window::{PixelRect, dip_to_px};
 use crate::{StateReadSlot, UiError, UiWakeupHandle};
 
 const MAX_QUEUED_TRAY_NOTICES: usize = 16;
@@ -154,6 +158,19 @@ pub struct WakeupAction {
     pub exit: bool,
 }
 
+/// Result of `WM_NCHITTEST` classification on the **Compact View** window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompactWindowHitTest {
+    Client,
+    Caption,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct DragSession {
+    start_rect_px: PixelRect,
+    last_snapped_anchor: EdgeAnchor,
+}
+
 /// Single-threaded UI state controller owned by the host message loop.
 pub struct HostController {
     config: AppConfig,
@@ -163,6 +180,10 @@ pub struct HostController {
     system_is_light: bool,
     effective_click_through: bool,
     highlight_alpha: f32,
+    current_rect_px: PixelRect,
+    current_dpi: u32,
+    is_fallback: bool,
+    drag_session: Option<DragSession>,
     latest_snapshot: Option<MetricSnapshot>,
     latest_inventory: InventoryState,
     tray_state: TrayState,
@@ -199,6 +220,7 @@ impl HostController {
         );
         let mut tray_state = TrayState::new();
         tray_state.mark_startup_ready();
+        let is_fallback = config.display_anchor.is_none();
 
         Self {
             config,
@@ -208,6 +230,15 @@ impl HostController {
             system_is_light,
             effective_click_through,
             highlight_alpha: 0.0,
+            current_rect_px: PixelRect {
+                x: 0,
+                y: 0,
+                width: dip_to_px(scene.width_dip, 96).max(1),
+                height: dip_to_px(scene.height_dip, 96).max(1),
+            },
+            current_dpi: 96,
+            is_fallback,
+            drag_session: None,
             latest_snapshot,
             latest_inventory,
             tray_state,
@@ -246,6 +277,124 @@ impl HostController {
     #[allow(dead_code)]
     pub fn config(&self) -> &AppConfig {
         &self.config
+    }
+
+    #[allow(dead_code)]
+    pub fn current_rect_px(&self) -> PixelRect {
+        self.current_rect_px
+    }
+
+    #[allow(dead_code)]
+    pub fn current_dpi(&self) -> u32 {
+        self.current_dpi
+    }
+
+    #[allow(dead_code)]
+    pub fn is_fallback_placement(&self) -> bool {
+        self.is_fallback
+    }
+
+    fn set_placement_state(&mut self, rect_px: PixelRect, dpi: u32, is_fallback: bool) {
+        self.current_rect_px = rect_px;
+        self.current_dpi = dpi.max(1);
+        self.is_fallback = is_fallback;
+    }
+
+    fn is_dragging(&self) -> bool {
+        self.drag_session.is_some()
+    }
+
+    /// Classifies a client-area DIP point for `WM_NCHITTEST`.
+    ///
+    /// - When `config.locked` is `true`, always returns [`CompactWindowHitTest::Client`] so
+    ///   dragging is disabled while `详细 ↗` clicks and right-click menus keep working.
+    /// - Otherwise, `CardBody` returns [`CompactWindowHitTest::Caption`] and `DetailButton`
+    ///   returns [`CompactWindowHitTest::Client`].
+    pub fn compact_hit_test(&self, x_dip: f32, y_dip: f32) -> CompactWindowHitTest {
+        if self.config.locked {
+            return CompactWindowHitTest::Client;
+        }
+        match self.scene.layout.hit_test(x_dip, y_dip) {
+            CompactHitZone::CardBody => CompactWindowHitTest::Caption,
+            CompactHitZone::DetailButton | CompactHitZone::Outside => CompactWindowHitTest::Client,
+        }
+    }
+
+    fn handle_enter_size_move(&mut self, rect_px: PixelRect) {
+        self.current_rect_px = rect_px;
+        if self.config.locked {
+            self.drag_session = None;
+            return;
+        }
+        self.drag_session = Some(DragSession {
+            start_rect_px: rect_px,
+            last_snapped_anchor: EdgeAnchor::None,
+        });
+    }
+
+    fn handle_moving(
+        &mut self,
+        monitors: &[MonitorDescriptor],
+        candidate_rect_px: PixelRect,
+        alt_pressed: bool,
+    ) -> SnapResult {
+        if self.config.locked {
+            return SnapResult {
+                rect_px: self.current_rect_px,
+                anchor: EdgeAnchor::None,
+                monitor_index: 0,
+            };
+        }
+        let start_rect = self.current_rect_px;
+        let snap = snap_drag_rect(monitors, candidate_rect_px, alt_pressed);
+        self.current_rect_px = snap.rect_px;
+        let session = self.drag_session.get_or_insert(DragSession {
+            start_rect_px: start_rect,
+            last_snapped_anchor: EdgeAnchor::None,
+        });
+        session.last_snapped_anchor = snap.anchor;
+        snap
+    }
+
+    /// Finalizes a user drag (`WM_EXITSIZEMOVE`).
+    ///
+    /// Emits **exactly one** `UiEvent::ConfigChanged` when unlocked and the window actually moved
+    /// (including when dragging out of **Fallback Placement**, which overwrites the saved anchor).
+    fn handle_exit_size_move(
+        &mut self,
+        monitors: &[MonitorDescriptor],
+        final_rect_px: PixelRect,
+    ) -> bool {
+        let session = self.drag_session.take();
+        self.current_rect_px = final_rect_px;
+        if self.config.locked {
+            return false;
+        }
+        let Some(session) = session else {
+            return false;
+        };
+        let moved = final_rect_px.x != session.start_rect_px.x
+            || final_rect_px.y != session.start_rect_px.y;
+        if !moved {
+            return false;
+        }
+
+        let Some(new_anchor) =
+            anchor_from_rect(monitors, final_rect_px, session.last_snapped_anchor)
+        else {
+            return false;
+        };
+        if let Some(mon) = monitors
+            .iter()
+            .find(|m| m.device_path.eq_ignore_ascii_case(&new_anchor.monitor_device_path))
+        {
+            self.current_dpi = mon.dpi.max(1);
+        }
+        self.config.display_anchor = Some(new_anchor);
+        self.is_fallback = false;
+        let updated = self.config.clone();
+        self.emit_event(UiEvent::ConfigChanged(updated));
+        true
     }
 
     pub fn menu_state(&self) -> MenuState {
@@ -441,6 +590,20 @@ pub trait HostBackend {
     fn sync_window_size(&mut self, _width_dip: f32, _height_dip: f32) -> Result<(), UiError> {
         Ok(())
     }
+    /// Refreshes and returns the active monitor topology.
+    ///
+    /// Returns an empty list for headless backends that do not model multi-monitor geometry.
+    fn enumerate_monitors(&mut self) -> Vec<MonitorDescriptor> {
+        Vec::new()
+    }
+    /// Returns the most recently cached monitor topology for hot-path `WM_MOVING` snapping.
+    fn cached_monitors(&mut self) -> Vec<MonitorDescriptor> {
+        self.enumerate_monitors()
+    }
+    /// Moves and resizes the **Compact View** window to `rect` and synchronizes swap-chain `dpi`.
+    fn apply_window_placement(&mut self, _rect: PixelRect, _dpi: u32) -> Result<(), UiError> {
+        Ok(())
+    }
     fn render_frame(&mut self, scene: &CompactScene) -> Result<(), UiError>;
     fn show_compact_no_activate(&mut self);
     fn hide_compact(&mut self) {}
@@ -456,19 +619,106 @@ pub trait HostBackend {
     fn destroy_windows(&mut self);
 }
 
+fn sync_placement_for_scene_size<B: HostBackend + ?Sized>(
+    backend: &mut B,
+    controller: &mut HostController,
+) -> Result<(), UiError> {
+    let width_dip = controller.scene().width_dip;
+    let height_dip = controller.scene().height_dip;
+    let expected_w = dip_to_px(width_dip, controller.current_dpi).max(1);
+    let expected_h = dip_to_px(height_dip, controller.current_dpi).max(1);
+
+    let monitors = backend.cached_monitors();
+    if monitors.is_empty() {
+        return backend.sync_window_size(width_dip, height_dip);
+    }
+
+    if expected_w == controller.current_rect_px.width
+        && expected_h == controller.current_rect_px.height
+    {
+        return Ok(());
+    }
+
+    let resolved = resize_preserving_anchor(
+        &monitors,
+        controller.current_rect_px,
+        controller.config.display_anchor.as_ref(),
+        controller.is_fallback,
+        (width_dip, height_dip),
+    );
+    controller.set_placement_state(resolved.rect_px, resolved.dpi, resolved.is_fallback);
+    backend.apply_window_placement(resolved.rect_px, resolved.dpi)
+}
+
 fn render_current_scene<B: HostBackend + ?Sized>(
     backend: &mut B,
     controller: &mut HostController,
 ) -> bool {
-    let scene = controller.scene();
-    if let Err(err) = backend
-        .sync_window_size(scene.width_dip, scene.height_dip)
-        .and_then(|()| backend.render_frame(scene))
+    if let Err(err) = sync_placement_for_scene_size(backend, controller)
+        .and_then(|()| backend.render_frame(controller.scene()))
     {
         controller.set_fatal_error(err);
         return true;
     }
     false
+}
+
+fn apply_resolved_placement<B: HostBackend + ?Sized>(
+    backend: &mut B,
+    controller: &mut HostController,
+    rect_px: PixelRect,
+    dpi: u32,
+    is_fallback: bool,
+    force_redraw: bool,
+) -> bool {
+    let prev_rect = controller.current_rect_px;
+    let prev_dpi = controller.current_dpi;
+    controller.set_placement_state(rect_px, dpi, is_fallback);
+
+    if let Err(err) = backend.apply_window_placement(rect_px, dpi) {
+        controller.set_fatal_error(err);
+        return true;
+    }
+
+    let needs_redraw = force_redraw
+        || prev_rect.width != rect_px.width
+        || prev_rect.height != rect_px.height
+        || prev_dpi != dpi;
+    if needs_redraw {
+        if controller.compact_visible {
+            if let Err(err) = backend.render_frame(controller.scene()) {
+                controller.set_fatal_error(err);
+                return true;
+            }
+        } else {
+            controller.dirty_while_hidden = true;
+        }
+    }
+    false
+}
+
+fn reset_position_to_primary<B: HostBackend + ?Sized>(
+    backend: &mut B,
+    controller: &mut HostController,
+) -> bool {
+    let monitors = backend.enumerate_monitors();
+    if monitors.is_empty() {
+        controller.is_fallback = true;
+        return false;
+    }
+    let resolved = resolve_placement(
+        &monitors,
+        None,
+        (controller.scene().width_dip, controller.scene().height_dip),
+    );
+    apply_resolved_placement(
+        backend,
+        controller,
+        resolved.rect_px,
+        resolved.dpi,
+        true,
+        false,
+    )
 }
 
 fn apply_compact_visibility<B: HostBackend + ?Sized>(
@@ -565,7 +815,136 @@ pub fn dispatch_menu_command<B: HostBackend + ?Sized>(
             controller.on_detail_button_clicked();
             false
         }
+        MenuLocalAction::ResetPositionToPrimary => reset_position_to_primary(backend, controller),
     }
+}
+
+/// Handles `WM_ENTERSIZEMOVE` on the **Compact View** window: refreshes monitor geometry and
+/// records the drag start rectangle.
+pub fn dispatch_enter_size_move<B: HostBackend + ?Sized>(
+    backend: &mut B,
+    controller: &mut HostController,
+    rect_px: PixelRect,
+) {
+    let _ = backend.enumerate_monitors();
+    controller.handle_enter_size_move(rect_px);
+}
+
+/// Handles `WM_MOVING` on the **Compact View** window: snaps `candidate_rect_px` within `14 DIP`
+/// unless `alt_pressed` is `true`, emitting zero `ConfigChanged` events.
+pub fn dispatch_moving<B: HostBackend + ?Sized>(
+    backend: &mut B,
+    controller: &mut HostController,
+    candidate_rect_px: PixelRect,
+    alt_pressed: bool,
+) -> SnapResult {
+    let monitors = backend.cached_monitors();
+    controller.handle_moving(&monitors, candidate_rect_px, alt_pressed)
+}
+
+/// Handles `WM_EXITSIZEMOVE` on the **Compact View** window: computes the inverse `DisplayAnchor`,
+/// overwrites `config.display_anchor` (even when dragging out of **Fallback Placement**), and emits
+/// **exactly one** `UiEvent::ConfigChanged` if the window actually moved.
+pub fn dispatch_exit_size_move<B: HostBackend + ?Sized>(
+    backend: &mut B,
+    controller: &mut HostController,
+    final_rect_px: PixelRect,
+) -> bool {
+    let monitors = backend.cached_monitors();
+    controller.handle_exit_size_move(&monitors, final_rect_px)
+}
+
+/// Handles `WM_DPICHANGED` on the **Compact View** window.
+///
+/// - During an active user drag, preserves the cursor-anchored `suggested_rect_px` origin while
+///   scaling dimensions to `new_dpi` and resizing the swap chain.
+/// - Outside a drag, re-enumerates monitors and re-resolves against the saved `DisplayAnchor`
+///   without mutating it.
+pub fn dispatch_dpi_changed<B: HostBackend + ?Sized>(
+    backend: &mut B,
+    controller: &mut HostController,
+    new_dpi: u32,
+    suggested_rect_px: PixelRect,
+) -> bool {
+    let monitors = backend.enumerate_monitors();
+    let width_dip = controller.scene().width_dip;
+    let height_dip = controller.scene().height_dip;
+
+    if controller.is_dragging() {
+        let effective_dpi = new_dpi.max(96);
+        let rect = PixelRect {
+            x: suggested_rect_px.x,
+            y: suggested_rect_px.y,
+            width: dip_to_px(width_dip, effective_dpi).max(1),
+            height: dip_to_px(height_dip, effective_dpi).max(1),
+        };
+        return apply_resolved_placement(
+            backend,
+            controller,
+            rect,
+            effective_dpi,
+            controller.is_fallback,
+            true,
+        );
+    }
+
+    if !monitors.is_empty() {
+        let resolved = resolve_placement(
+            &monitors,
+            controller.config.display_anchor.as_ref(),
+            (width_dip, height_dip),
+        );
+        return apply_resolved_placement(
+            backend,
+            controller,
+            resolved.rect_px,
+            resolved.dpi,
+            resolved.is_fallback,
+            true,
+        );
+    }
+
+    let effective_dpi = new_dpi.max(96);
+    let rect = PixelRect {
+        x: suggested_rect_px.x,
+        y: suggested_rect_px.y,
+        width: dip_to_px(width_dip, effective_dpi).max(1),
+        height: dip_to_px(height_dip, effective_dpi).max(1),
+    };
+    apply_resolved_placement(
+        backend,
+        controller,
+        rect,
+        effective_dpi,
+        controller.is_fallback,
+        true,
+    )
+}
+
+/// Handles `WM_DISPLAYCHANGE`: re-enumerates monitors and re-resolves placement against the saved
+/// `DisplayAnchor` (entering **Fallback Placement** without overwriting it on disconnect, and
+/// restoring the original position on reconnect).
+pub fn dispatch_display_change<B: HostBackend + ?Sized>(
+    backend: &mut B,
+    controller: &mut HostController,
+) -> bool {
+    let monitors = backend.enumerate_monitors();
+    if monitors.is_empty() {
+        return false;
+    }
+    let resolved = resolve_placement(
+        &monitors,
+        controller.config.display_anchor.as_ref(),
+        (controller.scene().width_dip, controller.scene().height_dip),
+    );
+    apply_resolved_placement(
+        backend,
+        controller,
+        resolved.rect_px,
+        resolved.dpi,
+        resolved.is_fallback,
+        false,
+    )
 }
 
 /// Handles a system tray left-click by toggling **Compact View** visibility.
@@ -659,10 +1038,29 @@ pub fn run_host_with_backend<B: HostBackend>(
         Arc::clone(&shared),
     );
 
-    if let Err(err) = backend
-        .sync_window_size(controller.scene().width_dip, controller.scene().height_dip)
-        .and_then(|()| backend.render_frame(controller.scene()))
-    {
+    let initial_monitors = backend.cached_monitors();
+    let initial_render_result = if !initial_monitors.is_empty() {
+        let resolved = resolve_placement(
+            &initial_monitors,
+            controller.config().display_anchor.as_ref(),
+            (controller.scene().width_dip, controller.scene().height_dip),
+        );
+        controller.set_placement_state(resolved.rect_px, resolved.dpi, resolved.is_fallback);
+        backend
+            .apply_window_placement(resolved.rect_px, resolved.dpi)
+            .and_then(|()| backend.render_frame(controller.scene()))
+    } else {
+        controller.set_placement_state(
+            window_info.placement,
+            window_info.dpi,
+            controller.config().display_anchor.is_none(),
+        );
+        backend
+            .sync_window_size(controller.scene().width_dip, controller.scene().height_dip)
+            .and_then(|()| backend.render_frame(controller.scene()))
+    };
+
+    if let Err(err) = initial_render_result {
         shared.mark_closed();
         controller.on_exit();
         backend.destroy_tray();
@@ -719,24 +1117,27 @@ mod win32 {
     use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 
     use contracts::AppConfig;
-    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, S_FALSE, S_OK, WPARAM};
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, S_FALSE, S_OK, WPARAM};
     use windows::Win32::System::Com::{
         COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
     };
     use windows::Win32::UI::Shell::{NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW};
     use windows::Win32::UI::WindowsAndMessaging::{
-        DispatchMessageW, EndMenu, GetMessageW, MSG, PostMessageW, PostQuitMessage,
-        TranslateMessage,
+        DispatchMessageW, EndMenu, GetMessageW, HTCAPTION, HTCLIENT, MSG, PostMessageW,
+        PostQuitMessage, TranslateMessage,
     };
 
     use super::{
-        HostBackend, HostController, WakeupMessage, WakeupPoster, WindowInfo, dispatch_end_session,
-        dispatch_menu_command, dispatch_taskbar_created, dispatch_tray_left_click,
-        dispatch_tray_retry_tick, dispatch_wakeup,
+        CompactWindowHitTest, HostBackend, HostController, WakeupMessage, WakeupPoster, WindowInfo,
+        dispatch_display_change, dispatch_dpi_changed, dispatch_end_session,
+        dispatch_enter_size_move, dispatch_exit_size_move, dispatch_menu_command, dispatch_moving,
+        dispatch_taskbar_created, dispatch_tray_left_click, dispatch_tray_retry_tick,
+        dispatch_wakeup,
     };
     use crate::UiError;
     use crate::compact_layout::compute_compact_layout;
     use crate::menu_model::build_menu;
+    use crate::placement::MonitorDescriptor;
     use crate::renderer::CompactScene;
     use crate::renderer::win32::DCompRenderer;
     use crate::theme::query_system_apps_use_light_theme;
@@ -745,7 +1146,7 @@ mod win32 {
     use crate::window::win32::{
         HostDispatchTrampoline, HostWindows, Win32WindowEvent, wakeup_to_win32_msg,
     };
-    use crate::window::{COMPACT_CARD_WIDTH_DIP, timer};
+    use crate::window::{COMPACT_CARD_WIDTH_DIP, PixelRect, timer};
 
     struct ComGuard {
         should_uninitialize: bool,
@@ -900,6 +1301,107 @@ mod win32 {
                 }
                 None
             }
+            Win32WindowEvent::CompactHitTest { x_dip, y_dip } => {
+                let hit = match state.ctx.try_borrow() {
+                    Ok(guard) => guard.controller.compact_hit_test(x_dip, y_dip),
+                    Err(_) => CompactWindowHitTest::Client,
+                };
+                let code = match hit {
+                    CompactWindowHitTest::Caption => HTCAPTION,
+                    CompactWindowHitTest::Client => HTCLIENT,
+                };
+                Some(LRESULT(code as isize))
+            }
+            Win32WindowEvent::EnterSizeMove { rect_px } => {
+                if let Ok(mut guard) = state.ctx.try_borrow_mut() {
+                    let LoopContext {
+                        backend,
+                        controller,
+                    } = &mut *guard;
+                    if let Some(windows) = backend.windows.as_mut() {
+                        windows.sync_observed_rect(rect_px);
+                    }
+                    dispatch_enter_size_move(*backend, controller, rect_px);
+                }
+                None
+            }
+            Win32WindowEvent::Moving {
+                rect_ptr,
+                alt_pressed,
+            } => {
+                if let Ok(mut guard) = state.ctx.try_borrow_mut() {
+                    let LoopContext {
+                        backend,
+                        controller,
+                    } = &mut *guard;
+                    // SAFETY: `rect_ptr` is a valid non-null `*mut RECT` provided by Windows for `WM_MOVING`.
+                    let raw = unsafe { *rect_ptr };
+                    let candidate = PixelRect::from_ltrb(raw.left, raw.top, raw.right, raw.bottom);
+                    let snap = dispatch_moving(*backend, controller, candidate, alt_pressed);
+                    // SAFETY: Writing snapped rectangle back into Windows' `WM_MOVING` `RECT`.
+                    unsafe {
+                        *rect_ptr = RECT {
+                            left: snap.rect_px.x,
+                            top: snap.rect_px.y,
+                            right: snap.rect_px.right(),
+                            bottom: snap.rect_px.bottom(),
+                        };
+                    }
+                    if let Some(windows) = backend.windows.as_mut() {
+                        windows.sync_observed_rect(snap.rect_px);
+                    }
+                    return Some(LRESULT(1));
+                }
+                None
+            }
+            Win32WindowEvent::ExitSizeMove { rect_px } => {
+                if let Ok(mut guard) = state.ctx.try_borrow_mut() {
+                    let LoopContext {
+                        backend,
+                        controller,
+                    } = &mut *guard;
+                    if let Some(windows) = backend.windows.as_mut() {
+                        windows.sync_observed_rect(rect_px);
+                    }
+                    let _ = dispatch_exit_size_move(*backend, controller, rect_px);
+                }
+                None
+            }
+            Win32WindowEvent::DpiChanged {
+                new_dpi,
+                suggested_rect_px,
+            } => {
+                let should_quit = match state.ctx.try_borrow_mut() {
+                    Ok(mut guard) => {
+                        let LoopContext {
+                            backend,
+                            controller,
+                        } = &mut *guard;
+                        dispatch_dpi_changed(*backend, controller, new_dpi, suggested_rect_px)
+                    }
+                    Err(_) => false,
+                };
+                if should_quit {
+                    signal_quit(state.menu_open.get());
+                }
+                None
+            }
+            Win32WindowEvent::DisplayChange => {
+                let should_quit = match state.ctx.try_borrow_mut() {
+                    Ok(mut guard) => {
+                        let LoopContext {
+                            backend,
+                            controller,
+                        } = &mut *guard;
+                        dispatch_display_change(*backend, controller)
+                    }
+                    Err(_) => false,
+                };
+                if should_quit {
+                    signal_quit(state.menu_open.get());
+                }
+                None
+            }
             Win32WindowEvent::TrayLeftClick => {
                 let should_quit = match state.ctx.try_borrow_mut() {
                     Ok(mut guard) => {
@@ -1007,6 +1509,7 @@ mod win32 {
         windows: Option<HostWindows>,
         renderer: Option<DCompRenderer>,
         tray: Option<Win32Tray>,
+        monitors: Vec<MonitorDescriptor>,
         poster: Arc<Win32WakeupPoster>,
     }
 
@@ -1017,6 +1520,7 @@ mod win32 {
                 windows: None,
                 renderer: None,
                 tray: None,
+                monitors: Vec::new(),
                 poster: Arc::new(Win32WakeupPoster::new()),
             }
         }
@@ -1026,12 +1530,17 @@ mod win32 {
         fn init_windows(&mut self, config: &AppConfig) -> Result<WindowInfo, UiError> {
             let initial_height =
                 compute_compact_layout(config, None, config.click_through).card_height_dip;
-            let windows = HostWindows::create(COMPACT_CARD_WIDTH_DIP, initial_height)?;
+            let (windows, monitors, _resolved) = HostWindows::create(
+                config.display_anchor.as_ref(),
+                COMPACT_CARD_WIDTH_DIP,
+                initial_height,
+            )?;
             self.poster.set_host_hwnd(windows.host_hwnd());
             let info = WindowInfo {
                 placement: windows.placement(),
                 dpi: windows.dpi(),
             };
+            self.monitors = monitors;
             self.windows = Some(windows);
             Ok(info)
         }
@@ -1114,6 +1623,30 @@ mod win32 {
             let (width_px, height_px, dpi) = windows.resize_compact(width_dip, height_dip);
             if let Some(renderer) = self.renderer.as_mut() {
                 renderer.resize(width_px, height_px, dpi)?;
+            }
+            Ok(())
+        }
+
+        fn enumerate_monitors(&mut self) -> Vec<MonitorDescriptor> {
+            self.monitors = crate::placement::win32::enumerate_monitors();
+            self.monitors.clone()
+        }
+
+        fn cached_monitors(&mut self) -> Vec<MonitorDescriptor> {
+            if self.monitors.is_empty() {
+                self.enumerate_monitors()
+            } else {
+                self.monitors.clone()
+            }
+        }
+
+        fn apply_window_placement(&mut self, rect: PixelRect, dpi: u32) -> Result<(), UiError> {
+            let Some(windows) = self.windows.as_mut() else {
+                return Ok(());
+            };
+            let (width_px, height_px, effective_dpi) = windows.apply_placement(rect, dpi);
+            if let Some(renderer) = self.renderer.as_mut() {
+                renderer.resize(width_px, height_px, effective_dpi)?;
             }
             Ok(())
         }

@@ -19,8 +19,10 @@ use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, GWL_EXSTYLE, GWL_STYLE, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
-    IsWindow, IsWindowVisible, PostMessageW, RegisterWindowMessageW, WM_ENDSESSION, WM_LBUTTONUP,
-    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_MINIMIZEBOX, WS_POPUP,
+    HTCAPTION, HTCLIENT, IsWindow, IsWindowVisible, PostMessageW, RegisterWindowMessageW,
+    SC_KEYMENU, SC_MOUSEMENU, SendMessageW, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_LBUTTONUP,
+    WM_NCHITTEST, WM_SYSCOMMAND, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+    WS_MINIMIZEBOX, WS_POPUP,
 };
 use windows::core::w;
 
@@ -406,5 +408,130 @@ fn smoke_tray_lifecycle_left_click_toggle_cleanup_best_effort_and_endsession() {
     unsafe {
         assert!(!IsWindow(observed_compact).as_bool());
         assert!(!IsWindow(observed_host).as_bool());
+    }
+}
+
+#[test]
+#[ignore = "requires interactive Windows desktop session"]
+fn smoke_nchittest_lock_syscommand_suppression_and_display_change() {
+    fn pack_screen_point(x: i32, y: i32) -> LPARAM {
+        let lo = (x as i16 as u16) as usize;
+        let hi = ((y as i16 as u16) as usize) << 16;
+        LPARAM((lo | hi) as isize)
+    }
+
+    // 1. Unlocked window: body -> HTCAPTION, bottom-right detail button -> HTCLIENT,
+    //    and SC_MOUSEMENU / SC_KEYMENU are intercepted (return 0 without blocking).
+    for locked in [false, true] {
+        let snap_slot = CountingSlot::new(None);
+        let inv_slot = CountingSlot::new(InventoryState::Loading);
+        let mut worker: Option<thread::JoinHandle<()>> = None;
+
+        let config = AppConfig {
+            locked,
+            ..AppConfig::default()
+        };
+
+        let result = DesktopUiHost::run_message_loop(
+            config,
+            AutostartStatus::Disabled,
+            snap_slot,
+            inv_slot,
+            |handle| {
+                let (host_raw, compact_raw, rect, dpi) = unsafe {
+                    let host = FindWindowW(w!("DesktopWidgetsHostWindow"), None)
+                        .expect("host window must exist");
+                    let compact = FindWindowW(w!("DesktopWidgetsCompactWindow"), None)
+                        .expect("compact window must exist");
+                    let mut r = RECT::default();
+                    GetWindowRect(compact, &mut r).expect("GetWindowRect must succeed");
+                    let dpi = GetDpiForWindow(compact).max(96);
+                    (host.0 as usize, compact.0 as usize, r, dpi)
+                };
+
+                let h = handle.clone();
+                worker = Some(thread::spawn(move || {
+                    let host_hwnd = HWND(host_raw as *mut std::ffi::c_void);
+                    let compact_hwnd = HWND(compact_raw as *mut std::ffi::c_void);
+
+                    let dip = |v: f32| (v * dpi as f32 / 96.0).round() as i32;
+                    let body_x = rect.left + dip(24.0);
+                    let body_y = rect.top + dip(24.0);
+                    let detail_x = rect.right - dip(24.0);
+                    let detail_y = rect.bottom - dip(18.0);
+
+                    let body_ht = unsafe {
+                        SendMessageW(
+                            compact_hwnd,
+                            WM_NCHITTEST,
+                            WPARAM(0),
+                            pack_screen_point(body_x, body_y),
+                        )
+                        .0 as u32
+                    };
+                    let detail_ht = unsafe {
+                        SendMessageW(
+                            compact_hwnd,
+                            WM_NCHITTEST,
+                            WPARAM(0),
+                            pack_screen_point(detail_x, detail_y),
+                        )
+                        .0 as u32
+                    };
+
+                    if locked {
+                        assert_eq!(body_ht, HTCLIENT, "locked card body must return HTCLIENT");
+                        assert_eq!(detail_ht, HTCLIENT, "locked detail button must return HTCLIENT");
+                    } else {
+                        assert_eq!(
+                            body_ht, HTCAPTION,
+                            "unlocked card body must return HTCAPTION"
+                        );
+                        assert_eq!(
+                            detail_ht, HTCLIENT,
+                            "unlocked detail button must return HTCLIENT"
+                        );
+                    }
+
+                    // System menu commands must be intercepted cleanly (returns 0 without opening system menu).
+                    let mouse_menu = unsafe {
+                        SendMessageW(
+                            compact_hwnd,
+                            WM_SYSCOMMAND,
+                            WPARAM(SC_MOUSEMENU as usize),
+                            LPARAM(0),
+                        )
+                        .0
+                    };
+                    let key_menu = unsafe {
+                        SendMessageW(
+                            compact_hwnd,
+                            WM_SYSCOMMAND,
+                            WPARAM(SC_KEYMENU as usize),
+                            LPARAM(0),
+                        )
+                        .0
+                    };
+                    assert_eq!(mouse_menu, 0);
+                    assert_eq!(key_menu, 0);
+
+                    // WM_DISPLAYCHANGE on host window re-resolves placement cleanly.
+                    unsafe {
+                        let _ = PostMessageW(host_hwnd, WM_DISPLAYCHANGE, WPARAM(32), LPARAM(0));
+                    }
+                    thread::sleep(Duration::from_millis(40));
+                    h.request_exit();
+                }));
+            },
+            |_| {},
+        );
+
+        if let Some(join) = worker {
+            join.join().expect("worker panicked");
+        }
+        assert!(
+            result.is_ok(),
+            "placement smoke (locked={locked}) failed: {result:?}"
+        );
     }
 }

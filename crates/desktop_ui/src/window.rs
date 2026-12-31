@@ -52,10 +52,44 @@ pub struct PixelRect {
     pub height: i32,
 }
 
+impl PixelRect {
+    pub const fn right(&self) -> i32 {
+        self.x + self.width
+    }
+
+    pub const fn bottom(&self) -> i32 {
+        self.y + self.height
+    }
+
+    pub const fn from_ltrb(left: i32, top: i32, right: i32, bottom: i32) -> Self {
+        Self {
+            x: left,
+            y: top,
+            width: right - left,
+            height: bottom - top,
+        }
+    }
+
+    pub const fn to_work_area(self) -> WorkAreaRect {
+        WorkAreaRect {
+            left: self.x,
+            top: self.y,
+            right: self.right(),
+            bottom: self.bottom(),
+        }
+    }
+}
+
 /// Converts logical DIPs to physical pixels at the given monitor DPI (`96` = 100%).
 pub fn dip_to_px(dip: f32, dpi: u32) -> i32 {
     let effective_dpi = dpi.max(1) as f32;
     (dip * effective_dpi / 96.0).round() as i32
+}
+
+/// Converts physical pixels to logical DIPs at the given monitor DPI (`96` = 100%).
+pub fn px_to_dip(px: i32, dpi: u32) -> f32 {
+    let effective_dpi = dpi.max(1) as f32;
+    px as f32 * 96.0 / effective_dpi
 }
 
 /// Computes the **Fallback Placement** pixel rectangle: top-right of the primary work area
@@ -88,32 +122,35 @@ pub(crate) mod win32 {
     use std::ptr;
     use std::sync::atomic::{AtomicU32, Ordering};
 
+    use contracts::DisplayAnchor;
     use windows::Win32::Foundation::{
-        ERROR_CLASS_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM,
+        ERROR_CLASS_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT,
+        WPARAM,
     };
-    use windows::Win32::Graphics::Gdi::{
-        BeginPaint, EndPaint, GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
-        MonitorFromPoint, PAINTSTRUCT,
-    };
+    use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT, ScreenToClient};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::HiDpi::{
-        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, GetDpiForWindow,
-        MDT_EFFECTIVE_DPI, SetProcessDpiAwarenessContext,
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
     };
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_MENU};
     use windows::Win32::UI::WindowsAndMessaging::{
         ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, DestroyWindow,
-        GWLP_USERDATA, GetCursorPos, GetWindowLongPtrW, IDC_ARROW, IsWindow, KillTimer,
-        LoadCursorW, MA_NOACTIVATE, MSGFLT_ALLOW, RegisterClassExW, RegisterWindowMessageW,
-        SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetTimer,
-        SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_CONTEXTMENU, WM_ENDSESSION, WM_ERASEBKGND,
-        WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_NCRBUTTONUP, WM_PAINT, WM_RBUTTONUP, WM_TIMER,
-        WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP,
+        GWLP_USERDATA, GetCursorPos, GetWindowLongPtrW, GetWindowRect, HTCLIENT, IDC_ARROW,
+        IsWindow, KillTimer, LoadCursorW, MA_NOACTIVATE, MSGFLT_ALLOW, RegisterClassExW,
+        RegisterWindowMessageW, SC_KEYMENU, SC_MOUSEMENU, SW_HIDE, SW_SHOWNOACTIVATE,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetTimer, SetWindowLongPtrW, SetWindowPos,
+        ShowWindow, WM_CONTEXTMENU, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION,
+        WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_LBUTTONUP, WM_MOUSEACTIVATE,
+        WM_MOVING, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCRBUTTONDOWN, WM_NCRBUTTONUP, WM_PAINT,
+        WM_RBUTTONUP, WM_SYSCOMMAND, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE,
+        WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP,
     };
     use windows::core::{PCWSTR, w};
 
-    use super::{PixelRect, WorkAreaRect, dip_to_px, fallback_placement_rect, msg};
+    use super::{PixelRect, dip_to_px, msg};
     use crate::UiError;
     use crate::host::WakeupMessage;
+    use crate::placement::{MonitorDescriptor, ResolvedPlacement, resolve_placement};
 
     pub(crate) const HOST_WINDOW_CLASS: PCWSTR = w!("DesktopWidgetsHostWindow");
     pub(crate) const COMPACT_WINDOW_CLASS: PCWSTR = w!("DesktopWidgetsCompactWindow");
@@ -128,7 +165,13 @@ pub(crate) mod win32 {
     pub(crate) enum Win32WindowEvent {
         Wakeup(WakeupMessage),
         CompactLeftClick { x_dip: f32, y_dip: f32 },
+        CompactHitTest { x_dip: f32, y_dip: f32 },
         CompactContextMenu { screen_x: i32, screen_y: i32 },
+        EnterSizeMove { rect_px: PixelRect },
+        Moving { rect_ptr: *mut RECT, alt_pressed: bool },
+        ExitSizeMove { rect_px: PixelRect },
+        DpiChanged { new_dpi: u32, suggested_rect_px: PixelRect },
+        DisplayChange,
         TrayLeftClick,
         TrayContextMenu { screen_x: i32, screen_y: i32 },
         TaskbarCreated,
@@ -152,7 +195,11 @@ pub(crate) mod win32 {
     }
 
     impl HostWindows {
-        pub(crate) fn create(card_width_dip: f32, card_height_dip: f32) -> Result<Self, UiError> {
+        pub(crate) fn create(
+            saved_anchor: Option<&DisplayAnchor>,
+            card_width_dip: f32,
+            card_height_dip: f32,
+        ) -> Result<(Self, Vec<MonitorDescriptor>, ResolvedPlacement), UiError> {
             enable_per_monitor_dpi_awareness();
             let taskbar_created_msg = register_taskbar_created_message();
 
@@ -189,23 +236,23 @@ pub(crate) mod win32 {
                 };
             }
 
-            let (work_area, primary_dpi) = query_primary_work_area_and_dpi();
-            let placement =
-                fallback_placement_rect(work_area, card_width_dip, card_height_dip, primary_dpi);
+            let monitors = crate::placement::win32::enumerate_monitors();
+            let mut resolved =
+                resolve_placement(&monitors, saved_anchor, (card_width_dip, card_height_dip));
 
             // Compact View top-level window: WS_POPUP (no WS_MINIMIZEBOX), tool window, no-activate,
             // no GDI redirection bitmap (DirectComposition owns presentation).
-            // SAFETY: Class is registered above; coordinates come from primary work area.
+            // SAFETY: Class is registered above; coordinates come from resolved monitor placement.
             let compact_hwnd = match unsafe {
                 CreateWindowExW(
                     WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP,
                     COMPACT_WINDOW_CLASS,
                     w!("DesktopWidgetsCompact"),
                     WS_POPUP,
-                    placement.x,
-                    placement.y,
-                    placement.width,
-                    placement.height,
+                    resolved.rect_px.x,
+                    resolved.rect_px.y,
+                    resolved.rect_px.width,
+                    resolved.rect_px.height,
                     None,
                     None,
                     hinstance,
@@ -225,37 +272,33 @@ pub(crate) mod win32 {
 
             // SAFETY: `compact_hwnd` is a valid HWND created on this thread.
             let window_dpi = unsafe { GetDpiForWindow(compact_hwnd) };
-            let (effective_dpi, placement) = if window_dpi > 0 && window_dpi != primary_dpi {
-                let adjusted =
-                    fallback_placement_rect(work_area, card_width_dip, card_height_dip, window_dpi);
+            if window_dpi > 0 && window_dpi != resolved.dpi {
+                let adjusted_w = dip_to_px(card_width_dip, window_dpi).max(1);
+                let adjusted_h = dip_to_px(card_height_dip, window_dpi).max(1);
+                resolved.dpi = window_dpi;
+                resolved.rect_px.width = adjusted_w;
+                resolved.rect_px.height = adjusted_h;
                 // SAFETY: Re-syncing window size with the actual window DPI before first present.
                 let _ = unsafe {
                     SetWindowPos(
                         compact_hwnd,
                         None,
-                        adjusted.x,
-                        adjusted.y,
-                        adjusted.width,
-                        adjusted.height,
+                        resolved.rect_px.x,
+                        resolved.rect_px.y,
+                        resolved.rect_px.width,
+                        resolved.rect_px.height,
                         SWP_NOZORDER | SWP_NOACTIVATE,
                     )
                 };
-                (window_dpi, adjusted)
-            } else {
-                let dpi = if window_dpi > 0 {
-                    window_dpi
-                } else {
-                    primary_dpi
-                };
-                (dpi, placement)
-            };
+            }
 
-            Ok(Self {
+            let windows = Self {
                 host_hwnd,
                 compact_hwnd,
-                placement,
-                dpi: effective_dpi,
-            })
+                placement: resolved.rect_px,
+                dpi: resolved.dpi,
+            };
+            Ok((windows, monitors, resolved))
         }
 
         pub(crate) fn host_hwnd(&self) -> HWND {
@@ -326,6 +369,45 @@ pub(crate) mod win32 {
                 }
             }
             (self.placement.width as u32, self.placement.height as u32, self.dpi)
+        }
+
+        /// Moves and resizes the **Compact View** window to an exact physical pixel rectangle and DPI
+        /// without activating it or changing its Z-order.
+        pub(crate) fn apply_placement(&mut self, rect: PixelRect, dpi: u32) -> (u32, u32, u32) {
+            let clamped_rect = PixelRect {
+                x: rect.x,
+                y: rect.y,
+                width: rect.width.max(1),
+                height: rect.height.max(1),
+            };
+            self.dpi = dpi.max(96);
+            if clamped_rect != self.placement {
+                self.placement = clamped_rect;
+                if !self.compact_hwnd.0.is_null() {
+                    // SAFETY: `compact_hwnd` belongs to this UI thread.
+                    let _ = unsafe {
+                        SetWindowPos(
+                            self.compact_hwnd,
+                            None,
+                            clamped_rect.x,
+                            clamped_rect.y,
+                            clamped_rect.width,
+                            clamped_rect.height,
+                            SWP_NOZORDER | SWP_NOACTIVATE,
+                        )
+                    };
+                }
+            }
+            (
+                self.placement.width as u32,
+                self.placement.height as u32,
+                self.dpi,
+            )
+        }
+
+        /// Synchronizes tracked placement after Win32 itself moved the window (e.g. during dragging).
+        pub(crate) fn sync_observed_rect(&mut self, rect: PixelRect) {
+            self.placement = rect;
         }
 
         /// Attaches a scoped dispatch trampoline pointer to `host_hwnd` and `compact_hwnd`.
@@ -450,41 +532,18 @@ pub(crate) mod win32 {
         Ok(())
     }
 
-    fn query_primary_work_area_and_dpi() -> (WorkAreaRect, u32) {
-        // SAFETY: Standard read-only primary monitor geometry & DPI queries.
-        unsafe {
-            let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
-            let mut info = MONITORINFO {
-                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                ..Default::default()
-            };
-            let work_area = if GetMonitorInfoW(hmon, &mut info).as_bool() {
-                WorkAreaRect {
-                    left: info.rcWork.left,
-                    top: info.rcWork.top,
-                    right: info.rcWork.right,
-                    bottom: info.rcWork.bottom,
-                }
-            } else {
-                WorkAreaRect {
-                    left: 0,
-                    top: 0,
-                    right: 1920,
-                    bottom: 1040,
-                }
-            };
-
-            let mut dpi_x: u32 = 96;
-            let mut dpi_y: u32 = 96;
-            let dpi = if GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_ok()
-                && dpi_x > 0
-            {
-                dpi_x
-            } else {
-                96
-            };
-
-            (work_area, dpi)
+    fn query_window_rect(hwnd: HWND) -> PixelRect {
+        let mut rect = RECT::default();
+        // SAFETY: Standard read-only Win32 window rect query on this UI thread.
+        if unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok() {
+            PixelRect::from_ltrb(rect.left, rect.top, rect.right, rect.bottom)
+        } else {
+            PixelRect {
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 1,
+            }
         }
     }
 
@@ -581,6 +640,12 @@ pub(crate) mod win32 {
                 }
                 LRESULT(0)
             }
+            WM_DISPLAYCHANGE => {
+                unsafe {
+                    let _ = dispatch_trampoline(hwnd, Win32WindowEvent::DisplayChange);
+                }
+                LRESULT(0)
+            }
             WM_ENDSESSION => {
                 unsafe {
                     let _ = dispatch_trampoline(
@@ -606,6 +671,89 @@ pub(crate) mod win32 {
         match message {
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
             WM_ERASEBKGND => LRESULT(1),
+            WM_NCHITTEST => {
+                let screen_x = (lparam.0 & 0xFFFF) as i16 as i32;
+                let screen_y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                let mut pt = POINT {
+                    x: screen_x,
+                    y: screen_y,
+                };
+                // SAFETY: `hwnd` is a valid Compact View window on this UI thread.
+                let _ = unsafe { ScreenToClient(hwnd, &mut pt) };
+                let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32;
+                let x_dip = pt.x as f32 * 96.0 / dpi;
+                let y_dip = pt.y as f32 * 96.0 / dpi;
+                unsafe {
+                    dispatch_trampoline(hwnd, Win32WindowEvent::CompactHitTest { x_dip, y_dip })
+                        .unwrap_or(LRESULT(HTCLIENT as isize))
+                }
+            }
+            // Prevent non-client double-click from maximizing the WS_POPUP card.
+            WM_NCLBUTTONDBLCLK => LRESULT(0),
+            // Swallow non-client right-button down so Win32 never opens the default system menu.
+            WM_NCRBUTTONDOWN => LRESULT(0),
+            WM_SYSCOMMAND => {
+                let cmd = (wparam.0 as u32) & 0xFFF0;
+                if cmd == SC_MOUSEMENU || cmd == SC_KEYMENU {
+                    return LRESULT(0);
+                }
+                // SAFETY: Pass SC_MOVE and other system commands through so HTCAPTION drag works.
+                unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+            }
+            WM_ENTERSIZEMOVE => {
+                let rect_px = query_window_rect(hwnd);
+                unsafe {
+                    let _ = dispatch_trampoline(hwnd, Win32WindowEvent::EnterSizeMove { rect_px });
+                }
+                LRESULT(0)
+            }
+            WM_MOVING => {
+                let rect_ptr = lparam.0 as *mut RECT;
+                if !rect_ptr.is_null() {
+                    // SAFETY: Read-only key state query; high bit (< 0) means Alt is held.
+                    let alt_pressed = unsafe { GetAsyncKeyState(VK_MENU.0 as i32) } < 0;
+                    if let Some(res) = unsafe {
+                        dispatch_trampoline(
+                            hwnd,
+                            Win32WindowEvent::Moving {
+                                rect_ptr,
+                                alt_pressed,
+                            },
+                        )
+                    } {
+                        return res;
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_EXITSIZEMOVE => {
+                let rect_px = query_window_rect(hwnd);
+                unsafe {
+                    let _ = dispatch_trampoline(hwnd, Win32WindowEvent::ExitSizeMove { rect_px });
+                }
+                LRESULT(0)
+            }
+            WM_DPICHANGED => {
+                let new_dpi = (wparam.0 & 0xFFFF) as u32;
+                let rect_ptr = lparam.0 as *const RECT;
+                let suggested_rect_px = if !rect_ptr.is_null() {
+                    // SAFETY: Windows provides a valid `*const RECT` in `lparam` for WM_DPICHANGED.
+                    let r = unsafe { *rect_ptr };
+                    PixelRect::from_ltrb(r.left, r.top, r.right, r.bottom)
+                } else {
+                    query_window_rect(hwnd)
+                };
+                unsafe {
+                    let _ = dispatch_trampoline(
+                        hwnd,
+                        Win32WindowEvent::DpiChanged {
+                            new_dpi,
+                            suggested_rect_px,
+                        },
+                    );
+                }
+                LRESULT(0)
+            }
             WM_LBUTTONUP => {
                 let x_px = (lparam.0 & 0xFFFF) as i16 as f32;
                 let y_px = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;

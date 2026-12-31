@@ -16,6 +16,8 @@ pub struct MenuState {
 pub enum MenuCommand {
     ToggleCompactVisibility,
     OpenDetailView,
+    ToggleLocked,
+    ResetPositionToPrimary,
     ToggleAutostart,
     OpenLogsDir,
     Exit,
@@ -44,6 +46,7 @@ pub enum MenuLocalAction {
     None,
     SetCompactVisible(bool),
     OpenDetailView,
+    ResetPositionToPrimary,
 }
 
 /// Pure transition output returned by [`apply_menu_command`].
@@ -78,6 +81,19 @@ pub fn build_menu(state: &MenuState) -> Vec<MenuEntry> {
         MenuEntry::Action {
             id: MenuCommand::OpenDetailView,
             label: "详细信息…".to_owned(),
+            checked: false,
+            enabled: true,
+        },
+        MenuEntry::Separator,
+        MenuEntry::Action {
+            id: MenuCommand::ToggleLocked,
+            label: "锁定位置".to_owned(),
+            checked: state.config.locked,
+            enabled: true,
+        },
+        MenuEntry::Action {
+            id: MenuCommand::ResetPositionToPrimary,
+            label: "重置位置到主屏".to_owned(),
             checked: false,
             enabled: true,
         },
@@ -118,6 +134,26 @@ pub fn apply_menu_command(state: &MenuState, command: MenuCommand) -> MenuOutcom
             events: Vec::new(),
             local_action: MenuLocalAction::OpenDetailView,
         },
+        MenuCommand::ToggleLocked => {
+            let mut next = state.config.clone();
+            next.locked = !next.locked;
+            MenuOutcome {
+                new_config: Some(next.clone()),
+                events: vec![UiEvent::ConfigChanged(next)],
+                local_action: MenuLocalAction::None,
+            }
+        }
+        MenuCommand::ResetPositionToPrimary => {
+            // Part 1 handles reset locally (primary top-right 16 DIP) and clears saved anchor via
+            // ConfigChanged; never emits UiEvent::ResetPositionToPrimary.
+            let mut next = state.config.clone();
+            next.display_anchor = None;
+            MenuOutcome {
+                new_config: Some(next.clone()),
+                events: vec![UiEvent::ConfigChanged(next)],
+                local_action: MenuLocalAction::ResetPositionToPrimary,
+            }
+        }
         MenuCommand::ToggleAutostart => {
             // Never optimistically flip autostart state; only request the desired target state.
             let target_enabled = !matches!(state.autostart, AutostartStatus::Enabled);
