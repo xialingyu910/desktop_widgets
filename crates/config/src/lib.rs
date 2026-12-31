@@ -19,7 +19,9 @@ pub use crate::logging::LogHandle;
 /// environment doubles for black-box integration testing of `C-03@v1`.
 #[cfg(feature = "test-support")]
 pub mod test_support {
-    pub use crate::env::{ConfigEnv, MemoryRegistry, RegistryStore, SystemEnv, TestEnv};
+    pub use crate::env::{
+        ConfigEnv, MemoryRegistry, RegistryStore, SystemEnv, SystemRegistry, TestEnv,
+    };
     pub use crate::service::ConfigService;
 }
 
