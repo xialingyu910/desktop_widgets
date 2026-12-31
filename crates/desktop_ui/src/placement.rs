@@ -188,7 +188,7 @@ pub fn resolve_detail_placement(
     };
 
     if let Some(monitor) = target {
-        let dpi = monitor.dpi.max(1);
+        let dpi = monitor.dpi.max(96);
         let rect = center_rect_in_work_area(
             monitor.work_area_px.to_work_area(),
             DETAIL_WINDOW_WIDTH_DIP,

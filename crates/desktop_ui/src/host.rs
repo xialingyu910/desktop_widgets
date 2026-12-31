@@ -14,9 +14,7 @@ use crate::desktop_layer::{
 };
 use crate::detail_layout::{clamp_scroll_offset, scroll_delta_from_wheel, scroll_page_step};
 use crate::detail_model::{DetailCategory, next_displayed_inventory};
-use crate::detail_renderer::{
-    DetailHitZone, DetailScene, DetailWindowHitTest, detail_hit_test, detail_window_hit_test,
-};
+use crate::detail_renderer::{DetailHitZone, DetailScene, DetailWindowHitTest, detail_hit_test};
 use crate::host_state::{DeviceRecoveryTracker, RenderPauseState};
 use crate::menu_model::{MenuCommand, MenuLocalAction, MenuState, apply_menu_command};
 use crate::placement::{
@@ -29,7 +27,8 @@ use crate::tray::{
     TRAY_RETRY_COUNT, TRAY_RETRY_INTERVAL_MS, TrayNotice, TrayState, TrayTransition,
 };
 use crate::window::{
-    PixelRect, VK_DOWN_CODE, VK_ESCAPE_CODE, VK_NEXT_CODE, VK_PRIOR_CODE, VK_UP_CODE, dip_to_px,
+    DETAIL_WINDOW_HEIGHT_DIP, DETAIL_WINDOW_WIDTH_DIP, PixelRect, VK_DOWN_CODE, VK_ESCAPE_CODE,
+    VK_NEXT_CODE, VK_PRIOR_CODE, VK_UP_CODE, dip_to_px,
 };
 use crate::{StateReadSlot, UiError, UiWakeupHandle};
 
@@ -344,13 +343,7 @@ impl HostController {
     /// Always independent of **Compact View**'s `locked` and **Click-Through** settings.
     #[cfg_attr(not(any(windows, feature = "test-support")), allow(dead_code))]
     pub fn detail_window_hit_test(&self, x_dip: f32, y_dip: f32) -> DetailWindowHitTest {
-        match &self.detail_view {
-            Some(detail) => match detail.scene.layout.hit_test(x_dip, y_dip) {
-                DetailHitZone::HeaderDrag => DetailWindowHitTest::Caption,
-                _ => DetailWindowHitTest::Client,
-            },
-            None => detail_window_hit_test(x_dip, y_dip),
-        }
+        self.detail_hit_test(x_dip, y_dip).window_hit_test()
     }
 
     fn detail_can_copy(&self) -> bool {
@@ -1162,7 +1155,11 @@ fn open_or_focus_detail_view<B: HostBackend + ?Sized>(
     );
 
     let mut window_opened = false;
+    let mut any_recovered = false;
     let result = run_with_device_recovery(backend, controller, |backend, controller, recovered| {
+        if recovered {
+            any_recovered = true;
+        }
         if !window_opened {
             backend.open_detail_window(rect_px, dpi)?;
             window_opened = true;
@@ -1201,6 +1198,13 @@ fn open_or_focus_detail_view<B: HostBackend + ?Sized>(
         Err(err) => {
             if !window_opened {
                 log::warn!("failed to open Detail View window: {err}");
+                if any_recovered {
+                    if !controller.compact_visible || controller.is_render_paused() {
+                        controller.surface_dirty_while_hidden = true;
+                    } else {
+                        return render_current_scene(backend, controller);
+                    }
+                }
                 false
             } else {
                 if controller.detail_view.take().is_some() {
@@ -1354,8 +1358,9 @@ pub fn dispatch_detail_close<B: HostBackend + ?Sized>(
     false
 }
 
-/// Handles `WM_DPICHANGED` on the **Detail View** window, adopting the suggested rectangle and
-/// rebuilding DPI-dependent swap-chain/D2D target resources.
+/// Handles `WM_DPICHANGED` on the **Detail View** window, preserving the drag-anchored
+/// `suggested_rect_px` origin while recomputing exact `600×430 DIP` dimensions at `effective_dpi`
+/// and rebuilding DPI-dependent swap-chain/D2D target resources.
 pub fn dispatch_detail_dpi_changed<B: HostBackend + ?Sized>(
     backend: &mut B,
     controller: &mut HostController,
@@ -1366,20 +1371,20 @@ pub fn dispatch_detail_dpi_changed<B: HostBackend + ?Sized>(
         return false;
     }
     let effective_dpi = new_dpi.max(96);
-    let clamped_rect = PixelRect {
+    let rect_px = PixelRect {
         x: suggested_rect_px.x,
         y: suggested_rect_px.y,
-        width: suggested_rect_px.width.max(1),
-        height: suggested_rect_px.height.max(1),
+        width: dip_to_px(DETAIL_WINDOW_WIDTH_DIP, effective_dpi).max(1),
+        height: dip_to_px(DETAIL_WINDOW_HEIGHT_DIP, effective_dpi).max(1),
     };
     let Some(detail) = controller.detail_view.as_mut() else {
         return false;
     };
-    detail.rect_px = clamped_rect;
+    detail.rect_px = rect_px;
     detail.dpi = effective_dpi;
 
     let result = run_with_device_recovery(backend, controller, |backend, controller, recovered| {
-        backend.apply_detail_placement(clamped_rect, effective_dpi)?;
+        backend.apply_detail_placement(rect_px, effective_dpi)?;
         if !controller.is_render_paused()
             && let Some(scene) = controller.detail_scene()
         {

@@ -46,7 +46,7 @@ const TIB_U64: u64 = 1024 * GIB_U64;
 const GIB_F64: f64 = GIB_U64 as f64;
 const TIB_F64: f64 = TIB_U64 as f64;
 
-/// Fixed 7 navigation pages of the **Detail View** (see `crates/desktop_ui/docs/GLOSSARY.md`).
+/// The 7 fixed **Detail Category** items of the **Detail View** (see `crates/desktop_ui/docs/GLOSSARY.md`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum DetailCategory {
     #[default]
@@ -232,7 +232,7 @@ pub enum DetailBodyState {
 
 /// Pure view model mapping an [`InventoryState`] + previous **Displayed Inventory** into the
 /// **Detail View** header status badge, banners, action button availability, right-pane body state,
-/// all 7 **Detail Category** pages, and bottom privacy footer.
+/// all 7 **Detail Category** models, and bottom privacy footer.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DetailViewModel {
     categories: [DetailCategoryContent; 7],
@@ -539,7 +539,8 @@ pub fn format_volume_bar(vol: &LogicalVolumeInfo) -> VolumeBarModel {
         VolumeBarTone::Accent
     };
 
-    let (divisor, unit) = if total >= TIB_U64 {
+    let total_gb_tenths = ((total as f64 / GIB_F64) * 10.0).round() as u64;
+    let (divisor, unit) = if total >= TIB_U64 || total_gb_tenths >= 10_240 {
         (TIB_F64, "TB")
     } else {
         (GIB_F64, "GB")

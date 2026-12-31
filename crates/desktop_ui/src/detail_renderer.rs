@@ -3,7 +3,7 @@ use contracts::{HardwareInventory, InventoryState};
 use crate::compact_layout::DipRect;
 pub use crate::detail_layout::{
     DetailHitZone, DetailLayout, DetailWindowHitTest, compute_detail_layout_with_scroll,
-    detail_hit_test, detail_window_hit_test,
+    detail_hit_test,
 };
 use crate::detail_model::{DetailCategory, DetailViewModel};
 use crate::theme::ResolvedTheme;

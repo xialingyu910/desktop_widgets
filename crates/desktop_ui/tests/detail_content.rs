@@ -481,7 +481,23 @@ fn volume_capacity_bar_handles_zero_capacity_clamping_thresholds_and_gib_tb_unit
     assert_eq!(one_point_five_tb.fill_ratio, 0.0);
     assert_eq!(one_point_five_tb.tone, VolumeBarTone::Accent);
 
-    // 8. Defensive clamp: free_bytes > total_bytes clamps fill_ratio to 0.0 and remaining to total
+    // 8. Total in (1023.95 GiB .. 1024 GiB) promotes to "1 TB" (never "1024 GB"),
+    //    matching format_detail_capacity_bytes.
+    let just_below_1tb = format_volume_bar(&LogicalVolumeInfo {
+        mount_point: "K:".into(),
+        label: None,
+        file_system: Some("NTFS".into()),
+        total_bytes: TIB - 1,
+        free_bytes: 512 * GIB,
+    });
+    assert_eq!(just_below_1tb.usage_label, "已用 0.5 / 1 TB · 剩余 0.5 TB");
+    assert!(
+        !just_below_1tb.usage_label.contains("1024 GB"),
+        "must promote to 1 TB instead of 1024 GB: {}",
+        just_below_1tb.usage_label
+    );
+
+    // 9. Defensive clamp: free_bytes > total_bytes clamps fill_ratio to 0.0 and remaining to total
     let bogus_free = format_volume_bar(&LogicalVolumeInfo {
         mount_point: "J:".into(),
         label: None,

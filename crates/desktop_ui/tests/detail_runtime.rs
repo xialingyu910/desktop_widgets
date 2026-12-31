@@ -1497,3 +1497,184 @@ fn theme_switch_with_compact_device_lost_renders_detail_once_with_new_theme() {
     assert!(res.is_ok(), "theme switch recovery test failed: {res:?}");
 }
 
+#[test]
+fn open_detail_window_device_lost_then_fatal_repaints_compact_and_keeps_host_alive() {
+    let (backend, faults, log) = RuntimeFakeBackend::new(vec![monitor_primary_1080p_96dpi()]);
+    let tx = backend.sender();
+    let snap_slot = CountingSlot::new(Some(snapshot_with_cpu(38.0)));
+    let inv_slot = CountingSlot::new(InventoryState::Loading);
+    let events = Arc::new(Mutex::new(Vec::<UiEvent>::new()));
+
+    let events_cb = Arc::clone(&events);
+    let faults_bg = faults.clone();
+    let log_bg = log.clone();
+    let mut worker = None;
+
+    let res = run_host_with_backend(
+        backend,
+        AppConfig::default(),
+        AutostartStatus::Disabled,
+        snap_slot,
+        inv_slot,
+        |handle| {
+            let h = handle.clone();
+            worker = Some(thread::spawn(move || {
+                // Case 1: Compact View visible; open_detail_window returns [DeviceLost, Fatal(WindowInitFailed)].
+                // recreate_renderer() rebuilt Compact View's swap chain blank, so Compact View MUST be repainted
+                // while Detail View stays closed and the host remains alive.
+                let compact_before = log_bg.compact_scenes.lock().unwrap().len();
+                {
+                    let mut oq = faults_bg.detail_open.lock().unwrap();
+                    oq.push_back(Err(RenderError::DeviceLost(
+                        "DXGI_ERROR_DEVICE_REMOVED".into(),
+                    )));
+                    oq.push_back(Err(RenderError::Fatal(UiError::WindowInitFailed(
+                        "CreateWindowExW failed after recreate".into(),
+                    ))));
+                }
+                faults_bg.recreate.lock().unwrap().push_back(Ok(()));
+
+                tx.send(RuntimeCmd::ClickCompactDetail).unwrap();
+                assert!(
+                    !inspect(&tx, |c| c.is_detail_open()),
+                    "Detail View must remain closed after non-device-lost open failure"
+                );
+                assert_eq!(log_bg.recreate_count.load(Ordering::SeqCst), 1);
+                assert_eq!(
+                    log_bg.compact_scenes.lock().unwrap().len(),
+                    compact_before + 1,
+                    "Compact View must be repainted after recreate_renderer() even when retry open_detail_window fails with Fatal"
+                );
+
+                // Case 2: Compact View hidden; open_detail_window returns [DeviceLost, Fatal(WindowInitFailed)].
+                // Must NOT paint while hidden, yet must mark surface dirty so unhide repaints the recreated swap chain.
+                tx.send(RuntimeCmd::Menu(MenuCommand::ToggleCompactVisibility))
+                    .unwrap();
+                assert!(!inspect(&tx, |c| c.compact_visible()));
+                let compact_before_hidden = log_bg.compact_scenes.lock().unwrap().len();
+                {
+                    let mut oq = faults_bg.detail_open.lock().unwrap();
+                    oq.push_back(Err(RenderError::DeviceLost(
+                        "DXGI_ERROR_DEVICE_RESET".into(),
+                    )));
+                    oq.push_back(Err(RenderError::Fatal(UiError::WindowInitFailed(
+                        "CreateWindowExW failed while hidden".into(),
+                    ))));
+                }
+                faults_bg.recreate.lock().unwrap().push_back(Ok(()));
+
+                tx.send(RuntimeCmd::Menu(MenuCommand::OpenDetailView))
+                    .unwrap();
+                assert!(!inspect(&tx, |c| c.is_detail_open()));
+                assert_eq!(log_bg.recreate_count.load(Ordering::SeqCst), 2);
+                assert_eq!(
+                    log_bg.compact_scenes.lock().unwrap().len(),
+                    compact_before_hidden,
+                    "hidden Compact View must defer repaint until shown"
+                );
+
+                tx.send(RuntimeCmd::Menu(MenuCommand::ToggleCompactVisibility))
+                    .unwrap();
+                assert!(inspect(&tx, |c| c.compact_visible()));
+                assert_eq!(
+                    log_bg.compact_scenes.lock().unwrap().len(),
+                    compact_before_hidden + 1,
+                    "unhiding Compact View must repaint its recreated swap chain"
+                );
+
+                h.request_exit();
+            }));
+        },
+        move |ev| events_cb.lock().unwrap().push(ev),
+    );
+    worker.unwrap().join().unwrap();
+    assert!(res.is_ok(), "host must remain alive after recoverable open failure: {res:?}");
+    assert!(
+        events.lock().unwrap().is_empty(),
+        "RequestVolumeRefresh must not be emitted when open_detail_window fails"
+    );
+}
+
+#[test]
+fn detail_dpi_changed_recomputes_exact_600x430_dip_dimensions_preserving_origin() {
+    let (backend, _faults, log) = RuntimeFakeBackend::new(vec![monitor_primary_1080p_96dpi()]);
+    let tx = backend.sender();
+    let snap_slot = CountingSlot::new(Some(snapshot_with_cpu(22.0)));
+    let inv_slot = CountingSlot::new(InventoryState::Loading);
+
+    let log_bg = log.clone();
+    let mut worker = None;
+
+    let res = run_host_with_backend(
+        backend,
+        AppConfig::default(),
+        AutostartStatus::Disabled,
+        snap_slot,
+        inv_slot,
+        |handle| {
+            let h = handle.clone();
+            worker = Some(thread::spawn(move || {
+                tx.send(RuntimeCmd::ClickCompactDetail).unwrap();
+                assert!(inspect(&tx, |c| c.is_detail_open()));
+
+                // Stale 96-DPI 600x430 suggested rect carried into a 144-DPI WM_DPICHANGED
+                // (e.g. null lParam fallback or fractional-DPI rounding drift):
+                // must preserve (x, y) origin and recompute exact 900x645 px for 600x430 DIP @ 144 DPI.
+                let stale_suggested = PixelRect {
+                    x: 250,
+                    y: 180,
+                    width: 600,
+                    height: 430,
+                };
+                let expected_144 = PixelRect {
+                    x: 250,
+                    y: 180,
+                    width: 900,
+                    height: 645,
+                };
+                tx.send(RuntimeCmd::DetailDpiChanged {
+                    dpi: 144,
+                    suggested_rect: stale_suggested,
+                })
+                .unwrap();
+                assert_eq!(
+                    inspect(&tx, |c| (c.detail_rect_px(), c.detail_dpi())),
+                    (Some(expected_144), Some(144))
+                );
+
+                // Sub-96 DPI (e.g. 0) with bogus tiny rect normalizes to 96 DPI and exact 600x430 px.
+                let expected_96 = PixelRect {
+                    x: 100,
+                    y: 90,
+                    width: 600,
+                    height: 430,
+                };
+                tx.send(RuntimeCmd::DetailDpiChanged {
+                    dpi: 0,
+                    suggested_rect: PixelRect {
+                        x: 100,
+                        y: 90,
+                        width: 10,
+                        height: 10,
+                    },
+                })
+                .unwrap();
+                assert_eq!(
+                    inspect(&tx, |c| (c.detail_rect_px(), c.detail_dpi())),
+                    (Some(expected_96), Some(96))
+                );
+
+                assert_eq!(
+                    *log_bg.detail_placements.lock().unwrap(),
+                    vec![(expected_144, 144), (expected_96, 96)]
+                );
+
+                h.request_exit();
+            }));
+        },
+        |_| {},
+    );
+    worker.unwrap().join().unwrap();
+    assert!(res.is_ok(), "detail DPI exact size test failed: {res:?}");
+}
+

@@ -156,6 +156,21 @@ pub enum DetailHitZone {
     Outside,
 }
 
+impl DetailHitZone {
+    /// Maps a logical **Detail View** hit zone to a Win32 `WM_NCHITTEST` classification.
+    pub const fn window_hit_test(self) -> DetailWindowHitTest {
+        match self {
+            Self::HeaderDrag => DetailWindowHitTest::Caption,
+            Self::CopySummaryButton
+            | Self::RefreshButton
+            | Self::CloseButton
+            | Self::NavItem(_)
+            | Self::Body
+            | Self::Outside => DetailWindowHitTest::Client,
+        }
+    }
+}
+
 /// Result of `WM_NCHITTEST` classification on the **Detail View** window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DetailWindowHitTest {
@@ -445,16 +460,9 @@ pub fn detail_hit_test(x_dip: f32, y_dip: f32) -> DetailHitZone {
 ///
 /// Unlike **Compact View**, **Detail View** ignores `config.locked` and **Click-Through**:
 /// dragging on the header bar is always enabled while interactive controls return `Client`.
+#[cfg_attr(not(feature = "test-support"), allow(dead_code))]
 pub fn detail_window_hit_test(x_dip: f32, y_dip: f32) -> DetailWindowHitTest {
-    match detail_hit_test(x_dip, y_dip) {
-        DetailHitZone::HeaderDrag => DetailWindowHitTest::Caption,
-        DetailHitZone::CopySummaryButton
-        | DetailHitZone::RefreshButton
-        | DetailHitZone::CloseButton
-        | DetailHitZone::NavItem(_)
-        | DetailHitZone::Body
-        | DetailHitZone::Outside => DetailWindowHitTest::Client,
-    }
+    detail_hit_test(x_dip, y_dip).window_hit_test()
 }
 
 /// Clamps a candidate right-pane scroll offset into `0.0..=max_scroll_dip`, treating non-finite

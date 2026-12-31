@@ -1,7 +1,7 @@
-//! Independent black-box module acceptance tests for `desktop_ui` (Part 1/2, #16 / #49).
+//! Independent black-box module acceptance tests for `desktop_ui` (Part 1/2, #16 / #49; Part 2/2, #17 / #58).
 //!
 //! Covers gaps identified against the 4-dimensional `/test-module` verification matrix:
-//! 1. Functional stories & edge boundaries (Part 1 scope: `详细 ↗` no-op hook, no `ResetPositionToPrimary` event)
+//! 1. Functional stories & edge boundaries (Part 1 Compact View & Part 2 Detail View)
 //! 2. Provided contract invariants (`C-04@v1`)
 //! 3. Declared error modes (`C-04@v1`)
 //! 4. Consumed contract fault handling (`C-05@v1`)
@@ -2817,16 +2817,19 @@ mod detail_view_part2_acceptance {
         assert_eq!(neg_rect.x, -3840 + (3840 - 1800) / 2);
         assert_eq!(neg_rect.y, -2160 + (2160 - 1290) / 2);
 
-        // 3. Zero-DPI monitor descriptor must guard against division by zero.
-        let zero_dpi_mon = MonitorDescriptor {
-            device_path: r"\\?\DISPLAY#ZERO_DPI".into(),
-            is_primary: true,
-            work_area_px: PixelRect::from_ltrb(0, 0, 1920, 1040),
-            dpi: 0,
-        };
-        let (z_rect, z_dpi) = resolve_detail_placement(&[zero_dpi_mon], compact, true);
-        assert!(z_dpi >= 1);
-        assert!(z_rect.width > 0 && z_rect.height > 0);
+        // 3. Zero and sub-96 DPI monitor descriptors normalize to 96 DPI (never collapsing to 6×4 px).
+        for bad_dpi in [0u32, 48] {
+            let low_dpi_mon = MonitorDescriptor {
+                device_path: format!(r"\\?\DISPLAY#LOW_DPI_{bad_dpi}"),
+                is_primary: true,
+                work_area_px: PixelRect::from_ltrb(0, 0, 1920, 1040),
+                dpi: bad_dpi,
+            };
+            let (z_rect, z_dpi) = resolve_detail_placement(&[low_dpi_mon], compact, true);
+            assert_eq!(z_dpi, 96);
+            assert_eq!(z_rect.width, 600);
+            assert_eq!(z_rect.height, 430);
+        }
 
         // 4. Zero-size and inverted work areas clamp cleanly without panic.
         for wa in [
