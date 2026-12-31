@@ -9,6 +9,38 @@ use crate::format::UNAVAILABLE_DASH;
 /// Placeholder displayed when a **Detail Category** has no detected fields or devices.
 pub const EMPTY_CATEGORY_PLACEHOLDER: &str = "未检测到";
 
+/// Exact status badge label when showing a loaded **Displayed Inventory** (never includes timestamps).
+pub const DETAIL_STATUS_CACHED: &str = "已缓存";
+
+/// Exact status badge label during initial loading with no **Displayed Inventory**.
+pub const DETAIL_STATUS_LOADING: &str = "加载中…";
+
+/// Exact status badge label while refreshing with a retained **Displayed Inventory**.
+pub const DETAIL_STATUS_REFRESHING: &str = "刷新中…";
+
+/// Exact status badge label when refresh failed while retaining cached **Displayed Inventory**.
+pub const DETAIL_STATUS_FAILED_CACHED: &str = "刷新失败 · 显示缓存";
+
+/// Exact status badge label when loading failed with no **Displayed Inventory**.
+pub const DETAIL_STATUS_FAILED: &str = "加载失败";
+
+/// Label of the header copy action button.
+pub const DETAIL_COPY_BUTTON_LABEL: &str = "复制配置摘要";
+
+/// Label of the header refresh action button.
+pub const DETAIL_REFRESH_BUTTON_LABEL: &str = "刷新";
+
+/// Whole-page placeholder message shown during initial `Loading` without a **Displayed Inventory**.
+pub const DETAIL_LOADING_PLACEHOLDER: &str = "正在加载硬件信息…";
+
+/// Whole-page error heading shown for `Failed { cached: None, .. }`.
+pub const DETAIL_ERROR_TITLE: &str = "硬件信息加载失败";
+
+/// Bottom privacy-footer notice stating the redaction boundary.
+pub const DETAIL_PRIVACY_FOOTER_TEXT: &str = "已隐藏序列号 / 主板 UUID / MAC 地址";
+
+const FALLBACK_FAILURE_REASON: &str = "未能读取硬件信息";
+
 const GIB_U64: u64 = 1024 * 1024 * 1024;
 const TIB_U64: u64 = 1024 * GIB_U64;
 const GIB_F64: f64 = GIB_U64 as f64;
@@ -151,48 +183,264 @@ impl DetailCategoryContent {
     }
 }
 
-/// Pure view model mapping a **Displayed Inventory** into all 7 **Detail Category** pages.
+/// Semantic visual tone for the **Detail View** header status badge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DetailStatusTone {
+    /// Cached / ready state.
+    Neutral,
+    /// Initial loading or background refresh in progress.
+    Accent,
+    /// Refresh failed while retaining cached **Displayed Inventory**.
+    Warning,
+    /// Load failed with no **Displayed Inventory**.
+    Danger,
+}
+
+/// Header status pill displaying strictly one of the 5 state labels (never timestamps).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DetailStatusBadge {
+    pub label: &'static str,
+    pub tone: DetailStatusTone,
+}
+
+/// Semantic visual tone for non-blocking banners below the **Detail View** header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DetailBannerTone {
+    /// Amber non-blocking degradation banner (`partial_degradation_note`).
+    Warning,
+    /// Error banner displaying `Failed { cached: Some(_), reason }`.
+    Danger,
+}
+
+/// One non-blocking banner displayed below the **Detail View** header across all categories.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DetailBanner {
+    pub tone: DetailBannerTone,
+    pub text: String,
+}
+
+/// Controls what the right content pane displays for the current inventory state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DetailBodyState {
+    /// Normal category content backed by a **Displayed Inventory** (or empty categories).
+    Categories,
+    /// Whole-page loading placeholder (`Loading` with no **Displayed Inventory**).
+    Loading { message: &'static str },
+    /// Whole-page error placeholder (`Failed { cached: None, reason }`).
+    Error { title: &'static str, reason: String },
+}
+
+/// Pure view model mapping an [`InventoryState`] + previous **Displayed Inventory** into the
+/// **Detail View** header status badge, banners, action button availability, right-pane body state,
+/// all 7 **Detail Category** pages, and bottom privacy footer.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DetailViewModel {
     categories: [DetailCategoryContent; 7],
+    pub status_badge: DetailStatusBadge,
+    pub error_banner: Option<String>,
+    pub degradation_banner: Option<String>,
+    pub body_state: DetailBodyState,
+    pub can_copy: bool,
+    pub can_refresh: bool,
+    pub privacy_footer: &'static str,
+}
+
+/// Updates the retained **Displayed Inventory** when a new [`InventoryState`] arrives.
+///
+/// - `Ready(inv)` -> `Some(inv)`
+/// - `Loading` -> retains `previous`
+/// - `Failed { cached: Some(inv), .. }` -> `Some(inv)`
+/// - `Failed { cached: None, .. }` -> `None`
+pub fn next_displayed_inventory(
+    previous: Option<HardwareInventory>,
+    state: &InventoryState,
+) -> Option<HardwareInventory> {
+    match state {
+        InventoryState::Ready(inv) => Some(inv.clone()),
+        InventoryState::Loading => previous,
+        InventoryState::Failed {
+            cached: Some(inv), ..
+        } => Some(inv.clone()),
+        InventoryState::Failed { cached: None, .. } => None,
+    }
+}
+
+fn build_categories(inventory: Option<&HardwareInventory>) -> [DetailCategoryContent; 7] {
+    match inventory {
+        Some(inv) => [
+            build_cpu(&inv.cpu),
+            build_memory(&inv.memory),
+            build_gpus(&inv.gpus),
+            build_motherboard_bios(&inv.motherboard_bios),
+            build_storage(&inv.storage),
+            build_networks(&inv.networks),
+            build_os(&inv.os),
+        ],
+        None => DetailCategory::ALL.map(|cat| DetailCategoryContent::from_sections(cat, vec![])),
+    }
+}
+
+fn normalized_reason(reason: &str) -> String {
+    let trimmed = reason.trim();
+    if trimmed.is_empty() {
+        FALLBACK_FAILURE_REASON.to_owned()
+    } else {
+        trimmed.to_owned()
+    }
 }
 
 impl DetailViewModel {
-    /// Builds a view model from the optional **Displayed Inventory** (`None` yields empty
-    /// categories displaying `"未检测到"`).
+    /// Builds a view model from the optional **Displayed Inventory** directly (used for category
+    /// formatting/layout tests; `Some` maps to ready/cached state, `None` yields empty categories
+    /// displaying `"未检测到"`).
+    #[cfg_attr(not(feature = "test-support"), allow(dead_code))]
     pub fn from_inventory(inventory: Option<&HardwareInventory>) -> Self {
-        let categories = match inventory {
-            Some(inv) => [
-                build_cpu(&inv.cpu),
-                build_memory(&inv.memory),
-                build_gpus(&inv.gpus),
-                build_motherboard_bios(&inv.motherboard_bios),
-                build_storage(&inv.storage),
-                build_networks(&inv.networks),
-                build_os(&inv.os),
-            ],
-            None => DetailCategory::ALL.map(|cat| DetailCategoryContent::from_sections(cat, vec![])),
-        };
-        Self { categories }
+        let categories = build_categories(inventory);
+        let degradation_banner = inventory
+            .and_then(|inv| opt_non_empty(inv.partial_degradation_note.as_deref()))
+            .map(str::to_owned);
+        let has_inventory = inventory.is_some();
+        Self {
+            categories,
+            status_badge: if has_inventory {
+                DetailStatusBadge {
+                    label: DETAIL_STATUS_CACHED,
+                    tone: DetailStatusTone::Neutral,
+                }
+            } else {
+                DetailStatusBadge {
+                    label: DETAIL_STATUS_LOADING,
+                    tone: DetailStatusTone::Accent,
+                }
+            },
+            error_banner: None,
+            degradation_banner,
+            body_state: DetailBodyState::Categories,
+            can_copy: has_inventory,
+            can_refresh: has_inventory,
+            privacy_footer: DETAIL_PRIVACY_FOOTER_TEXT,
+        }
     }
 
-    /// Builds a view model from an [`InventoryState`] snapshot (`Ready(inv)` and
-    /// `Failed { cached: Some(inv), .. }` expose their cached inventory).
+    /// Builds a view model from an [`InventoryState`] snapshot and the previously retained
+    /// **Displayed Inventory** (if any).
+    pub fn from_state(
+        state: &InventoryState,
+        previous_displayed: Option<&HardwareInventory>,
+    ) -> Self {
+        match state {
+            InventoryState::Ready(inv) => Self {
+                categories: build_categories(Some(inv)),
+                status_badge: DetailStatusBadge {
+                    label: DETAIL_STATUS_CACHED,
+                    tone: DetailStatusTone::Neutral,
+                },
+                error_banner: None,
+                degradation_banner: opt_non_empty(inv.partial_degradation_note.as_deref())
+                    .map(str::to_owned),
+                body_state: DetailBodyState::Categories,
+                can_copy: true,
+                can_refresh: true,
+                privacy_footer: DETAIL_PRIVACY_FOOTER_TEXT,
+            },
+            InventoryState::Loading => match previous_displayed {
+                Some(prev) => Self {
+                    categories: build_categories(Some(prev)),
+                    status_badge: DetailStatusBadge {
+                        label: DETAIL_STATUS_REFRESHING,
+                        tone: DetailStatusTone::Accent,
+                    },
+                    error_banner: None,
+                    degradation_banner: opt_non_empty(prev.partial_degradation_note.as_deref())
+                        .map(str::to_owned),
+                    body_state: DetailBodyState::Categories,
+                    can_copy: true,
+                    can_refresh: false,
+                    privacy_footer: DETAIL_PRIVACY_FOOTER_TEXT,
+                },
+                None => Self {
+                    categories: build_categories(None),
+                    status_badge: DetailStatusBadge {
+                        label: DETAIL_STATUS_LOADING,
+                        tone: DetailStatusTone::Accent,
+                    },
+                    error_banner: None,
+                    degradation_banner: None,
+                    body_state: DetailBodyState::Loading {
+                        message: DETAIL_LOADING_PLACEHOLDER,
+                    },
+                    can_copy: false,
+                    can_refresh: false,
+                    privacy_footer: DETAIL_PRIVACY_FOOTER_TEXT,
+                },
+            },
+            InventoryState::Failed {
+                cached: Some(inv),
+                reason,
+            } => Self {
+                categories: build_categories(Some(inv)),
+                status_badge: DetailStatusBadge {
+                    label: DETAIL_STATUS_FAILED_CACHED,
+                    tone: DetailStatusTone::Warning,
+                },
+                error_banner: Some(normalized_reason(reason)),
+                degradation_banner: opt_non_empty(inv.partial_degradation_note.as_deref())
+                    .map(str::to_owned),
+                body_state: DetailBodyState::Categories,
+                can_copy: true,
+                can_refresh: true,
+                privacy_footer: DETAIL_PRIVACY_FOOTER_TEXT,
+            },
+            InventoryState::Failed {
+                cached: None,
+                reason,
+            } => Self {
+                categories: build_categories(None),
+                status_badge: DetailStatusBadge {
+                    label: DETAIL_STATUS_FAILED,
+                    tone: DetailStatusTone::Danger,
+                },
+                error_banner: None,
+                degradation_banner: None,
+                body_state: DetailBodyState::Error {
+                    title: DETAIL_ERROR_TITLE,
+                    reason: normalized_reason(reason),
+                },
+                can_copy: false,
+                can_refresh: true,
+                privacy_footer: DETAIL_PRIVACY_FOOTER_TEXT,
+            },
+        }
+    }
+
+    /// Builds a view model from an [`InventoryState`] snapshot with no prior **Displayed Inventory**.
+    #[cfg_attr(not(feature = "test-support"), allow(dead_code))]
     pub fn from_inventory_state(state: &InventoryState) -> Self {
-        Self::from_inventory(inventory_from_state(state))
+        Self::from_state(state, None)
     }
 
     /// Returns the content model for a specific **Detail Category**.
     pub fn category(&self, category: DetailCategory) -> &DetailCategoryContent {
         &self.categories[category.index()]
     }
-}
 
-fn inventory_from_state(state: &InventoryState) -> Option<&HardwareInventory> {
-    match state {
-        InventoryState::Ready(inv) => Some(inv),
-        InventoryState::Failed { cached, .. } => cached.as_ref(),
-        InventoryState::Loading => None,
+    /// Returns all active non-blocking banners below the header in display order
+    /// (error banner first, amber `partial_degradation_note` banner second).
+    pub fn banners(&self) -> Vec<DetailBanner> {
+        let mut out = Vec::new();
+        if let Some(reason) = &self.error_banner {
+            out.push(DetailBanner {
+                tone: DetailBannerTone::Danger,
+                text: reason.clone(),
+            });
+        }
+        if let Some(note) = &self.degradation_banner {
+            out.push(DetailBanner {
+                tone: DetailBannerTone::Warning,
+                text: note.clone(),
+            });
+        }
+        out
     }
 }
 

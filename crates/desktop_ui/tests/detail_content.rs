@@ -515,7 +515,10 @@ fn detail_layout_positions_nav_rail_kv_rows_volume_bars_and_hit_zones() {
         (cpu_layout.content_viewport_rect.right() - DETAIL_WINDOW_WIDTH_DIP).abs() < 1e-3
     );
     assert!(
-        (cpu_layout.content_viewport_rect.bottom() - DETAIL_WINDOW_HEIGHT_DIP).abs() < 1e-3
+        (cpu_layout.content_viewport_rect.bottom() - cpu_layout.footer.rect.y).abs() < 1e-3
+    );
+    assert!(
+        (cpu_layout.footer.rect.bottom() - DETAIL_WINDOW_HEIGHT_DIP).abs() < 1e-3
     );
     assert_eq!(cpu_layout.empty_placeholder, None);
 

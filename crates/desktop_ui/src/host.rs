@@ -3,8 +3,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use contracts::{
-    AppConfig, AutostartStatus, EdgeAnchor, InventoryState, MetricSnapshot, ThemeMode, UiEvent,
-    WindowLayer,
+    AppConfig, AutostartStatus, EdgeAnchor, HardwareInventory, InventoryState, MetricSnapshot,
+    ThemeMode, UiEvent, WindowLayer,
 };
 
 use crate::click_through::effective_click_through;
@@ -12,7 +12,7 @@ use crate::compact_layout::CompactHitZone;
 use crate::desktop_layer::{
     REVEAL_HIGHLIGHT_TICK_MS, RevealHighlight, RevealHighlightTransition,
 };
-use crate::detail_model::DetailCategory;
+use crate::detail_model::{DetailCategory, next_displayed_inventory};
 use crate::detail_renderer::{
     DetailHitZone, DetailScene, DetailWindowHitTest, detail_hit_test, detail_window_hit_test,
 };
@@ -209,6 +209,7 @@ pub struct HostController {
     pending_size_sync_after_drag: bool,
     latest_snapshot: Option<MetricSnapshot>,
     latest_inventory: InventoryState,
+    displayed_inventory: Option<HardwareInventory>,
     tray_state: TrayState,
     render_pause: RenderPauseState,
     device_recovery: DeviceRecoveryTracker,
@@ -235,6 +236,7 @@ impl HostController {
     ) -> Self {
         let latest_snapshot = snapshot_slot.read_latest();
         let latest_inventory = inventory_slot.read_latest();
+        let displayed_inventory = next_displayed_inventory(None, &latest_inventory);
         let mut tray_state = TrayState::new();
         tray_state.mark_startup_ready();
         let effective_click_through =
@@ -270,6 +272,7 @@ impl HostController {
             pending_size_sync_after_drag: false,
             latest_snapshot,
             latest_inventory,
+            displayed_inventory,
             tray_state,
             render_pause: RenderPauseState::new(),
             device_recovery: DeviceRecoveryTracker::new(),
@@ -330,7 +333,35 @@ impl HostController {
     /// Always independent of **Compact View**'s `locked` and **Click-Through** settings.
     #[cfg_attr(not(any(windows, feature = "test-support")), allow(dead_code))]
     pub fn detail_window_hit_test(&self, x_dip: f32, y_dip: f32) -> DetailWindowHitTest {
-        detail_window_hit_test(x_dip, y_dip)
+        match &self.detail_view {
+            Some(detail) => match detail.scene.layout.hit_test(x_dip, y_dip) {
+                DetailHitZone::HeaderDrag => DetailWindowHitTest::Caption,
+                _ => DetailWindowHitTest::Client,
+            },
+            None => detail_window_hit_test(x_dip, y_dip),
+        }
+    }
+
+    fn detail_can_copy(&self) -> bool {
+        self.detail_view
+            .as_ref()
+            .is_some_and(|d| d.scene.layout.copy_button.enabled)
+    }
+
+    fn detail_can_refresh(&self) -> bool {
+        self.detail_view
+            .as_ref()
+            .is_some_and(|d| d.scene.layout.refresh_button.enabled)
+    }
+
+    fn update_inventory_state(&mut self, next_inventory: InventoryState) -> bool {
+        if next_inventory == self.latest_inventory {
+            return false;
+        }
+        self.displayed_inventory =
+            next_displayed_inventory(self.displayed_inventory.take(), &next_inventory);
+        self.latest_inventory = next_inventory;
+        true
     }
 
     fn sync_detail_theme_if_open(&mut self) -> bool {
@@ -345,17 +376,18 @@ impl HostController {
         !self.render_pause.is_paused()
     }
 
-    /// Rebuilds the open **Detail View** scene from `latest_inventory`, `selected_category`,
-    /// and the resolved theme. Returns `true` only when the visible scene changed and
-    /// **Render Pause** is not active.
+    /// Rebuilds the open **Detail View** scene from `latest_inventory`, retained
+    /// `displayed_inventory`, `selected_category`, and the resolved theme. Returns `true` only
+    /// when the visible scene changed and **Render Pause** is not active.
     fn rebuild_detail_scene(&mut self) -> bool {
         let resolved_theme = resolve_theme(self.config.theme, self.system_is_light);
         let Some(detail) = self.detail_view.as_mut() else {
             return false;
         };
-        let next_scene = DetailScene::from_inventory_state(
+        let next_scene = DetailScene::from_state(
             resolved_theme,
             &self.latest_inventory,
+            self.displayed_inventory.as_ref(),
             detail.selected_category,
         );
         if next_scene == detail.scene {
@@ -734,10 +766,9 @@ impl HostController {
             WakeupMessage::Inventory => {
                 self.shared.inventory_dirty.swap(false, Ordering::AcqRel);
                 let next_inventory = self.inventory_slot.read_latest();
-                if next_inventory == self.latest_inventory {
+                if !self.update_inventory_state(next_inventory) {
                     return WakeupAction::default();
                 }
-                self.latest_inventory = next_inventory;
                 let detail_redraw = self.rebuild_detail_scene();
                 WakeupAction {
                     redraw: false,
@@ -1083,9 +1114,10 @@ fn open_or_focus_detail_view<B: HostBackend + ?Sized>(
     );
     let theme = resolve_theme(controller.config.theme, controller.system_is_light);
     let selected_category = DetailCategory::Cpu;
-    let scene = DetailScene::from_inventory_state(
+    let scene = DetailScene::from_state(
         theme,
         &controller.latest_inventory,
+        controller.displayed_inventory.as_ref(),
         selected_category,
     );
 
@@ -1168,6 +1200,18 @@ pub fn dispatch_detail_left_click<B: HostBackend + ?Sized>(
     }
     match controller.detail_hit_test(x_dip, y_dip) {
         DetailHitZone::CloseButton => dispatch_detail_close(backend, controller),
+        DetailHitZone::CopySummaryButton => {
+            if controller.detail_can_copy() {
+                controller.emit_event(UiEvent::CopyInventorySummary);
+            }
+            false
+        }
+        DetailHitZone::RefreshButton => {
+            if controller.detail_can_refresh() {
+                controller.emit_event(UiEvent::RequestInventoryRefresh);
+            }
+            false
+        }
         DetailHitZone::NavItem(category) => {
             if controller.select_detail_category(category) {
                 render_current_detail_scene(backend, controller)
@@ -1763,7 +1807,8 @@ fn apply_pause_transition<B: HostBackend + ?Sized>(
         .shared
         .inventory_dirty
         .swap(false, Ordering::AcqRel);
-    controller.latest_inventory = controller.inventory_slot.read_latest();
+    let next_inventory = controller.inventory_slot.read_latest();
+    let _ = controller.update_inventory_state(next_inventory);
     let _ = controller.rebuild_detail_scene();
 
     let mut detail_already_rendered = false;

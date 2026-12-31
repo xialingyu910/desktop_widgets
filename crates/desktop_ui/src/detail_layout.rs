@@ -1,11 +1,52 @@
 use crate::compact_layout::DipRect;
 use crate::detail_model::{
-    DetailCategory, DetailEntry, DetailViewModel, VolumeBarTone,
+    DETAIL_COPY_BUTTON_LABEL, DETAIL_REFRESH_BUTTON_LABEL, DETAIL_STATUS_CACHED,
+    DETAIL_STATUS_FAILED_CACHED, DetailBannerTone, DetailBodyState, DetailCategory, DetailEntry,
+    DetailStatusTone, DetailViewModel, VolumeBarTone,
 };
 use crate::window::{
     DETAIL_HEADER_HEIGHT_DIP, DETAIL_WINDOW_HEIGHT_DIP, DETAIL_WINDOW_WIDTH_DIP,
     detail_close_button_rect, detail_header_rect,
 };
+
+/// Horizontal padding inside the top header bar in DIPs.
+pub const DETAIL_HEADER_PAD_X_DIP: f32 = 16.0;
+
+/// Reserved width for the top-left header title (`"硬件详细信息"`) in DIPs.
+pub const DETAIL_HEADER_TITLE_WIDTH_DIP: f32 = 92.0;
+
+/// Horizontal spacing between adjacent header controls in DIPs.
+pub const DETAIL_HEADER_CONTROL_GAP_DIP: f32 = 8.0;
+
+/// Height of the header action buttons (`"复制配置摘要"`, `"刷新"`) in DIPs.
+pub const DETAIL_HEADER_BUTTON_HEIGHT_DIP: f32 = 28.0;
+
+/// Corner radius of header action buttons in DIPs.
+pub const DETAIL_HEADER_BUTTON_CORNER_RADIUS_DIP: f32 = 6.0;
+
+/// Width of the header `"复制配置摘要"` button in DIPs.
+pub const DETAIL_COPY_BUTTON_WIDTH_DIP: f32 = 96.0;
+
+/// Width of the header `"刷新"` button in DIPs.
+pub const DETAIL_REFRESH_BUTTON_WIDTH_DIP: f32 = 52.0;
+
+/// Height of the header status badge pill in DIPs.
+pub const DETAIL_STATUS_BADGE_HEIGHT_DIP: f32 = 22.0;
+
+/// Corner radius of the header status badge pill in DIPs.
+pub const DETAIL_STATUS_BADGE_CORNER_RADIUS_DIP: f32 = 11.0;
+
+/// Height of each non-blocking banner strip below the header in DIPs.
+pub const DETAIL_BANNER_HEIGHT_DIP: f32 = 30.0;
+
+/// Horizontal padding inside a banner strip in DIPs.
+pub const DETAIL_BANNER_PAD_X_DIP: f32 = 16.0;
+
+/// Height of the pinned bottom privacy-footer strip in DIPs.
+pub const DETAIL_FOOTER_HEIGHT_DIP: f32 = 28.0;
+
+/// Horizontal padding inside the bottom privacy-footer strip in DIPs.
+pub const DETAIL_FOOTER_PAD_X_DIP: f32 = 16.0;
 
 /// Width of the left **Detail Category** navigation rail in DIPs.
 pub const DETAIL_NAV_RAIL_WIDTH_DIP: f32 = 140.0;
@@ -76,13 +117,17 @@ pub const DETAIL_VOLUME_BAR_CORNER_RADIUS_DIP: f32 = 4.0;
 /// Logical hit zones of the **Detail View** window (in client-area DIPs).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DetailHitZone {
-    /// Draggable top header bar excluding interactive controls (such as `×`).
+    /// Draggable top header bar excluding interactive buttons.
     HeaderDrag,
+    /// Header `"复制配置摘要"` action button.
+    CopySummaryButton,
+    /// Header `"刷新"` action button.
+    RefreshButton,
     /// Top-right close (`×`) button.
     CloseButton,
     /// One of the 7 fixed **Detail Category** navigation items in the left rail.
     NavItem(DetailCategory),
-    /// Main body area below the header bar (right pane or non-item nav rail padding).
+    /// Main body area below the header bar (banners, right pane, nav padding, privacy footer).
     Body,
     /// Outside the `600×430 DIP` card bounds.
     Outside,
@@ -93,6 +138,57 @@ pub enum DetailHitZone {
 pub enum DetailWindowHitTest {
     Client,
     Caption,
+}
+
+/// Computed DIP geometry for the header status badge pill.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DetailStatusBadgeLayout {
+    pub rect: DipRect,
+    pub label: &'static str,
+    pub tone: DetailStatusTone,
+}
+
+/// Computed DIP geometry for one header action button (`"复制配置摘要"` or `"刷新"`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DetailActionButtonLayout {
+    pub rect: DipRect,
+    pub label: &'static str,
+    pub enabled: bool,
+}
+
+/// Computed DIP geometry for one non-blocking banner below the header.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DetailBannerLayout {
+    pub rect: DipRect,
+    pub text_rect: DipRect,
+    pub tone: DetailBannerTone,
+    pub text: String,
+}
+
+/// Computed DIP geometry for the pinned bottom privacy-footer strip.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DetailFooterLayout {
+    pub rect: DipRect,
+    pub text_rect: DipRect,
+    pub text: &'static str,
+}
+
+/// Kind of whole-page state placeholder rendered in the right pane when no **Displayed Inventory**
+/// is available.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DetailStatePlaceholderKind {
+    Loading,
+    Error,
+}
+
+/// Centered whole-page placeholder layout for initial `Loading` or `Failed { cached: None }`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DetailStatePlaceholderLayout {
+    pub kind: DetailStatePlaceholderKind,
+    pub title_rect: DipRect,
+    pub title: String,
+    pub detail_rect: Option<DipRect>,
+    pub detail: Option<String>,
 }
 
 /// Computed DIP geometry for one left-rail navigation button.
@@ -160,7 +256,12 @@ pub struct DetailEmptyPlaceholderLayout {
 #[derive(Clone, Debug, PartialEq)]
 pub struct DetailLayout {
     pub header_rect: DipRect,
+    pub header_title_rect: DipRect,
+    pub status_badge: DetailStatusBadgeLayout,
+    pub copy_button: DetailActionButtonLayout,
+    pub refresh_button: DetailActionButtonLayout,
     pub close_button_rect: DipRect,
+    pub banners: Vec<DetailBannerLayout>,
     pub nav_rail_rect: DipRect,
     pub nav_items: Vec<DetailNavItemLayout>,
     pub content_viewport_rect: DipRect,
@@ -168,9 +269,11 @@ pub struct DetailLayout {
     pub category_title: &'static str,
     pub items: Vec<DetailLayoutItem>,
     pub empty_placeholder: Option<DetailEmptyPlaceholderLayout>,
+    pub state_placeholder: Option<DetailStatePlaceholderLayout>,
     /// Total vertical content height inside `content_viewport_rect` (including top/bottom padding),
     /// used by #55 to compute `max_scroll_dip = (content_height_dip - viewport.height).max(0.0)`.
     pub content_height_dip: f32,
+    pub footer: DetailFooterLayout,
 }
 
 impl DetailLayout {
@@ -182,6 +285,12 @@ impl DetailLayout {
         }
         if self.close_button_rect.contains(x_dip, y_dip) {
             return DetailHitZone::CloseButton;
+        }
+        if self.refresh_button.rect.contains(x_dip, y_dip) {
+            return DetailHitZone::RefreshButton;
+        }
+        if self.copy_button.rect.contains(x_dip, y_dip) {
+            return DetailHitZone::CopySummaryButton;
         }
         if self.header_rect.contains(x_dip, y_dip) {
             return DetailHitZone::HeaderDrag;
@@ -195,8 +304,43 @@ impl DetailLayout {
     }
 }
 
-/// Computes the fixed 7-item left navigation rail geometry for a given `body_top_y` and
-/// `body_height`.
+/// Returns the fixed DIP bounds of the header `"刷新"` button.
+pub fn detail_refresh_button_rect() -> DipRect {
+    let close = detail_close_button_rect();
+    let x = close.x - DETAIL_HEADER_CONTROL_GAP_DIP - DETAIL_REFRESH_BUTTON_WIDTH_DIP;
+    let y = (DETAIL_HEADER_HEIGHT_DIP - DETAIL_HEADER_BUTTON_HEIGHT_DIP) * 0.5;
+    DipRect::new(
+        x,
+        y,
+        DETAIL_REFRESH_BUTTON_WIDTH_DIP,
+        DETAIL_HEADER_BUTTON_HEIGHT_DIP,
+    )
+}
+
+/// Returns the fixed DIP bounds of the header `"复制配置摘要"` button.
+pub fn detail_copy_button_rect() -> DipRect {
+    let refresh = detail_refresh_button_rect();
+    let x = refresh.x - DETAIL_HEADER_CONTROL_GAP_DIP - DETAIL_COPY_BUTTON_WIDTH_DIP;
+    let y = (DETAIL_HEADER_HEIGHT_DIP - DETAIL_HEADER_BUTTON_HEIGHT_DIP) * 0.5;
+    DipRect::new(
+        x,
+        y,
+        DETAIL_COPY_BUTTON_WIDTH_DIP,
+        DETAIL_HEADER_BUTTON_HEIGHT_DIP,
+    )
+}
+
+fn status_badge_width_dip(label: &'static str) -> f32 {
+    if label == DETAIL_STATUS_CACHED {
+        56.0
+    } else if label == DETAIL_STATUS_FAILED_CACHED {
+        138.0
+    } else {
+        68.0
+    }
+}
+
+/// Computes the fixed 7-item left navigation rail geometry for a given `body_top_y`.
 fn build_nav_items(
     body_top_y: f32,
     selected_category: DetailCategory,
@@ -243,6 +387,12 @@ pub fn detail_hit_test(x_dip: f32, y_dip: f32) -> DetailHitZone {
     if detail_close_button_rect().contains(x_dip, y_dip) {
         return DetailHitZone::CloseButton;
     }
+    if detail_refresh_button_rect().contains(x_dip, y_dip) {
+        return DetailHitZone::RefreshButton;
+    }
+    if detail_copy_button_rect().contains(x_dip, y_dip) {
+        return DetailHitZone::CopySummaryButton;
+    }
     if detail_header_rect().contains(x_dip, y_dip) {
         return DetailHitZone::HeaderDrag;
     }
@@ -262,7 +412,9 @@ pub fn detail_hit_test(x_dip: f32, y_dip: f32) -> DetailHitZone {
 pub fn detail_window_hit_test(x_dip: f32, y_dip: f32) -> DetailWindowHitTest {
     match detail_hit_test(x_dip, y_dip) {
         DetailHitZone::HeaderDrag => DetailWindowHitTest::Caption,
-        DetailHitZone::CloseButton
+        DetailHitZone::CopySummaryButton
+        | DetailHitZone::RefreshButton
+        | DetailHitZone::CloseButton
         | DetailHitZone::NavItem(_)
         | DetailHitZone::Body
         | DetailHitZone::Outside => DetailWindowHitTest::Client,
@@ -276,9 +428,77 @@ pub fn compute_detail_layout(
 ) -> DetailLayout {
     let header_rect = detail_header_rect();
     let close_button_rect = detail_close_button_rect();
+    let refresh_rect = detail_refresh_button_rect();
+    let copy_rect = detail_copy_button_rect();
 
-    let body_top_y = DETAIL_HEADER_HEIGHT_DIP;
-    let body_bottom_y = DETAIL_WINDOW_HEIGHT_DIP;
+    let header_title_rect = DipRect::new(
+        DETAIL_HEADER_PAD_X_DIP,
+        0.0,
+        DETAIL_HEADER_TITLE_WIDTH_DIP,
+        DETAIL_HEADER_HEIGHT_DIP,
+    );
+
+    let badge_x = header_title_rect.right() + DETAIL_HEADER_CONTROL_GAP_DIP;
+    let max_badge_w = (copy_rect.x - DETAIL_HEADER_CONTROL_GAP_DIP - badge_x).max(0.0);
+    let badge_w = status_badge_width_dip(model.status_badge.label).min(max_badge_w);
+    let badge_y = (DETAIL_HEADER_HEIGHT_DIP - DETAIL_STATUS_BADGE_HEIGHT_DIP) * 0.5;
+    let status_badge = DetailStatusBadgeLayout {
+        rect: DipRect::new(badge_x, badge_y, badge_w, DETAIL_STATUS_BADGE_HEIGHT_DIP),
+        label: model.status_badge.label,
+        tone: model.status_badge.tone,
+    };
+
+    let copy_button = DetailActionButtonLayout {
+        rect: copy_rect,
+        label: DETAIL_COPY_BUTTON_LABEL,
+        enabled: model.can_copy,
+    };
+    let refresh_button = DetailActionButtonLayout {
+        rect: refresh_rect,
+        label: DETAIL_REFRESH_BUTTON_LABEL,
+        enabled: model.can_refresh,
+    };
+
+    // Stack non-blocking banners directly below the header across the full window width.
+    let mut banner_y = DETAIL_HEADER_HEIGHT_DIP;
+    let mut banners = Vec::new();
+    for banner in model.banners() {
+        let rect = DipRect::new(0.0, banner_y, DETAIL_WINDOW_WIDTH_DIP, DETAIL_BANNER_HEIGHT_DIP);
+        let text_rect = DipRect::new(
+            DETAIL_BANNER_PAD_X_DIP,
+            banner_y,
+            (DETAIL_WINDOW_WIDTH_DIP - DETAIL_BANNER_PAD_X_DIP * 2.0).max(0.0),
+            DETAIL_BANNER_HEIGHT_DIP,
+        );
+        banners.push(DetailBannerLayout {
+            rect,
+            text_rect,
+            tone: banner.tone,
+            text: banner.text,
+        });
+        banner_y += DETAIL_BANNER_HEIGHT_DIP;
+    }
+
+    // Pin the bottom privacy-footer strip at the bottom of the 600x430 DIP window.
+    let footer_y = (DETAIL_WINDOW_HEIGHT_DIP - DETAIL_FOOTER_HEIGHT_DIP).max(banner_y);
+    let footer = DetailFooterLayout {
+        rect: DipRect::new(
+            0.0,
+            footer_y,
+            DETAIL_WINDOW_WIDTH_DIP,
+            (DETAIL_WINDOW_HEIGHT_DIP - footer_y).max(0.0),
+        ),
+        text_rect: DipRect::new(
+            DETAIL_FOOTER_PAD_X_DIP,
+            footer_y,
+            (DETAIL_WINDOW_WIDTH_DIP - DETAIL_FOOTER_PAD_X_DIP * 2.0).max(0.0),
+            (DETAIL_WINDOW_HEIGHT_DIP - footer_y).max(0.0),
+        ),
+        text: model.privacy_footer,
+    };
+
+    let body_top_y = banner_y;
+    let body_bottom_y = footer.rect.y;
     let body_height = (body_bottom_y - body_top_y).max(0.0);
 
     let nav_rail_rect = DipRect::new(0.0, body_top_y, DETAIL_NAV_RAIL_WIDTH_DIP, body_height);
@@ -301,115 +521,185 @@ pub fn compute_detail_layout(
         inner_width,
         DETAIL_CATEGORY_TITLE_HEIGHT_DIP,
     );
-    cursor_y += DETAIL_CATEGORY_TITLE_HEIGHT_DIP + DETAIL_CATEGORY_TITLE_GAP_DIP;
 
-    let category_content = model.category(selected_category);
     let mut items = Vec::new();
     let empty_placeholder;
+    let state_placeholder;
+    let content_height_dip;
 
-    if let Some(placeholder_text) = category_content.empty_placeholder {
-        let ph_height = 28.0;
-        let ph_y = content_viewport_rect.y + (content_viewport_rect.height - ph_height) * 0.5;
-        empty_placeholder = Some(DetailEmptyPlaceholderLayout {
-            rect: DipRect::new(inner_x, ph_y, inner_width, ph_height),
-            text: placeholder_text,
-        });
-        cursor_y = (ph_y + ph_height).max(cursor_y);
-    } else {
-        empty_placeholder = None;
-        let key_w = DETAIL_KV_KEY_WIDTH_DIP.min(inner_width);
-        let value_x = inner_x + key_w + DETAIL_KV_COL_GAP_DIP;
-        let value_w = (inner_x + inner_width - value_x).max(0.0);
+    match &model.body_state {
+        DetailBodyState::Loading { message } => {
+            let title_h = 28.0;
+            let title_y =
+                content_viewport_rect.y + (content_viewport_rect.height - title_h) * 0.5;
+            state_placeholder = Some(DetailStatePlaceholderLayout {
+                kind: DetailStatePlaceholderKind::Loading,
+                title_rect: DipRect::new(inner_x, title_y, inner_width, title_h),
+                title: (*message).to_owned(),
+                detail_rect: None,
+                detail: None,
+            });
+            empty_placeholder = None;
+            content_height_dip = content_viewport_rect.height;
+        }
+        DetailBodyState::Error { title, reason } => {
+            let title_h = 24.0;
+            let gap = 8.0;
+            let detail_h = 64.0;
+            let block_h = title_h + gap + detail_h;
+            let block_y =
+                content_viewport_rect.y + (content_viewport_rect.height - block_h).max(0.0) * 0.5;
+            let title_rect = DipRect::new(inner_x, block_y, inner_width, title_h);
+            let detail_rect = DipRect::new(
+                inner_x,
+                block_y + title_h + gap,
+                inner_width,
+                detail_h.min((content_viewport_rect.bottom() - (block_y + title_h + gap)).max(0.0)),
+            );
+            state_placeholder = Some(DetailStatePlaceholderLayout {
+                kind: DetailStatePlaceholderKind::Error,
+                title_rect,
+                title: (*title).to_owned(),
+                detail_rect: Some(detail_rect),
+                detail: Some(reason.clone()),
+            });
+            empty_placeholder = None;
+            content_height_dip = content_viewport_rect.height;
+        }
+        DetailBodyState::Categories => {
+            state_placeholder = None;
+            cursor_y += DETAIL_CATEGORY_TITLE_HEIGHT_DIP + DETAIL_CATEGORY_TITLE_GAP_DIP;
 
-        for (sec_idx, section) in category_content.sections.iter().enumerate() {
-            if sec_idx > 0 {
-                let divider_y = cursor_y + DETAIL_SECTION_GAP_DIP * 0.5;
-                items.push(DetailLayoutItem::SectionDivider {
-                    x_start: inner_x,
-                    x_end: inner_x + inner_width,
-                    y: divider_y,
+            let category_content = model.category(selected_category);
+            if let Some(placeholder_text) = category_content.empty_placeholder {
+                let ph_height = 28.0;
+                let ph_y =
+                    content_viewport_rect.y + (content_viewport_rect.height - ph_height) * 0.5;
+                empty_placeholder = Some(DetailEmptyPlaceholderLayout {
+                    rect: DipRect::new(inner_x, ph_y, inner_width, ph_height),
+                    text: placeholder_text,
                 });
-                cursor_y += DETAIL_SECTION_GAP_DIP;
-            }
+                cursor_y = (ph_y + ph_height).max(cursor_y);
+            } else {
+                empty_placeholder = None;
+                let key_w = DETAIL_KV_KEY_WIDTH_DIP.min(inner_width);
+                let value_x = inner_x + key_w + DETAIL_KV_COL_GAP_DIP;
+                let value_w = (inner_x + inner_width - value_x).max(0.0);
 
-            if let Some(title) = &section.title {
-                items.push(DetailLayoutItem::SectionHeader {
-                    rect: DipRect::new(inner_x, cursor_y, inner_width, DETAIL_SECTION_HEADER_HEIGHT_DIP),
-                    title: title.clone(),
-                });
-                cursor_y += DETAIL_SECTION_HEADER_HEIGHT_DIP + DETAIL_SECTION_HEADER_GAP_DIP;
-            }
-
-            for (entry_idx, entry) in section.entries.iter().enumerate() {
-                match entry {
-                    DetailEntry::KeyValue(kv) => {
-                        if entry_idx > 0 {
-                            cursor_y += DETAIL_KV_ROW_GAP_DIP;
-                        }
-                        let row_rect =
-                            DipRect::new(inner_x, cursor_y, inner_width, DETAIL_KV_ROW_HEIGHT_DIP);
-                        let key_rect =
-                            DipRect::new(inner_x, cursor_y, key_w, DETAIL_KV_ROW_HEIGHT_DIP);
-                        let value_rect =
-                            DipRect::new(value_x, cursor_y, value_w, DETAIL_KV_ROW_HEIGHT_DIP);
-                        items.push(DetailLayoutItem::KeyValue(DetailKvRowLayout {
-                            row_rect,
-                            key_rect,
-                            value_rect,
-                            key: kv.key.clone(),
-                            value: kv.value.clone(),
-                        }));
-                        cursor_y += DETAIL_KV_ROW_HEIGHT_DIP;
+                for (sec_idx, section) in category_content.sections.iter().enumerate() {
+                    if sec_idx > 0 {
+                        let divider_y = cursor_y + DETAIL_SECTION_GAP_DIP * 0.5;
+                        items.push(DetailLayoutItem::SectionDivider {
+                            x_start: inner_x,
+                            x_end: inner_x + inner_width,
+                            y: divider_y,
+                        });
+                        cursor_y += DETAIL_SECTION_GAP_DIP;
                     }
-                    DetailEntry::VolumeBar(bar) => {
-                        if entry_idx > 0 {
-                            cursor_y += DETAIL_VOLUME_ROW_GAP_DIP;
+
+                    if let Some(title) = &section.title {
+                        items.push(DetailLayoutItem::SectionHeader {
+                            rect: DipRect::new(
+                                inner_x,
+                                cursor_y,
+                                inner_width,
+                                DETAIL_SECTION_HEADER_HEIGHT_DIP,
+                            ),
+                            title: title.clone(),
+                        });
+                        cursor_y +=
+                            DETAIL_SECTION_HEADER_HEIGHT_DIP + DETAIL_SECTION_HEADER_GAP_DIP;
+                    }
+
+                    for (entry_idx, entry) in section.entries.iter().enumerate() {
+                        match entry {
+                            DetailEntry::KeyValue(kv) => {
+                                if entry_idx > 0 {
+                                    cursor_y += DETAIL_KV_ROW_GAP_DIP;
+                                }
+                                let row_rect = DipRect::new(
+                                    inner_x,
+                                    cursor_y,
+                                    inner_width,
+                                    DETAIL_KV_ROW_HEIGHT_DIP,
+                                );
+                                let key_rect = DipRect::new(
+                                    inner_x,
+                                    cursor_y,
+                                    key_w,
+                                    DETAIL_KV_ROW_HEIGHT_DIP,
+                                );
+                                let value_rect = DipRect::new(
+                                    value_x,
+                                    cursor_y,
+                                    value_w,
+                                    DETAIL_KV_ROW_HEIGHT_DIP,
+                                );
+                                items.push(DetailLayoutItem::KeyValue(DetailKvRowLayout {
+                                    row_rect,
+                                    key_rect,
+                                    value_rect,
+                                    key: kv.key.clone(),
+                                    value: kv.value.clone(),
+                                }));
+                                cursor_y += DETAIL_KV_ROW_HEIGHT_DIP;
+                            }
+                            DetailEntry::VolumeBar(bar) => {
+                                if entry_idx > 0 {
+                                    cursor_y += DETAIL_VOLUME_ROW_GAP_DIP;
+                                }
+                                let row_rect = DipRect::new(
+                                    inner_x,
+                                    cursor_y,
+                                    inner_width,
+                                    DETAIL_VOLUME_ROW_HEIGHT_DIP,
+                                );
+                                let title_rect = DipRect::new(inner_x, cursor_y, inner_width, 18.0);
+                                let track_rect = DipRect::new(
+                                    inner_x,
+                                    cursor_y + 22.0,
+                                    inner_width,
+                                    DETAIL_VOLUME_TRACK_HEIGHT_DIP,
+                                );
+                                let clamped_ratio = bar.fill_ratio.clamp(0.0, 1.0);
+                                let fill_rect = DipRect::new(
+                                    track_rect.x,
+                                    track_rect.y,
+                                    track_rect.width * clamped_ratio,
+                                    track_rect.height,
+                                );
+                                let label_rect =
+                                    DipRect::new(inner_x, cursor_y + 34.0, inner_width, 16.0);
+                                items.push(DetailLayoutItem::VolumeBar(DetailVolumeBarLayout {
+                                    row_rect,
+                                    title_rect,
+                                    track_rect,
+                                    fill_rect,
+                                    label_rect,
+                                    title: bar.title.clone(),
+                                    usage_label: bar.usage_label.clone(),
+                                    fill_ratio: clamped_ratio,
+                                    tone: bar.tone,
+                                }));
+                                cursor_y += DETAIL_VOLUME_ROW_HEIGHT_DIP;
+                            }
                         }
-                        let row_rect = DipRect::new(
-                            inner_x,
-                            cursor_y,
-                            inner_width,
-                            DETAIL_VOLUME_ROW_HEIGHT_DIP,
-                        );
-                        let title_rect = DipRect::new(inner_x, cursor_y, inner_width, 18.0);
-                        let track_rect = DipRect::new(
-                            inner_x,
-                            cursor_y + 22.0,
-                            inner_width,
-                            DETAIL_VOLUME_TRACK_HEIGHT_DIP,
-                        );
-                        let clamped_ratio = bar.fill_ratio.clamp(0.0, 1.0);
-                        let fill_rect = DipRect::new(
-                            track_rect.x,
-                            track_rect.y,
-                            track_rect.width * clamped_ratio,
-                            track_rect.height,
-                        );
-                        let label_rect = DipRect::new(inner_x, cursor_y + 34.0, inner_width, 16.0);
-                        items.push(DetailLayoutItem::VolumeBar(DetailVolumeBarLayout {
-                            row_rect,
-                            title_rect,
-                            track_rect,
-                            fill_rect,
-                            label_rect,
-                            title: bar.title.clone(),
-                            usage_label: bar.usage_label.clone(),
-                            fill_ratio: clamped_ratio,
-                            tone: bar.tone,
-                        }));
-                        cursor_y += DETAIL_VOLUME_ROW_HEIGHT_DIP;
                     }
                 }
             }
+            content_height_dip =
+                (cursor_y - content_viewport_rect.y + DETAIL_CONTENT_PAD_BOTTOM_DIP).max(0.0);
         }
     }
 
-    let content_height_dip =
-        (cursor_y - content_viewport_rect.y + DETAIL_CONTENT_PAD_BOTTOM_DIP).max(0.0);
-
     DetailLayout {
         header_rect,
+        header_title_rect,
+        status_badge,
+        copy_button,
+        refresh_button,
         close_button_rect,
+        banners,
         nav_rail_rect,
         nav_items,
         content_viewport_rect,
@@ -417,6 +707,8 @@ pub fn compute_detail_layout(
         category_title: selected_category.label(),
         items,
         empty_placeholder,
+        state_placeholder,
         content_height_dip,
+        footer,
     }
 }
