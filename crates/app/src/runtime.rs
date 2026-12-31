@@ -232,6 +232,15 @@ fn handle_power_pause_changed<U>(shared: &Mutex<RuntimeShared<U>>, paused: bool)
     }
 }
 
+fn handle_device_topology_changed<U>(shared: &Mutex<RuntimeShared<U>>) {
+    let guard = shared.lock().unwrap_or_else(|err| err.into_inner());
+    if let Some(metrics_worker) = guard.metrics_worker.as_ref() {
+        metrics_worker.notify_device_topology_changed();
+    } else {
+        log::warn!("received DeviceTopologyChanged before metrics worker was ready; ignoring");
+    }
+}
+
 fn current_wakeup<U: Clone>(shared: &Mutex<RuntimeShared<U>>) -> Option<U> {
     shared
         .lock()
@@ -303,6 +312,11 @@ where
                 wakeup.show_tray_notice(&notice.title, &notice.body);
             }
 
+            let inventory_worker = InventoryWorkerHandle::spawn(
+                inventory_scanner,
+                on_ready_inventory_slot,
+                wakeup.clone(),
+            );
             let metrics_worker = MetricsWorkerHandle::spawn(
                 sampler_factory,
                 selection,
@@ -310,11 +324,7 @@ where
                 clock,
                 on_ready_snapshot_slot,
                 wakeup.clone(),
-            );
-            let inventory_worker = InventoryWorkerHandle::spawn(
-                inventory_scanner,
-                on_ready_inventory_slot,
-                wakeup.clone(),
+                inventory_worker.rescan_handle(),
             );
             let settings_worker =
                 SettingsWorkerHandle::spawn(config_port, autostart, wakeup.clone());
@@ -351,14 +361,14 @@ where
             UiEvent::PowerPauseChanged { paused } => {
                 handle_power_pause_changed(&on_event_shared, paused);
             }
+            UiEvent::DeviceTopologyChanged => {
+                handle_device_topology_changed(&on_event_shared);
+            }
             UiEvent::ExitRequested => {
                 stop_workers(&on_event_shared);
                 if let Some(wakeup) = current_wakeup(&on_event_shared) {
                     wakeup.request_exit();
                 }
-            }
-            other => {
-                log::debug!("ignoring UI event not yet wired: {other:?}");
             }
         },
     );

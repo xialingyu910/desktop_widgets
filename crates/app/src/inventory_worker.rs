@@ -4,7 +4,7 @@ use std::thread;
 use contracts::{HardwareInventory, InventoryState};
 use inventory::InventoryError;
 
-use crate::ports::{InventoryScanning, UiNotifier};
+use crate::ports::{InventoryRescanTrigger, InventoryScanning, UiNotifier};
 use crate::slot::OverwriteSlot;
 
 struct InventoryMailbox {
@@ -35,6 +35,15 @@ impl SharedMailbox {
             .lock()
             .unwrap_or_else(|err| err.into_inner())
             .shutdown
+    }
+
+    fn request_full_scan(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        if guard.shutdown {
+            return;
+        }
+        guard.full_scan_pending = true;
+        self.work_cvar.notify_one();
     }
 }
 
@@ -190,6 +199,27 @@ fn run_inventory_worker<S, U>(
     }
 }
 
+/// Cloneable handle that requests a full **Hardware Inventory** rescan on the
+/// inventory worker without owning its shutdown lifecycle.
+#[derive(Clone)]
+pub struct InventoryRescanHandle {
+    shared: Arc<SharedMailbox>,
+}
+
+impl InventoryRescanHandle {
+    /// Requests a full hardware inventory rescan (coalesced with any pending
+    /// or in-flight scan).
+    pub fn request_full_scan(&self) {
+        self.shared.request_full_scan();
+    }
+}
+
+impl InventoryRescanTrigger for InventoryRescanHandle {
+    fn request_full_scan(&self) {
+        InventoryRescanHandle::request_full_scan(self);
+    }
+}
+
 /// Owns the dedicated **Hardware Inventory** worker thread.
 ///
 /// Requests are processed serially on a single thread so `scan()` is never
@@ -220,19 +250,19 @@ impl InventoryWorkerHandle {
         Self { shared }
     }
 
+    /// Returns a cloneable trigger handle that can request full inventory
+    /// rescans from another worker (such as **Device Change Debounce**) without
+    /// owning shutdown.
+    pub fn rescan_handle(&self) -> InventoryRescanHandle {
+        InventoryRescanHandle {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+
     /// Requests a full hardware inventory rescan. Multiple calls while a scan
     /// is running coalesce into at most one follow-up scan.
     pub fn request_full_scan(&self) {
-        let mut guard = self
-            .shared
-            .state
-            .lock()
-            .unwrap_or_else(|err| err.into_inner());
-        if guard.shutdown {
-            return;
-        }
-        guard.full_scan_pending = true;
-        self.shared.work_cvar.notify_one();
+        self.shared.request_full_scan();
     }
 
     /// Requests a lightweight logical-volume capacity refresh.

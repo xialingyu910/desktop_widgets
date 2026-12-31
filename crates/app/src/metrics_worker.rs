@@ -6,8 +6,9 @@ use std::time::{Duration, Instant};
 use contracts::{MetricSnapshot, MetricsSelection, RefreshInterval};
 
 use crate::ports::{
-    BoundedCommandSender, BoundedSendError, Clock, CommandReceiver, MetricsSamplerFactory,
-    MetricsSampling, RecvOutcome, TryRecvOutcome, UiNotifier, bounded_command_channel,
+    BoundedCommandSender, BoundedSendError, Clock, CommandReceiver, InventoryRescanTrigger,
+    MetricsSamplerFactory, MetricsSampling, RecvOutcome, TryRecvOutcome, UiNotifier,
+    bounded_command_channel,
 };
 use crate::slot::OverwriteSlot;
 
@@ -18,6 +19,9 @@ pub const METRICS_COMMAND_CHANNEL_BOUND: usize = 32;
 /// sample during **Resume Warmup**.
 pub const RESUME_WARMUP_DELAY: Duration = Duration::from_millis(250);
 
+/// Trailing quiet window for **Device Change Debounce**.
+pub const DEVICE_CHANGE_DEBOUNCE: Duration = Duration::from_secs(2);
+
 const METRICS_INIT_FAILED_TITLE: &str = "实时监控初始化失败";
 
 /// Control commands dispatched to the metrics worker thread.
@@ -26,6 +30,7 @@ pub enum MetricsCommand {
     SetInterval(RefreshInterval),
     UpdateSelection(MetricsSelection),
     SetPowerPaused(bool),
+    DeviceTopologyChanged,
     Stop,
 }
 
@@ -45,9 +50,17 @@ pub enum WorkerFlow {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WorkerPhase {
-    Running { next_sample_at: Instant },
-    Paused,
-    WarmingUp { deadline: Instant },
+    Running {
+        next_sample_at: Instant,
+        device_debounce_deadline: Option<Instant>,
+    },
+    Paused {
+        device_change_pending: bool,
+    },
+    WarmingUp {
+        deadline: Instant,
+        device_change_pending: bool,
+    },
 }
 
 /// Pure scheduling state machine for the metrics worker thread.
@@ -66,6 +79,7 @@ impl MetricsWorkerState {
             last_sample_at: None,
             phase: WorkerPhase::Running {
                 next_sample_at: start_at,
+                device_debounce_deadline: None,
             },
         }
     }
@@ -76,11 +90,18 @@ impl MetricsWorkerState {
 
     pub fn next_wait(&self, now: Instant) -> WaitStrategy {
         match self.phase {
-            WorkerPhase::Running { next_sample_at } => {
-                WaitStrategy::Timeout(next_sample_at.saturating_duration_since(now))
+            WorkerPhase::Running {
+                next_sample_at,
+                device_debounce_deadline,
+            } => {
+                let earliest = match device_debounce_deadline {
+                    Some(debounce_at) => next_sample_at.min(debounce_at),
+                    None => next_sample_at,
+                };
+                WaitStrategy::Timeout(earliest.saturating_duration_since(now))
             }
-            WorkerPhase::Paused => WaitStrategy::Forever,
-            WorkerPhase::WarmingUp { deadline } => {
+            WorkerPhase::Paused { .. } => WaitStrategy::Forever,
+            WorkerPhase::WarmingUp { deadline, .. } => {
                 WaitStrategy::Timeout(deadline.saturating_duration_since(now))
             }
         }
@@ -101,12 +122,10 @@ impl MetricsWorkerState {
         match cmd {
             MetricsCommand::SetInterval(interval) => {
                 self.interval = interval;
-                if matches!(self.phase, WorkerPhase::Running { .. })
+                if let WorkerPhase::Running { next_sample_at, .. } = &mut self.phase
                     && let Some(last) = self.last_sample_at
                 {
-                    self.phase = WorkerPhase::Running {
-                        next_sample_at: last + interval.as_duration(),
-                    };
+                    *next_sample_at = last + interval.as_duration();
                 }
                 WorkerFlow::Continue
             }
@@ -115,18 +134,57 @@ impl MetricsWorkerState {
                 WorkerFlow::Continue
             }
             MetricsCommand::SetPowerPaused(true) => {
-                self.phase = WorkerPhase::Paused;
+                let device_change_pending = match self.phase {
+                    WorkerPhase::Running {
+                        device_debounce_deadline,
+                        ..
+                    } => device_debounce_deadline.is_some(),
+                    WorkerPhase::Paused {
+                        device_change_pending,
+                    }
+                    | WorkerPhase::WarmingUp {
+                        device_change_pending,
+                        ..
+                    } => device_change_pending,
+                };
+                self.phase = WorkerPhase::Paused {
+                    device_change_pending,
+                };
                 WorkerFlow::Continue
             }
             MetricsCommand::SetPowerPaused(false) => {
-                if self.phase == WorkerPhase::Paused {
+                if let WorkerPhase::Paused {
+                    device_change_pending,
+                } = self.phase
+                {
                     sampler.reset_baseline();
                     let snapshot = sampler.sample(now);
                     self.last_sample_at = Some(now);
                     self.phase = WorkerPhase::WarmingUp {
                         deadline: now + RESUME_WARMUP_DELAY,
+                        device_change_pending,
                     };
                     slot.publish(Some(snapshot), || ui.notify_snapshot());
+                }
+                WorkerFlow::Continue
+            }
+            MetricsCommand::DeviceTopologyChanged => {
+                match &mut self.phase {
+                    WorkerPhase::Running {
+                        device_debounce_deadline,
+                        ..
+                    } => {
+                        *device_debounce_deadline = Some(now + DEVICE_CHANGE_DEBOUNCE);
+                    }
+                    WorkerPhase::Paused {
+                        device_change_pending,
+                    }
+                    | WorkerPhase::WarmingUp {
+                        device_change_pending,
+                        ..
+                    } => {
+                        *device_change_pending = true;
+                    }
                 }
                 WorkerFlow::Continue
             }
@@ -134,31 +192,72 @@ impl MetricsWorkerState {
         }
     }
 
-    pub fn on_timeout<S, U>(
+    pub fn on_timeout<S, U, D>(
         &mut self,
         now: Instant,
         sampler: &mut S,
         slot: &OverwriteSlot<Option<MetricSnapshot>>,
         ui: &U,
+        inventory_rescan: &D,
     ) where
         S: MetricsSampling,
         U: UiNotifier,
+        D: InventoryRescanTrigger,
     {
-        if self.phase == WorkerPhase::Paused {
-            return;
+        match self.phase {
+            WorkerPhase::Paused { .. } => {}
+            WorkerPhase::Running {
+                next_sample_at,
+                device_debounce_deadline,
+            } => {
+                let mut next_debounce = device_debounce_deadline;
+                if let Some(debounce_at) = device_debounce_deadline
+                    && now >= debounce_at
+                {
+                    next_debounce = None;
+                    sampler.refresh_devices();
+                    inventory_rescan.request_full_scan();
+                }
+                let next_sample = if now >= next_sample_at {
+                    let snapshot = sampler.sample(now);
+                    self.last_sample_at = Some(now);
+                    slot.publish(Some(snapshot), || ui.notify_snapshot());
+                    now + self.interval.as_duration()
+                } else {
+                    next_sample_at
+                };
+                self.phase = WorkerPhase::Running {
+                    next_sample_at: next_sample,
+                    device_debounce_deadline: next_debounce,
+                };
+            }
+            WorkerPhase::WarmingUp {
+                deadline,
+                device_change_pending,
+            } => {
+                if now < deadline {
+                    return;
+                }
+                let snapshot = sampler.sample(now);
+                self.last_sample_at = Some(now);
+                self.phase = WorkerPhase::Running {
+                    next_sample_at: now + self.interval.as_duration(),
+                    device_debounce_deadline: None,
+                };
+                slot.publish(Some(snapshot), || ui.notify_snapshot());
+                if device_change_pending {
+                    sampler.refresh_devices();
+                    inventory_rescan.request_full_scan();
+                }
+            }
         }
-        let snapshot = sampler.sample(now);
-        self.last_sample_at = Some(now);
-        self.phase = WorkerPhase::Running {
-            next_sample_at: now + self.interval.as_duration(),
-        };
-        slot.publish(Some(snapshot), || ui.notify_snapshot());
     }
 }
 
 /// Runs the `recv_timeout`-driven metrics sampling loop until stopped or
 /// disconnected.
-pub fn run_metrics_loop<R, S, U, C>(
+#[allow(clippy::too_many_arguments)]
+pub fn run_metrics_loop<R, S, U, C, D>(
     rx: &R,
     stop_flag: &AtomicBool,
     initial_interval: RefreshInterval,
@@ -166,11 +265,13 @@ pub fn run_metrics_loop<R, S, U, C>(
     sampler: &mut S,
     slot: &OverwriteSlot<Option<MetricSnapshot>>,
     ui: &U,
+    inventory_rescan: &D,
 ) where
     R: CommandReceiver<MetricsCommand>,
     S: MetricsSampling,
     U: UiNotifier,
     C: Clock,
+    D: InventoryRescanTrigger,
 {
     let mut state = MetricsWorkerState::new(initial_interval, clock.now());
 
@@ -189,7 +290,7 @@ pub fn run_metrics_loop<R, S, U, C>(
                 }
                 TryRecvOutcome::Disconnected => break,
                 TryRecvOutcome::Empty => {
-                    state.on_timeout(now, sampler, slot, ui);
+                    state.on_timeout(now, sampler, slot, ui, inventory_rescan);
                 }
             },
             WaitStrategy::Timeout(dur) => match rx.recv_timeout(dur) {
@@ -205,7 +306,7 @@ pub fn run_metrics_loop<R, S, U, C>(
                     if stop_flag.load(Ordering::Acquire) {
                         break;
                     }
-                    state.on_timeout(clock.now(), sampler, slot, ui);
+                    state.on_timeout(clock.now(), sampler, slot, ui, inventory_rescan);
                 }
                 RecvOutcome::Disconnected => break,
             },
@@ -237,18 +338,20 @@ impl MetricsWorkerHandle {
     /// If `factory.create(selection)` fails, the worker logs the error, shows a
     /// single tray notice, leaves `slot` unchanged (`None`), and exits without
     /// retrying.
-    pub fn spawn<F, U, C>(
+    pub fn spawn<F, U, C, D>(
         factory: F,
         selection: MetricsSelection,
         interval: RefreshInterval,
         clock: C,
         slot: Arc<OverwriteSlot<Option<MetricSnapshot>>>,
         ui: U,
+        inventory_rescan: D,
     ) -> Self
     where
         F: MetricsSamplerFactory,
         U: UiNotifier,
         C: Clock,
+        D: InventoryRescanTrigger,
     {
         let (tx, rx) = bounded_command_channel(METRICS_COMMAND_CHANNEL_BOUND);
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -267,6 +370,7 @@ impl MetricsWorkerHandle {
                         &mut sampler,
                         &slot,
                         &ui,
+                        &inventory_rescan,
                     );
                 }
                 Err(err) => {
@@ -308,6 +412,18 @@ impl MetricsWorkerHandle {
     /// Pauses sampling (zero timer wakeups) or resumes via **Resume Warmup**.
     pub fn set_power_paused(&self, paused: bool) {
         self.send_command(MetricsCommand::SetPowerPaused(paused));
+    }
+
+    /// Notifies the worker of an undebounced device-topology change
+    /// (`WM_DEVICECHANGE`), starting or restarting the 2 s **Device Change
+    /// Debounce** quiet window (or marking it pending while paused/warming up).
+    pub fn notify_device_topology_changed(&self) {
+        if let Some(tx) = self.tx.as_ref()
+            && let Err(BoundedSendError::Full(dropped)) =
+                tx.try_send_coalescing_tail(MetricsCommand::DeviceTopologyChanged)
+        {
+            log::warn!("metrics worker command channel full; dropping {dropped:?}");
+        }
     }
 
     /// Signals the worker to stop and joins its thread. Idempotent.

@@ -82,7 +82,8 @@ pub enum BoundedSendError<T> {
 struct CommandQueue<T> {
     items: VecDeque<T>,
     capacity: usize,
-    disconnected: bool,
+    sender_disconnected: bool,
+    receiver_disconnected: bool,
 }
 
 struct SharedCommandChannel<T> {
@@ -102,8 +103,35 @@ impl<T> BoundedCommandSender<T> {
             .queue
             .lock()
             .unwrap_or_else(|err| err.into_inner());
-        if guard.disconnected {
+        if guard.receiver_disconnected {
             return Err(BoundedSendError::Disconnected(item));
+        }
+        if guard.items.len() >= guard.capacity {
+            return Err(BoundedSendError::Full(item));
+        }
+        guard.items.push_back(item);
+        self.shared.cvar.notify_one();
+        Ok(())
+    }
+
+    /// Enqueues `item` unless the back of the queue already holds an equal
+    /// command, preventing bursts of idempotent notifications (such as
+    /// `WM_DEVICECHANGE`) from saturating the bounded channel while preserving
+    /// FIFO ordering relative to all other commands.
+    pub fn try_send_coalescing_tail(&self, item: T) -> Result<(), BoundedSendError<T>>
+    where
+        T: PartialEq,
+    {
+        let mut guard = self
+            .shared
+            .queue
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if guard.receiver_disconnected {
+            return Err(BoundedSendError::Disconnected(item));
+        }
+        if guard.items.back() == Some(&item) {
+            return Ok(());
         }
         if guard.items.len() >= guard.capacity {
             return Err(BoundedSendError::Full(item));
@@ -121,7 +149,7 @@ impl<T> Drop for BoundedCommandSender<T> {
             .queue
             .lock()
             .unwrap_or_else(|err| err.into_inner());
-        guard.disconnected = true;
+        guard.sender_disconnected = true;
         self.shared.cvar.notify_all();
     }
 }
@@ -129,14 +157,25 @@ impl<T> Drop for BoundedCommandSender<T> {
 /// Receiving half of a bounded worker command channel, paired with a [`Clock`]
 /// via [`BoundedCommandReceiver::with_clock`].
 pub struct BoundedCommandReceiver<T> {
-    shared: Arc<SharedCommandChannel<T>>,
+    shared: Option<Arc<SharedCommandChannel<T>>>,
 }
 
 impl<T> BoundedCommandReceiver<T> {
-    pub fn with_clock<'a, C: Clock>(self, clock: &'a C) -> ClockCommandReceiver<'a, T, C> {
-        ClockCommandReceiver {
-            shared: self.shared,
-            clock,
+    pub fn with_clock<'a, C: Clock>(mut self, clock: &'a C) -> ClockCommandReceiver<'a, T, C> {
+        let shared = self
+            .shared
+            .take()
+            .expect("BoundedCommandReceiver shared channel already moved");
+        ClockCommandReceiver { shared, clock }
+    }
+}
+
+impl<T> Drop for BoundedCommandReceiver<T> {
+    fn drop(&mut self) {
+        if let Some(shared) = self.shared.take() {
+            let mut guard = shared.queue.lock().unwrap_or_else(|err| err.into_inner());
+            guard.receiver_disconnected = true;
+            shared.cvar.notify_all();
         }
     }
 }
@@ -150,7 +189,8 @@ pub fn bounded_command_channel<T>(
         queue: Mutex::new(CommandQueue {
             items: VecDeque::with_capacity(capacity),
             capacity,
-            disconnected: false,
+            sender_disconnected: false,
+            receiver_disconnected: false,
         }),
         cvar: Arc::new(Condvar::new()),
     });
@@ -158,7 +198,9 @@ pub fn bounded_command_channel<T>(
         BoundedCommandSender {
             shared: Arc::clone(&shared),
         },
-        BoundedCommandReceiver { shared },
+        BoundedCommandReceiver {
+            shared: Some(shared),
+        },
     )
 }
 
@@ -166,6 +208,18 @@ pub fn bounded_command_channel<T>(
 pub struct ClockCommandReceiver<'a, T, C: Clock> {
     shared: Arc<SharedCommandChannel<T>>,
     clock: &'a C,
+}
+
+impl<T, C: Clock> Drop for ClockCommandReceiver<'_, T, C> {
+    fn drop(&mut self) {
+        let mut guard = self
+            .shared
+            .queue
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        guard.receiver_disconnected = true;
+        self.shared.cvar.notify_all();
+    }
 }
 
 impl<T: Send, C: Clock> CommandReceiver<T> for ClockCommandReceiver<'_, T, C> {
@@ -177,7 +231,7 @@ impl<T: Send, C: Clock> CommandReceiver<T> for ClockCommandReceiver<'_, T, C> {
             .unwrap_or_else(|err| err.into_inner());
         if let Some(msg) = guard.items.pop_front() {
             TryRecvOutcome::Message(msg)
-        } else if guard.disconnected {
+        } else if guard.sender_disconnected {
             TryRecvOutcome::Disconnected
         } else {
             TryRecvOutcome::Empty
@@ -194,7 +248,7 @@ impl<T: Send, C: Clock> CommandReceiver<T> for ClockCommandReceiver<'_, T, C> {
             if let Some(msg) = guard.items.pop_front() {
                 return Some(msg);
             }
-            if guard.disconnected {
+            if guard.sender_disconnected {
                 return None;
             }
             guard = self
@@ -216,7 +270,7 @@ impl<T: Send, C: Clock> CommandReceiver<T> for ClockCommandReceiver<'_, T, C> {
             if let Some(msg) = guard.items.pop_front() {
                 return RecvOutcome::Message(msg);
             }
-            if guard.disconnected {
+            if guard.sender_disconnected {
                 return RecvOutcome::Disconnected;
             }
             if deadline
@@ -426,6 +480,20 @@ impl ConfigPort for RealConfigPort {
 pub trait InventoryScanning: Send + 'static {
     fn scan(&self) -> Result<HardwareInventory, InventoryError>;
     fn refresh_volumes(&self, current: &HardwareInventory) -> HardwareInventory;
+}
+
+/// Seam used by **Device Change Debounce** to request one full
+/// **Hardware Inventory** rescan when the quiet window expires.
+pub trait InventoryRescanTrigger: Send + 'static {
+    fn request_full_scan(&self);
+}
+
+/// No-op [`InventoryRescanTrigger`] for contexts without an inventory worker.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoopInventoryRescanTrigger;
+
+impl InventoryRescanTrigger for NoopInventoryRescanTrigger {
+    fn request_full_scan(&self) {}
 }
 
 impl InventoryScanning for InventoryScanner {
