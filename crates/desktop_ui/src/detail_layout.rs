@@ -1,0 +1,422 @@
+use crate::compact_layout::DipRect;
+use crate::detail_model::{
+    DetailCategory, DetailEntry, DetailViewModel, VolumeBarTone,
+};
+use crate::window::{
+    DETAIL_HEADER_HEIGHT_DIP, DETAIL_WINDOW_HEIGHT_DIP, DETAIL_WINDOW_WIDTH_DIP,
+    detail_close_button_rect, detail_header_rect,
+};
+
+/// Width of the left **Detail Category** navigation rail in DIPs.
+pub const DETAIL_NAV_RAIL_WIDTH_DIP: f32 = 140.0;
+
+/// Horizontal padding inside the left navigation rail in DIPs.
+pub const DETAIL_NAV_PAD_X_DIP: f32 = 10.0;
+
+/// Top padding inside the left navigation rail in DIPs.
+pub const DETAIL_NAV_PAD_TOP_DIP: f32 = 12.0;
+
+/// Height of each navigation rail item in DIPs.
+pub const DETAIL_NAV_ITEM_HEIGHT_DIP: f32 = 32.0;
+
+/// Vertical gap between navigation rail items in DIPs.
+pub const DETAIL_NAV_ITEM_GAP_DIP: f32 = 4.0;
+
+/// Horizontal padding inside the right detail viewport in DIPs.
+pub const DETAIL_CONTENT_PAD_X_DIP: f32 = 16.0;
+
+/// Top padding inside the right detail viewport in DIPs.
+pub const DETAIL_CONTENT_PAD_TOP_DIP: f32 = 14.0;
+
+/// Bottom padding inside the right detail viewport in DIPs.
+pub const DETAIL_CONTENT_PAD_BOTTOM_DIP: f32 = 14.0;
+
+/// Height of the selected category title line at the top of the right pane in DIPs.
+pub const DETAIL_CATEGORY_TITLE_HEIGHT_DIP: f32 = 24.0;
+
+/// Gap below the category title before the first section/row in DIPs.
+pub const DETAIL_CATEGORY_TITLE_GAP_DIP: f32 = 8.0;
+
+/// Fixed single-line height of every key/value row in DIPs (Grilling #17).
+pub const DETAIL_KV_ROW_HEIGHT_DIP: f32 = 26.0;
+
+/// Vertical gap between consecutive key/value rows in DIPs.
+pub const DETAIL_KV_ROW_GAP_DIP: f32 = 2.0;
+
+/// Fixed width of the key column inside right-pane KV rows in DIPs (Grilling #17: ~120 DIP).
+pub const DETAIL_KV_KEY_WIDTH_DIP: f32 = 120.0;
+
+/// Horizontal gap between the key column and value column in DIPs.
+pub const DETAIL_KV_COL_GAP_DIP: f32 = 12.0;
+
+/// Height of a section header label (e.g. "物理磁盘", "逻辑卷", "GPU 1") in DIPs.
+pub const DETAIL_SECTION_HEADER_HEIGHT_DIP: f32 = 22.0;
+
+/// Vertical spacing above a subsequent section (between sections) in DIPs.
+pub const DETAIL_SECTION_GAP_DIP: f32 = 12.0;
+
+/// Vertical gap below a section header before its first entry in DIPs.
+pub const DETAIL_SECTION_HEADER_GAP_DIP: f32 = 4.0;
+
+/// Total height of one logical volume capacity bar block in DIPs.
+pub const DETAIL_VOLUME_ROW_HEIGHT_DIP: f32 = 54.0;
+
+/// Vertical gap between consecutive logical volume capacity bars in DIPs.
+pub const DETAIL_VOLUME_ROW_GAP_DIP: f32 = 10.0;
+
+/// Height of the rounded volume capacity bar track/fill in DIPs.
+pub const DETAIL_VOLUME_TRACK_HEIGHT_DIP: f32 = 8.0;
+
+/// Corner radius of navigation selection pills in DIPs.
+pub const DETAIL_NAV_ITEM_CORNER_RADIUS_DIP: f32 = 6.0;
+
+/// Corner radius of volume capacity bar tracks and fills in DIPs.
+pub const DETAIL_VOLUME_BAR_CORNER_RADIUS_DIP: f32 = 4.0;
+
+/// Logical hit zones of the **Detail View** window (in client-area DIPs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DetailHitZone {
+    /// Draggable top header bar excluding interactive controls (such as `×`).
+    HeaderDrag,
+    /// Top-right close (`×`) button.
+    CloseButton,
+    /// One of the 7 fixed **Detail Category** navigation items in the left rail.
+    NavItem(DetailCategory),
+    /// Main body area below the header bar (right pane or non-item nav rail padding).
+    Body,
+    /// Outside the `600×430 DIP` card bounds.
+    Outside,
+}
+
+/// Result of `WM_NCHITTEST` classification on the **Detail View** window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DetailWindowHitTest {
+    Client,
+    Caption,
+}
+
+/// Computed DIP geometry for one left-rail navigation button.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DetailNavItemLayout {
+    pub category: DetailCategory,
+    pub label: &'static str,
+    pub rect: DipRect,
+    pub text_rect: DipRect,
+    pub indicator_rect: DipRect,
+    pub selected: bool,
+}
+
+/// Computed DIP geometry for one single-line key/value detail row.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DetailKvRowLayout {
+    pub row_rect: DipRect,
+    pub key_rect: DipRect,
+    pub value_rect: DipRect,
+    pub key: String,
+    pub value: String,
+}
+
+/// Computed DIP geometry for one logical volume capacity bar block.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DetailVolumeBarLayout {
+    pub row_rect: DipRect,
+    pub title_rect: DipRect,
+    pub track_rect: DipRect,
+    pub fill_rect: DipRect,
+    pub label_rect: DipRect,
+    pub title: String,
+    pub usage_label: String,
+    pub fill_ratio: f32,
+    pub tone: VolumeBarTone,
+}
+
+/// One laid-out element inside the right detail viewport (in un-scrolled client-area DIPs).
+///
+/// Downstream scrolling (#55) translates these coordinates by `-scroll_offset_dip` while
+/// clipping to [`DetailLayout::content_viewport_rect`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum DetailLayoutItem {
+    SectionDivider {
+        x_start: f32,
+        x_end: f32,
+        y: f32,
+    },
+    SectionHeader {
+        rect: DipRect,
+        title: String,
+    },
+    KeyValue(DetailKvRowLayout),
+    VolumeBar(DetailVolumeBarLayout),
+}
+
+/// Centered placeholder layout displayed when a **Detail Category** has no detected entries.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DetailEmptyPlaceholderLayout {
+    pub rect: DipRect,
+    pub text: &'static str,
+}
+
+/// Complete pure DIP layout for one frame of the `600×430 DIP` **Detail View**.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DetailLayout {
+    pub header_rect: DipRect,
+    pub close_button_rect: DipRect,
+    pub nav_rail_rect: DipRect,
+    pub nav_items: Vec<DetailNavItemLayout>,
+    pub content_viewport_rect: DipRect,
+    pub category_title_rect: DipRect,
+    pub category_title: &'static str,
+    pub items: Vec<DetailLayoutItem>,
+    pub empty_placeholder: Option<DetailEmptyPlaceholderLayout>,
+    /// Total vertical content height inside `content_viewport_rect` (including top/bottom padding),
+    /// used by #55 to compute `max_scroll_dip = (content_height_dip - viewport.height).max(0.0)`.
+    pub content_height_dip: f32,
+}
+
+impl DetailLayout {
+    /// Classifies a client-area DIP coordinate against this layout's interactive zones.
+    pub fn hit_test(&self, x_dip: f32, y_dip: f32) -> DetailHitZone {
+        let bounds = DipRect::new(0.0, 0.0, DETAIL_WINDOW_WIDTH_DIP, DETAIL_WINDOW_HEIGHT_DIP);
+        if !bounds.contains(x_dip, y_dip) {
+            return DetailHitZone::Outside;
+        }
+        if self.close_button_rect.contains(x_dip, y_dip) {
+            return DetailHitZone::CloseButton;
+        }
+        if self.header_rect.contains(x_dip, y_dip) {
+            return DetailHitZone::HeaderDrag;
+        }
+        for nav in &self.nav_items {
+            if nav.rect.contains(x_dip, y_dip) {
+                return DetailHitZone::NavItem(nav.category);
+            }
+        }
+        DetailHitZone::Body
+    }
+}
+
+/// Computes the fixed 7-item left navigation rail geometry for a given `body_top_y` and
+/// `body_height`.
+fn build_nav_items(
+    body_top_y: f32,
+    selected_category: DetailCategory,
+) -> Vec<DetailNavItemLayout> {
+    let item_width = (DETAIL_NAV_RAIL_WIDTH_DIP - DETAIL_NAV_PAD_X_DIP * 2.0).max(0.0);
+    let mut items = Vec::with_capacity(DetailCategory::ALL.len());
+    let mut y = body_top_y + DETAIL_NAV_PAD_TOP_DIP;
+
+    for category in DetailCategory::ALL {
+        let rect = DipRect::new(DETAIL_NAV_PAD_X_DIP, y, item_width, DETAIL_NAV_ITEM_HEIGHT_DIP);
+        let indicator_h = 16.0;
+        let indicator_rect = DipRect::new(
+            rect.x + 2.0,
+            rect.y + (rect.height - indicator_h) * 0.5,
+            3.0,
+            indicator_h,
+        );
+        let text_rect = DipRect::new(
+            rect.x + 12.0,
+            rect.y,
+            (rect.width - 18.0).max(0.0),
+            rect.height,
+        );
+        items.push(DetailNavItemLayout {
+            category,
+            label: category.label(),
+            rect,
+            text_rect,
+            indicator_rect,
+            selected: category == selected_category,
+        });
+        y += DETAIL_NAV_ITEM_HEIGHT_DIP + DETAIL_NAV_ITEM_GAP_DIP;
+    }
+
+    items
+}
+
+/// Classifies a client-area DIP coordinate inside the **Detail View** shell & fixed nav rail.
+pub fn detail_hit_test(x_dip: f32, y_dip: f32) -> DetailHitZone {
+    let bounds = DipRect::new(0.0, 0.0, DETAIL_WINDOW_WIDTH_DIP, DETAIL_WINDOW_HEIGHT_DIP);
+    if !bounds.contains(x_dip, y_dip) {
+        return DetailHitZone::Outside;
+    }
+    if detail_close_button_rect().contains(x_dip, y_dip) {
+        return DetailHitZone::CloseButton;
+    }
+    if detail_header_rect().contains(x_dip, y_dip) {
+        return DetailHitZone::HeaderDrag;
+    }
+    let nav_items = build_nav_items(DETAIL_HEADER_HEIGHT_DIP, DetailCategory::Cpu);
+    for nav in &nav_items {
+        if nav.rect.contains(x_dip, y_dip) {
+            return DetailHitZone::NavItem(nav.category);
+        }
+    }
+    DetailHitZone::Body
+}
+
+/// Classifies a client-area DIP coordinate for **Detail View** `WM_NCHITTEST`.
+///
+/// Unlike **Compact View**, **Detail View** ignores `config.locked` and **Click-Through**:
+/// dragging on the header bar is always enabled while interactive controls return `Client`.
+pub fn detail_window_hit_test(x_dip: f32, y_dip: f32) -> DetailWindowHitTest {
+    match detail_hit_test(x_dip, y_dip) {
+        DetailHitZone::HeaderDrag => DetailWindowHitTest::Caption,
+        DetailHitZone::CloseButton
+        | DetailHitZone::NavItem(_)
+        | DetailHitZone::Body
+        | DetailHitZone::Outside => DetailWindowHitTest::Client,
+    }
+}
+
+/// Computes the complete `600×430 DIP` [`DetailLayout`] for `model` and `selected_category`.
+pub fn compute_detail_layout(
+    model: &DetailViewModel,
+    selected_category: DetailCategory,
+) -> DetailLayout {
+    let header_rect = detail_header_rect();
+    let close_button_rect = detail_close_button_rect();
+
+    let body_top_y = DETAIL_HEADER_HEIGHT_DIP;
+    let body_bottom_y = DETAIL_WINDOW_HEIGHT_DIP;
+    let body_height = (body_bottom_y - body_top_y).max(0.0);
+
+    let nav_rail_rect = DipRect::new(0.0, body_top_y, DETAIL_NAV_RAIL_WIDTH_DIP, body_height);
+    let nav_items = build_nav_items(body_top_y, selected_category);
+
+    let content_viewport_rect = DipRect::new(
+        DETAIL_NAV_RAIL_WIDTH_DIP,
+        body_top_y,
+        (DETAIL_WINDOW_WIDTH_DIP - DETAIL_NAV_RAIL_WIDTH_DIP).max(0.0),
+        body_height,
+    );
+
+    let inner_x = content_viewport_rect.x + DETAIL_CONTENT_PAD_X_DIP;
+    let inner_width = (content_viewport_rect.width - DETAIL_CONTENT_PAD_X_DIP * 2.0).max(0.0);
+
+    let mut cursor_y = content_viewport_rect.y + DETAIL_CONTENT_PAD_TOP_DIP;
+    let category_title_rect = DipRect::new(
+        inner_x,
+        cursor_y,
+        inner_width,
+        DETAIL_CATEGORY_TITLE_HEIGHT_DIP,
+    );
+    cursor_y += DETAIL_CATEGORY_TITLE_HEIGHT_DIP + DETAIL_CATEGORY_TITLE_GAP_DIP;
+
+    let category_content = model.category(selected_category);
+    let mut items = Vec::new();
+    let empty_placeholder;
+
+    if let Some(placeholder_text) = category_content.empty_placeholder {
+        let ph_height = 28.0;
+        let ph_y = content_viewport_rect.y + (content_viewport_rect.height - ph_height) * 0.5;
+        empty_placeholder = Some(DetailEmptyPlaceholderLayout {
+            rect: DipRect::new(inner_x, ph_y, inner_width, ph_height),
+            text: placeholder_text,
+        });
+        cursor_y = (ph_y + ph_height).max(cursor_y);
+    } else {
+        empty_placeholder = None;
+        let key_w = DETAIL_KV_KEY_WIDTH_DIP.min(inner_width);
+        let value_x = inner_x + key_w + DETAIL_KV_COL_GAP_DIP;
+        let value_w = (inner_x + inner_width - value_x).max(0.0);
+
+        for (sec_idx, section) in category_content.sections.iter().enumerate() {
+            if sec_idx > 0 {
+                let divider_y = cursor_y + DETAIL_SECTION_GAP_DIP * 0.5;
+                items.push(DetailLayoutItem::SectionDivider {
+                    x_start: inner_x,
+                    x_end: inner_x + inner_width,
+                    y: divider_y,
+                });
+                cursor_y += DETAIL_SECTION_GAP_DIP;
+            }
+
+            if let Some(title) = &section.title {
+                items.push(DetailLayoutItem::SectionHeader {
+                    rect: DipRect::new(inner_x, cursor_y, inner_width, DETAIL_SECTION_HEADER_HEIGHT_DIP),
+                    title: title.clone(),
+                });
+                cursor_y += DETAIL_SECTION_HEADER_HEIGHT_DIP + DETAIL_SECTION_HEADER_GAP_DIP;
+            }
+
+            for (entry_idx, entry) in section.entries.iter().enumerate() {
+                match entry {
+                    DetailEntry::KeyValue(kv) => {
+                        if entry_idx > 0 {
+                            cursor_y += DETAIL_KV_ROW_GAP_DIP;
+                        }
+                        let row_rect =
+                            DipRect::new(inner_x, cursor_y, inner_width, DETAIL_KV_ROW_HEIGHT_DIP);
+                        let key_rect =
+                            DipRect::new(inner_x, cursor_y, key_w, DETAIL_KV_ROW_HEIGHT_DIP);
+                        let value_rect =
+                            DipRect::new(value_x, cursor_y, value_w, DETAIL_KV_ROW_HEIGHT_DIP);
+                        items.push(DetailLayoutItem::KeyValue(DetailKvRowLayout {
+                            row_rect,
+                            key_rect,
+                            value_rect,
+                            key: kv.key.clone(),
+                            value: kv.value.clone(),
+                        }));
+                        cursor_y += DETAIL_KV_ROW_HEIGHT_DIP;
+                    }
+                    DetailEntry::VolumeBar(bar) => {
+                        if entry_idx > 0 {
+                            cursor_y += DETAIL_VOLUME_ROW_GAP_DIP;
+                        }
+                        let row_rect = DipRect::new(
+                            inner_x,
+                            cursor_y,
+                            inner_width,
+                            DETAIL_VOLUME_ROW_HEIGHT_DIP,
+                        );
+                        let title_rect = DipRect::new(inner_x, cursor_y, inner_width, 18.0);
+                        let track_rect = DipRect::new(
+                            inner_x,
+                            cursor_y + 22.0,
+                            inner_width,
+                            DETAIL_VOLUME_TRACK_HEIGHT_DIP,
+                        );
+                        let clamped_ratio = bar.fill_ratio.clamp(0.0, 1.0);
+                        let fill_rect = DipRect::new(
+                            track_rect.x,
+                            track_rect.y,
+                            track_rect.width * clamped_ratio,
+                            track_rect.height,
+                        );
+                        let label_rect = DipRect::new(inner_x, cursor_y + 34.0, inner_width, 16.0);
+                        items.push(DetailLayoutItem::VolumeBar(DetailVolumeBarLayout {
+                            row_rect,
+                            title_rect,
+                            track_rect,
+                            fill_rect,
+                            label_rect,
+                            title: bar.title.clone(),
+                            usage_label: bar.usage_label.clone(),
+                            fill_ratio: clamped_ratio,
+                            tone: bar.tone,
+                        }));
+                        cursor_y += DETAIL_VOLUME_ROW_HEIGHT_DIP;
+                    }
+                }
+            }
+        }
+    }
+
+    let content_height_dip =
+        (cursor_y - content_viewport_rect.y + DETAIL_CONTENT_PAD_BOTTOM_DIP).max(0.0);
+
+    DetailLayout {
+        header_rect,
+        close_button_rect,
+        nav_rail_rect,
+        nav_items,
+        content_viewport_rect,
+        category_title_rect,
+        category_title: selected_category.label(),
+        items,
+        empty_placeholder,
+        content_height_dip,
+    }
+}

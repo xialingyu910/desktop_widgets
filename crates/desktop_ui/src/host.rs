@@ -12,6 +12,7 @@ use crate::compact_layout::CompactHitZone;
 use crate::desktop_layer::{
     REVEAL_HIGHLIGHT_TICK_MS, RevealHighlight, RevealHighlightTransition,
 };
+use crate::detail_model::DetailCategory;
 use crate::detail_renderer::{
     DetailHitZone, DetailScene, DetailWindowHitTest, detail_hit_test, detail_window_hit_test,
 };
@@ -26,7 +27,7 @@ use crate::theme::resolve_theme;
 use crate::tray::{
     TRAY_RETRY_COUNT, TRAY_RETRY_INTERVAL_MS, TrayNotice, TrayState, TrayTransition,
 };
-use crate::window::{PixelRect, VK_ESCAPE_CODE, dip_to_px};
+use crate::window::{PixelRect, VK_DOWN_CODE, VK_ESCAPE_CODE, VK_UP_CODE, dip_to_px};
 use crate::{StateReadSlot, UiError, UiWakeupHandle};
 
 const MAX_QUEUED_TRAY_NOTICES: usize = 16;
@@ -165,6 +166,7 @@ pub struct WindowInfo {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WakeupAction {
     pub redraw: bool,
+    pub detail_redraw: bool,
     pub reveal: bool,
     pub exit: bool,
 }
@@ -184,6 +186,7 @@ struct DragSession {
 
 #[derive(Clone, Debug, PartialEq)]
 struct DetailViewState {
+    selected_category: DetailCategory,
     scene: DetailScene,
     rect_px: PixelRect,
     dpi: u32,
@@ -296,6 +299,12 @@ impl HostController {
         self.detail_view.as_ref().map(|d| &d.scene)
     }
 
+    /// Returns the active **Detail Category** when **Detail View** is open (`None` when closed).
+    #[cfg_attr(not(feature = "test-support"), allow(dead_code))]
+    pub fn detail_selected_category(&self) -> Option<DetailCategory> {
+        self.detail_view.as_ref().map(|d| d.selected_category)
+    }
+
     /// Returns the tracked **Detail View** physical rectangle when open.
     #[cfg_attr(not(feature = "test-support"), allow(dead_code))]
     pub fn detail_rect_px(&self) -> Option<PixelRect> {
@@ -310,7 +319,10 @@ impl HostController {
 
     /// Classifies a client-area DIP point inside the **Detail View** window.
     pub fn detail_hit_test(&self, x_dip: f32, y_dip: f32) -> DetailHitZone {
-        detail_hit_test(x_dip, y_dip)
+        match &self.detail_view {
+            Some(detail) => detail.scene.layout.hit_test(x_dip, y_dip),
+            None => detail_hit_test(x_dip, y_dip),
+        }
     }
 
     /// Classifies a client-area DIP point for **Detail View** `WM_NCHITTEST`.
@@ -331,6 +343,40 @@ impl HostController {
         }
         detail.scene.theme = resolved_theme;
         !self.render_pause.is_paused()
+    }
+
+    /// Rebuilds the open **Detail View** scene from `latest_inventory`, `selected_category`,
+    /// and the resolved theme. Returns `true` only when the visible scene changed and
+    /// **Render Pause** is not active.
+    fn rebuild_detail_scene(&mut self) -> bool {
+        let resolved_theme = resolve_theme(self.config.theme, self.system_is_light);
+        let Some(detail) = self.detail_view.as_mut() else {
+            return false;
+        };
+        let next_scene = DetailScene::from_inventory_state(
+            resolved_theme,
+            &self.latest_inventory,
+            detail.selected_category,
+        );
+        if next_scene == detail.scene {
+            return false;
+        }
+        detail.scene = next_scene;
+        !self.render_pause.is_paused()
+    }
+
+    /// Switches the active **Detail Category** when **Detail View** is open.
+    ///
+    /// Returns `true` only when the category actually changed and **Render Pause** is inactive.
+    fn select_detail_category(&mut self, category: DetailCategory) -> bool {
+        let Some(detail) = self.detail_view.as_mut() else {
+            return false;
+        };
+        if detail.selected_category == category {
+            return false;
+        }
+        detail.selected_category = category;
+        self.rebuild_detail_scene()
     }
 
     /// Returns whether the system tray icon is currently present.
@@ -680,14 +726,25 @@ impl HostController {
                 let redraw = self.rebuild_scene();
                 WakeupAction {
                     redraw,
+                    detail_redraw: false,
                     reveal: false,
                     exit: false,
                 }
             }
             WakeupMessage::Inventory => {
                 self.shared.inventory_dirty.swap(false, Ordering::AcqRel);
-                self.latest_inventory = self.inventory_slot.read_latest();
-                WakeupAction::default()
+                let next_inventory = self.inventory_slot.read_latest();
+                if next_inventory == self.latest_inventory {
+                    return WakeupAction::default();
+                }
+                self.latest_inventory = next_inventory;
+                let detail_redraw = self.rebuild_detail_scene();
+                WakeupAction {
+                    redraw: false,
+                    detail_redraw,
+                    reveal: false,
+                    exit: false,
+                }
             }
             WakeupMessage::Autostart => {
                 self.shared.autostart_dirty.swap(false, Ordering::AcqRel);
@@ -726,12 +783,14 @@ impl HostController {
                 };
                 WakeupAction {
                     redraw,
+                    detail_redraw: false,
                     reveal: true,
                     exit: false,
                 }
             }
             WakeupMessage::Exit => WakeupAction {
                 redraw: false,
+                detail_redraw: false,
                 reveal: false,
                 exit: true,
             },
@@ -1023,7 +1082,12 @@ fn open_or_focus_detail_view<B: HostBackend + ?Sized>(
         controller.compact_visible,
     );
     let theme = resolve_theme(controller.config.theme, controller.system_is_light);
-    let scene = DetailScene::new(theme);
+    let selected_category = DetailCategory::Cpu;
+    let scene = DetailScene::from_inventory_state(
+        theme,
+        &controller.latest_inventory,
+        selected_category,
+    );
 
     let mut window_opened = false;
     let result = run_with_device_recovery(backend, controller, |backend, controller, recovered| {
@@ -1031,6 +1095,7 @@ fn open_or_focus_detail_view<B: HostBackend + ?Sized>(
             backend.open_detail_window(rect_px, dpi)?;
             window_opened = true;
             controller.detail_view = Some(DetailViewState {
+                selected_category,
                 scene: scene.clone(),
                 rect_px,
                 dpi,
@@ -1103,11 +1168,19 @@ pub fn dispatch_detail_left_click<B: HostBackend + ?Sized>(
     }
     match controller.detail_hit_test(x_dip, y_dip) {
         DetailHitZone::CloseButton => dispatch_detail_close(backend, controller),
+        DetailHitZone::NavItem(category) => {
+            if controller.select_detail_category(category) {
+                render_current_detail_scene(backend, controller)
+            } else {
+                false
+            }
+        }
         DetailHitZone::HeaderDrag | DetailHitZone::Body | DetailHitZone::Outside => false,
     }
 }
 
-/// Handles `WM_KEYDOWN` on the **Detail View** window (`Esc` closes immediately).
+/// Handles `WM_KEYDOWN` on the **Detail View** window (`Esc` closes immediately; `↑/↓` switches
+/// the active **Detail Category**).
 pub fn dispatch_detail_key_down<B: HostBackend + ?Sized>(
     backend: &mut B,
     controller: &mut HostController,
@@ -1118,6 +1191,26 @@ pub fn dispatch_detail_key_down<B: HostBackend + ?Sized>(
     }
     match vkey {
         VK_ESCAPE_CODE => dispatch_detail_close(backend, controller),
+        VK_UP_CODE => {
+            let Some(current) = controller.detail_selected_category() else {
+                return false;
+            };
+            if controller.select_detail_category(current.prev()) {
+                render_current_detail_scene(backend, controller)
+            } else {
+                false
+            }
+        }
+        VK_DOWN_CODE => {
+            let Some(current) = controller.detail_selected_category() else {
+                return false;
+            };
+            if controller.select_detail_category(current.next()) {
+                render_current_detail_scene(backend, controller)
+            } else {
+                false
+            }
+        }
         _ => false,
     }
 }
@@ -1320,6 +1413,9 @@ pub fn dispatch_wakeup<B: HostBackend + ?Sized>(
         backend.show_tray_balloon(&notice);
     }
     if action.redraw && render_current_scene(backend, controller) {
+        return true;
+    }
+    if action.detail_redraw && render_current_detail_scene(backend, controller) {
         return true;
     }
     if action.reveal {
@@ -1668,7 +1764,7 @@ fn apply_pause_transition<B: HostBackend + ?Sized>(
         .inventory_dirty
         .swap(false, Ordering::AcqRel);
     controller.latest_inventory = controller.inventory_slot.read_latest();
-    let _ = controller.sync_detail_theme_if_open();
+    let _ = controller.rebuild_detail_scene();
 
     let mut detail_already_rendered = false;
     if controller.compact_visible {
