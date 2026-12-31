@@ -39,6 +39,14 @@ pub const DETAIL_WINDOW_TITLE: &str = "硬件详细信息";
 #[allow(dead_code)]
 pub const VK_ESCAPE_CODE: u16 = 0x1B;
 
+/// Win32 virtual-key code for `Up Arrow` (`VK_UP`), used to step to the previous **Detail Category**.
+#[allow(dead_code)]
+pub const VK_UP_CODE: u16 = 0x26;
+
+/// Win32 virtual-key code for `Down Arrow` (`VK_DOWN`), used to step to the next **Detail Category**.
+#[allow(dead_code)]
+pub const VK_DOWN_CODE: u16 = 0x28;
+
 /// Inset from the primary monitor work-area top-right corner for **Fallback Placement** in DIPs.
 pub const FALLBACK_INSET_DIP: f32 = 16.0;
 

@@ -1,6 +1,8 @@
 pub(crate) mod click_through;
 mod compact_layout;
 mod desktop_layer;
+mod detail_layout;
+mod detail_model;
 mod detail_renderer;
 mod format;
 mod host;
@@ -48,9 +50,25 @@ pub mod test_support {
         ShellWindowSnapshot, WindowPosChangingAction, decide_window_pos_changing,
         resolve_desktop_shell_topology,
     };
-    pub use crate::detail_renderer::{
-        DetailHitZone, DetailScene, DetailWindowHitTest, detail_hit_test, detail_window_hit_test,
+    pub use crate::detail_layout::{
+        DETAIL_CATEGORY_TITLE_GAP_DIP, DETAIL_CATEGORY_TITLE_HEIGHT_DIP,
+        DETAIL_CONTENT_PAD_BOTTOM_DIP, DETAIL_CONTENT_PAD_TOP_DIP, DETAIL_CONTENT_PAD_X_DIP,
+        DETAIL_KV_COL_GAP_DIP, DETAIL_KV_KEY_WIDTH_DIP, DETAIL_KV_ROW_GAP_DIP,
+        DETAIL_KV_ROW_HEIGHT_DIP, DETAIL_NAV_ITEM_CORNER_RADIUS_DIP, DETAIL_NAV_ITEM_GAP_DIP,
+        DETAIL_NAV_ITEM_HEIGHT_DIP, DETAIL_NAV_PAD_TOP_DIP, DETAIL_NAV_PAD_X_DIP,
+        DETAIL_NAV_RAIL_WIDTH_DIP, DETAIL_SECTION_GAP_DIP, DETAIL_SECTION_HEADER_GAP_DIP,
+        DETAIL_SECTION_HEADER_HEIGHT_DIP, DETAIL_VOLUME_BAR_CORNER_RADIUS_DIP,
+        DETAIL_VOLUME_ROW_GAP_DIP, DETAIL_VOLUME_ROW_HEIGHT_DIP, DETAIL_VOLUME_TRACK_HEIGHT_DIP,
+        DetailEmptyPlaceholderLayout, DetailHitZone, DetailKvRowLayout, DetailLayout,
+        DetailLayoutItem, DetailNavItemLayout, DetailVolumeBarLayout, DetailWindowHitTest,
+        compute_detail_layout, detail_hit_test, detail_window_hit_test,
     };
+    pub use crate::detail_model::{
+        DetailCategory, DetailCategoryContent, DetailEntry, DetailKvRow, DetailSection,
+        DetailViewModel, EMPTY_CATEGORY_PLACEHOLDER, VolumeBarModel, VolumeBarTone,
+        format_detail_capacity_bytes, format_link_speed_mbps, format_volume_bar,
+    };
+    pub use crate::detail_renderer::DetailScene;
     pub use crate::format::{
         UNAVAILABLE_DASH, format_frequency_ghz, format_memory_gb, format_percent,
         format_temperature_celsius, format_throughput_bytes_per_sec, format_vram_gb,
@@ -98,7 +116,7 @@ pub mod test_support {
         DETAIL_CLOSE_BUTTON_SIZE_DIP, DETAIL_HEADER_HEIGHT_DIP, DETAIL_WINDOW_BORDER_WIDTH_DIP,
         DETAIL_WINDOW_CORNER_RADIUS_DIP, DETAIL_WINDOW_HEIGHT_DIP, DETAIL_WINDOW_TITLE,
         DETAIL_WINDOW_WIDTH_DIP, FALLBACK_INSET_DIP, PixelRect, SPI_SETWORKAREA_WPARAM,
-        SettingChangeKind, VK_ESCAPE_CODE, WorkAreaRect, center_rect_in_work_area,
+        SettingChangeKind, VK_DOWN_CODE, VK_ESCAPE_CODE, VK_UP_CODE, WorkAreaRect, center_rect_in_work_area,
         classify_setting_change, detail_close_button_rect, detail_header_rect, dip_to_px,
         fallback_placement_rect, px_to_dip,
     };
