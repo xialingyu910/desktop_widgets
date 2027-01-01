@@ -55,7 +55,9 @@ impl GpuThermalProbe for NvidiaNvmlThermalProbe {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| ProbeError::Unavailable("missing PCI BDF for active NVIDIA GPU".into()))?;
+            .ok_or_else(|| {
+                ProbeError::Unavailable("missing PCI BDF for active NVIDIA GPU".into())
+            })?;
 
         match self.state {
             NvmlSessionState::PermanentlyUnavailable => {
@@ -146,9 +148,7 @@ mod win32_power {
     use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
         CM_Get_DevNode_PropertyW, CM_LOCATE_DEVNODE_NORMAL, CM_Locate_DevNodeW, CR_SUCCESS,
     };
-    use windows_sys::Win32::Devices::Properties::{
-        DEVPROP_TYPE_BINARY, DEVPKEY_Device_PowerData,
-    };
+    use windows_sys::Win32::Devices::Properties::{DEVPKEY_Device_PowerData, DEVPROP_TYPE_BINARY};
     use windows_sys::Win32::System::Power::{CM_POWER_DATA, PowerDeviceD0};
 
     use crate::pdh::win32::to_wide_null;
@@ -157,10 +157,15 @@ mod win32_power {
     pub(super) struct Win32GpuPowerStateProbe;
 
     impl GpuPowerStateProbe for Win32GpuPowerStateProbe {
-        fn query_power_state(&mut self, pnp_instance_id: &str) -> Result<GpuPowerState, ProbeError> {
+        fn query_power_state(
+            &mut self,
+            pnp_instance_id: &str,
+        ) -> Result<GpuPowerState, ProbeError> {
             let trimmed = pnp_instance_id.trim();
             if trimmed.is_empty() {
-                return Err(ProbeError::Unavailable("empty PnP device instance ID".into()));
+                return Err(ProbeError::Unavailable(
+                    "empty PnP device instance ID".into(),
+                ));
             }
 
             let mut wide = to_wide_null(trimmed);

@@ -266,7 +266,9 @@ pub(crate) mod win32 {
     use windows::Win32::UI::HiDpi::{
         DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
     };
-    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_MENU, VK_NEXT, VK_PRIOR};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, VK_MENU, VK_NEXT, VK_PRIOR,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
         ChangeWindowMessageFilterEx, CreateWindowExW, DEVICE_NOTIFY_WINDOW_HANDLE, DefWindowProcW,
         DestroyWindow, GWLP_USERDATA, GetCursorPos, GetWindowLongPtrW, GetWindowRect, HTCLIENT,
@@ -275,14 +277,14 @@ pub(crate) mod win32 {
         RegisterClassExW, RegisterWindowMessageW, SC_KEYMENU, SC_MAXIMIZE, SC_MINIMIZE,
         SC_MOUSEMENU, SC_SIZE, SPI_SETWORKAREA, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE,
         SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
-        SetWindowPos, ShowWindow, WHEEL_DELTA as WIN32_WHEEL_DELTA, WM_CLOSE, WM_CONTEXTMENU,
-        WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_ENTERSIZEMOVE,
-        WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEWHEEL,
-        WM_MOVING, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCRBUTTONDOWN, WM_NCRBUTTONUP, WM_PAINT,
-        WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SYSCOMMAND, WM_TIMER,
-        WM_WINDOWPOSCHANGING, WM_WTSSESSION_CHANGE, WINDOWPOS, WNDCLASSEXW, WS_EX_APPWINDOW,
-        WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP, WTS_SESSION_LOCK,
-        WTS_SESSION_UNLOCK,
+        SetWindowPos, ShowWindow, WHEEL_DELTA as WIN32_WHEEL_DELTA, WINDOWPOS, WM_CLOSE,
+        WM_CONTEXTMENU, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION,
+        WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_LBUTTONUP,
+        WM_MOUSEACTIVATE, WM_MOUSEWHEEL, WM_MOVING, WM_NCHITTEST, WM_NCLBUTTONDBLCLK,
+        WM_NCRBUTTONDOWN, WM_NCRBUTTONUP, WM_PAINT, WM_POWERBROADCAST, WM_RBUTTONUP,
+        WM_SETTINGCHANGE, WM_SYSCOMMAND, WM_TIMER, WM_WINDOWPOSCHANGING, WM_WTSSESSION_CHANGE,
+        WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+        WS_EX_TOOLWINDOW, WS_POPUP, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
     };
     use windows::core::{PCWSTR, w};
 
@@ -313,31 +315,76 @@ pub(crate) mod win32 {
     #[derive(Clone, Copy, Debug)]
     pub(crate) enum Win32WindowEvent {
         Wakeup(WakeupMessage),
-        CompactLeftClick { x_dip: f32, y_dip: f32 },
-        CompactHitTest { x_dip: f32, y_dip: f32 },
-        CompactContextMenu { screen_x: i32, screen_y: i32 },
-        EnterSizeMove { rect_px: PixelRect },
-        Moving { rect_ptr: *mut RECT, alt_pressed: bool },
-        ExitSizeMove { rect_px: PixelRect },
-        DpiChanged { new_dpi: u32, suggested_rect_px: PixelRect },
+        CompactLeftClick {
+            x_dip: f32,
+            y_dip: f32,
+        },
+        CompactHitTest {
+            x_dip: f32,
+            y_dip: f32,
+        },
+        CompactContextMenu {
+            screen_x: i32,
+            screen_y: i32,
+        },
+        EnterSizeMove {
+            rect_px: PixelRect,
+        },
+        Moving {
+            rect_ptr: *mut RECT,
+            alt_pressed: bool,
+        },
+        ExitSizeMove {
+            rect_px: PixelRect,
+        },
+        DpiChanged {
+            new_dpi: u32,
+            suggested_rect_px: PixelRect,
+        },
         DisplayChange,
         WorkAreaChange,
         SettingChange,
         TrayLeftClick,
-        TrayContextMenu { screen_x: i32, screen_y: i32 },
+        TrayContextMenu {
+            screen_x: i32,
+            screen_y: i32,
+        },
         TaskbarCreated,
-        Timer { timer_id: usize },
-        EndSession { ending: bool },
-        SessionLockChanged { locked: bool },
-        PowerSuspendChanged { suspended: bool },
-        DisplayPowerChanged { off: bool },
+        Timer {
+            timer_id: usize,
+        },
+        EndSession {
+            ending: bool,
+        },
+        SessionLockChanged {
+            locked: bool,
+        },
+        PowerSuspendChanged {
+            suspended: bool,
+        },
+        DisplayPowerChanged {
+            off: bool,
+        },
         DeviceChange,
-        DetailHitTest { x_dip: f32, y_dip: f32 },
-        DetailLeftClick { x_dip: f32, y_dip: f32 },
-        DetailKeyDown { vkey: u16 },
-        DetailMouseWheel { delta: i16 },
+        DetailHitTest {
+            x_dip: f32,
+            y_dip: f32,
+        },
+        DetailLeftClick {
+            x_dip: f32,
+            y_dip: f32,
+        },
+        DetailKeyDown {
+            vkey: u16,
+        },
+        DetailMouseWheel {
+            delta: i16,
+        },
         DetailCloseRequested,
-        DetailDpiChanged { dpi: u32, suggested_rect: PixelRect },
+        DetailDpiChanged {
+            dpi: u32,
+            suggested_rect: PixelRect,
+        },
     }
 
     /// Type-erased callback trampoline stored in `host_hwnd` and `compact_hwnd`'s `GWLP_USERDATA`
@@ -484,7 +531,9 @@ pub(crate) mod win32 {
             } {
                 Ok(handle) => Some(handle),
                 Err(e) => {
-                    log::warn!("RegisterPowerSettingNotification(GUID_CONSOLE_DISPLAY_STATE) failed: {e}");
+                    log::warn!(
+                        "RegisterPowerSettingNotification(GUID_CONSOLE_DISPLAY_STATE) failed: {e}"
+                    );
                     None
                 }
             };
@@ -718,7 +767,11 @@ pub(crate) mod win32 {
 
         /// Resizes the **Compact View** window to match updated logical DIP dimensions, keeping
         /// the current top-left anchor intact. Returns the resulting `(width_px, height_px, dpi)`.
-        pub(crate) fn resize_compact(&mut self, width_dip: f32, height_dip: f32) -> (u32, u32, u32) {
+        pub(crate) fn resize_compact(
+            &mut self,
+            width_dip: f32,
+            height_dip: f32,
+        ) -> (u32, u32, u32) {
             let new_w = dip_to_px(width_dip, self.dpi).max(1);
             let new_h = dip_to_px(height_dip, self.dpi).max(1);
             if new_w != self.placement.width || new_h != self.placement.height {
@@ -739,7 +792,11 @@ pub(crate) mod win32 {
                     };
                 }
             }
-            (self.placement.width as u32, self.placement.height as u32, self.dpi)
+            (
+                self.placement.width as u32,
+                self.placement.height as u32,
+                self.dpi,
+            )
         }
 
         /// Moves and resizes the **Compact View** window to an exact physical pixel rectangle and DPI
@@ -884,7 +941,8 @@ pub(crate) mod win32 {
 
     fn enable_per_monitor_dpi_awareness() {
         // SAFETY: Safe process-level DPI awareness call; returns E_ACCESSDENIED if already set.
-        let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        let _ =
+            unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     }
 
     fn register_taskbar_created_message() -> u32 {
@@ -965,7 +1023,8 @@ pub(crate) mod win32 {
     unsafe fn dispatch_trampoline(hwnd: HWND, event: Win32WindowEvent) -> Option<LRESULT> {
         // SAFETY: `GWLP_USERDATA` is either 0 or points to a live `HostDispatchTrampoline`
         // on the UI thread stack guarded by `DispatchTrampolineGuard`.
-        let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const HostDispatchTrampoline;
+        let ptr =
+            unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const HostDispatchTrampoline;
         if ptr.is_null() {
             return None;
         }
@@ -1041,7 +1100,8 @@ pub(crate) mod win32 {
             }
             WM_TIMER => {
                 unsafe {
-                    let _ = dispatch_trampoline(hwnd, Win32WindowEvent::Timer { timer_id: wparam.0 });
+                    let _ =
+                        dispatch_trampoline(hwnd, Win32WindowEvent::Timer { timer_id: wparam.0 });
                 }
                 LRESULT(0)
             }
@@ -1108,7 +1168,10 @@ pub(crate) mod win32 {
                             // SAFETY: Windows passes a valid `POWERBROADCAST_SETTING` buffer in
                             // `lparam` with `DataLength` trailing bytes starting at `Data`.
                             let (guid, data_len) = unsafe {
-                                ((*setting_ptr).PowerSetting, (*setting_ptr).DataLength as usize)
+                                (
+                                    (*setting_ptr).PowerSetting,
+                                    (*setting_ptr).DataLength as usize,
+                                )
                             };
                             if guid == GUID_CONSOLE_DISPLAY_STATE
                                 && data_len >= std::mem::size_of::<u32>()
@@ -1117,10 +1180,11 @@ pub(crate) mod win32 {
                                 // avoids creating a slice past the `[u8; 1]` trailing array field.
                                 let raw_state = unsafe {
                                     ptr::read_unaligned(
-                                        ptr::addr_of!((*setting_ptr).Data) as *const u32,
+                                        ptr::addr_of!((*setting_ptr).Data) as *const u32
                                     )
                                 };
-                                if let Some(off) = crate::host_state::display_state_is_off(raw_state)
+                                if let Some(off) =
+                                    crate::host_state::display_state_is_off(raw_state)
                                 {
                                     unsafe {
                                         let _ = dispatch_trampoline(
@@ -1160,8 +1224,9 @@ pub(crate) mod win32 {
                 let wp_ptr = lparam.0 as *mut WINDOWPOS;
                 if !wp_ptr.is_null() {
                     // SAFETY: Windows passes a valid `*mut WINDOWPOS` in `lparam` for WM_WINDOWPOSCHANGING.
-                    if unsafe { crate::desktop_layer::win32::handle_window_pos_changing(hwnd, wp_ptr) }
-                    {
+                    if unsafe {
+                        crate::desktop_layer::win32::handle_window_pos_changing(hwnd, wp_ptr)
+                    } {
                         return LRESULT(0);
                     }
                 }

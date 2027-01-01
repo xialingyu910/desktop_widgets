@@ -13,13 +13,14 @@ use contracts::{
 use desktop_ui::test_support::{
     COMPACT_CARD_DEFAULT_HEIGHT_DIP, COMPACT_CARD_WIDTH_DIP, CompactScene, EMBEDDED_ICON_SIZES,
     FALLBACK_INSET_DIP, HostBackend, HostController, MenuCommand, MenuEntry, MetricCategory,
-    MonitorDescriptor, PixelRect, RenderError, RendererBackendKind, ResolvedTheme, TRAY_RETRY_COUNT,
-    TRAY_RETRY_INTERVAL_MS, ThemePalette, TrayNotice, TrayState, TrayTransition, WakeupMessage,
-    WakeupPoster, WindowInfo, WorkAreaRect, build_icon_dib_resource, build_menu, dip_to_px,
-    dispatch_end_session, dispatch_menu_command, dispatch_setting_change, dispatch_taskbar_created,
-    dispatch_tray_left_click, dispatch_tray_retry_tick, dispatch_wakeup, encode_utf16_fixed,
-    fallback_placement_rect, init_tray_with_retries, resolve_theme, run_host_with_backend,
-    select_d3d_device_with_fallback, select_embedded_icon_size, add_or_refresh_tray_icon,
+    MonitorDescriptor, PixelRect, RenderError, RendererBackendKind, ResolvedTheme,
+    TRAY_RETRY_COUNT, TRAY_RETRY_INTERVAL_MS, ThemePalette, TrayNotice, TrayState, TrayTransition,
+    WakeupMessage, WakeupPoster, WindowInfo, WorkAreaRect, add_or_refresh_tray_icon,
+    build_icon_dib_resource, build_menu, dip_to_px, dispatch_end_session, dispatch_menu_command,
+    dispatch_setting_change, dispatch_taskbar_created, dispatch_tray_left_click,
+    dispatch_tray_retry_tick, dispatch_wakeup, encode_utf16_fixed, fallback_placement_rect,
+    init_tray_with_retries, resolve_theme, run_host_with_backend, select_d3d_device_with_fallback,
+    select_embedded_icon_size,
 };
 use desktop_ui::{StateReadSlot, UiError, UiWakeupHandle};
 
@@ -805,7 +806,10 @@ fn embedded_icon_dib_resource_is_well_formed_for_all_standard_sizes() {
         assert!(remainder.is_empty());
         let opaque_count = pixel_chunks.iter().filter(|px| px[3] == 255).count();
         let transparent_count = pixel_chunks.iter().filter(|px| px[3] == 0).count();
-        assert!(opaque_count > 0, "icon {size}x{size} must contain visible pixels");
+        assert!(
+            opaque_count > 0,
+            "icon {size}x{size} must contain visible pixels"
+        );
         assert!(
             transparent_count > 0,
             "icon {size}x{size} must have rounded transparent corners"
@@ -1532,8 +1536,16 @@ fn menu_toggle_metric_updates_layout_height_preserves_anchor_redraws_and_emits_c
     assert!(placements.len() >= 3);
     for (rect, dpi) in placements.iter() {
         assert_eq!(*dpi, 96);
-        assert_eq!(rect.right(), 1900, "BottomRight right edge must stay pinned");
-        assert_eq!(rect.bottom(), 1016, "BottomRight bottom edge must stay pinned");
+        assert_eq!(
+            rect.right(),
+            1900,
+            "BottomRight right edge must stay pinned"
+        );
+        assert_eq!(
+            rect.bottom(),
+            1016,
+            "BottomRight bottom edge must stay pinned"
+        );
     }
 
     // Exactly 4 ConfigChanged events (1 per effective toggle, 0 for rejected last category).

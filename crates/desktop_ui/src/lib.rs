@@ -60,10 +60,10 @@ pub mod test_support {
         DETAIL_KV_ROW_GAP_DIP, DETAIL_KV_ROW_HEIGHT_DIP, DETAIL_NAV_ITEM_CORNER_RADIUS_DIP,
         DETAIL_NAV_ITEM_GAP_DIP, DETAIL_NAV_ITEM_HEIGHT_DIP, DETAIL_NAV_PAD_TOP_DIP,
         DETAIL_NAV_PAD_X_DIP, DETAIL_NAV_RAIL_WIDTH_DIP, DETAIL_REFRESH_BUTTON_WIDTH_DIP,
-        DETAIL_SCROLLBAR_CORNER_RADIUS_DIP, DETAIL_SCROLLBAR_MARGIN_RIGHT_DIP,
-        DETAIL_SCROLLBAR_MARGIN_Y_DIP, DETAIL_SCROLLBAR_MIN_THUMB_HEIGHT_DIP,
-        DETAIL_SCROLLBAR_WIDTH_DIP, DETAIL_SCROLL_PAGE_RATIO, DETAIL_SCROLL_WHEEL_STEP_DIP,
-        DETAIL_SECTION_GAP_DIP, DETAIL_SECTION_HEADER_GAP_DIP, DETAIL_SECTION_HEADER_HEIGHT_DIP,
+        DETAIL_SCROLL_PAGE_RATIO, DETAIL_SCROLL_WHEEL_STEP_DIP, DETAIL_SCROLLBAR_CORNER_RADIUS_DIP,
+        DETAIL_SCROLLBAR_MARGIN_RIGHT_DIP, DETAIL_SCROLLBAR_MARGIN_Y_DIP,
+        DETAIL_SCROLLBAR_MIN_THUMB_HEIGHT_DIP, DETAIL_SCROLLBAR_WIDTH_DIP, DETAIL_SECTION_GAP_DIP,
+        DETAIL_SECTION_HEADER_GAP_DIP, DETAIL_SECTION_HEADER_HEIGHT_DIP,
         DETAIL_STATUS_BADGE_CORNER_RADIUS_DIP, DETAIL_STATUS_BADGE_HEIGHT_DIP,
         DETAIL_VOLUME_BAR_CORNER_RADIUS_DIP, DETAIL_VOLUME_ROW_GAP_DIP,
         DETAIL_VOLUME_ROW_HEIGHT_DIP, DETAIL_VOLUME_TRACK_HEIGHT_DIP, DetailActionButtonLayout,
@@ -96,17 +96,16 @@ pub mod test_support {
         WakeupPoster, WindowInfo, dispatch_compact_click, dispatch_detail_close,
         dispatch_detail_dpi_changed, dispatch_detail_key_down, dispatch_detail_left_click,
         dispatch_detail_mouse_wheel, dispatch_device_change, dispatch_display_change,
-        dispatch_display_power,
-        dispatch_dpi_changed, dispatch_end_session, dispatch_enter_size_move,
-        dispatch_exit_size_move, dispatch_menu_command, dispatch_moving, dispatch_power_suspend,
-        dispatch_reveal_highlight_tick, dispatch_session_lock, dispatch_setting_change,
-        dispatch_taskbar_created, dispatch_tray_left_click, dispatch_tray_retry_tick,
-        dispatch_wakeup, dispatch_work_area_change, run_host_with_backend,
+        dispatch_display_power, dispatch_dpi_changed, dispatch_end_session,
+        dispatch_enter_size_move, dispatch_exit_size_move, dispatch_menu_command, dispatch_moving,
+        dispatch_power_suspend, dispatch_reveal_highlight_tick, dispatch_session_lock,
+        dispatch_setting_change, dispatch_taskbar_created, dispatch_tray_left_click,
+        dispatch_tray_retry_tick, dispatch_wakeup, dispatch_work_area_change,
+        run_host_with_backend,
     };
     pub use crate::host_state::{
-        D2DERR_RECREATE_TARGET_CODE, DXGI_ERROR_DEVICE_REMOVED_CODE,
-        DXGI_ERROR_DEVICE_RESET_CODE, DeviceRecoveryTracker, RenderPauseState,
-        display_state_is_off, is_device_lost_hresult,
+        D2DERR_RECREATE_TARGET_CODE, DXGI_ERROR_DEVICE_REMOVED_CODE, DXGI_ERROR_DEVICE_RESET_CODE,
+        DeviceRecoveryTracker, RenderPauseState, display_state_is_off, is_device_lost_hresult,
     };
     pub use crate::icon::{
         EMBEDDED_ICON_SIZES, build_icon_dib_resource, select_embedded_icon_size,
@@ -130,14 +129,14 @@ pub mod test_support {
     };
     pub use crate::window::{
         COMPACT_CARD_BORDER_WIDTH_DIP, COMPACT_CARD_CORNER_RADIUS_DIP,
-        COMPACT_CARD_DEFAULT_HEIGHT_DIP, COMPACT_CARD_WIDTH_DIP, DETAIL_CLOSE_BUTTON_MARGIN_RIGHT_DIP,
-        DETAIL_CLOSE_BUTTON_SIZE_DIP, DETAIL_HEADER_HEIGHT_DIP, DETAIL_WINDOW_BORDER_WIDTH_DIP,
-        DETAIL_WINDOW_CORNER_RADIUS_DIP, DETAIL_WINDOW_HEIGHT_DIP, DETAIL_WINDOW_TITLE,
-        DETAIL_WINDOW_WIDTH_DIP, FALLBACK_INSET_DIP, PixelRect, SPI_SETWORKAREA_WPARAM,
-        SettingChangeKind, VK_DOWN_CODE, VK_ESCAPE_CODE, VK_NEXT_CODE, VK_PRIOR_CODE, VK_UP_CODE,
-        WHEEL_DELTA, WorkAreaRect, center_rect_in_work_area, classify_setting_change,
-        detail_close_button_rect, detail_header_rect, dip_to_px, fallback_placement_rect,
-        px_to_dip,
+        COMPACT_CARD_DEFAULT_HEIGHT_DIP, COMPACT_CARD_WIDTH_DIP,
+        DETAIL_CLOSE_BUTTON_MARGIN_RIGHT_DIP, DETAIL_CLOSE_BUTTON_SIZE_DIP,
+        DETAIL_HEADER_HEIGHT_DIP, DETAIL_WINDOW_BORDER_WIDTH_DIP, DETAIL_WINDOW_CORNER_RADIUS_DIP,
+        DETAIL_WINDOW_HEIGHT_DIP, DETAIL_WINDOW_TITLE, DETAIL_WINDOW_WIDTH_DIP, FALLBACK_INSET_DIP,
+        PixelRect, SPI_SETWORKAREA_WPARAM, SettingChangeKind, VK_DOWN_CODE, VK_ESCAPE_CODE,
+        VK_NEXT_CODE, VK_PRIOR_CODE, VK_UP_CODE, WHEEL_DELTA, WorkAreaRect,
+        center_rect_in_work_area, classify_setting_change, detail_close_button_rect,
+        detail_header_rect, dip_to_px, fallback_placement_rect, px_to_dip,
     };
 }
 
@@ -168,7 +167,10 @@ impl fmt::Display for UiError {
             Self::RendererInitFailed(msg) => write!(f, "renderer initialization failed: {msg}"),
             Self::TrayInitFailed(msg) => write!(f, "system tray initialization failed: {msg}"),
             Self::DeviceLostExhausted => {
-                write!(f, "Direct2D/DXGI device recovery failed 3 consecutive times")
+                write!(
+                    f,
+                    "Direct2D/DXGI device recovery failed 3 consecutive times"
+                )
             }
         }
     }

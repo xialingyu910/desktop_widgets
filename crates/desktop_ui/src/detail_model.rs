@@ -662,7 +662,11 @@ fn build_memory(memory: &MemoryInventory) -> DetailCategoryContent {
         }
         if !parts.is_empty() {
             let idx = module_entries.len() + 1;
-            push_kv(&mut module_entries, format!("模组 {idx}"), parts.join(" · "));
+            push_kv(
+                &mut module_entries,
+                format!("模组 {idx}"),
+                parts.join(" · "),
+            );
         }
     }
 
@@ -783,7 +787,11 @@ fn build_networks(networks: &[NetworkAdapterInventory]) -> DetailCategoryContent
         push_kv(
             &mut entries,
             "状态",
-            if nic.is_connected { "已连接" } else { "未连接" },
+            if nic.is_connected {
+                "已连接"
+            } else {
+                "未连接"
+            },
         );
 
         sections.push(DetailSection {

@@ -90,7 +90,7 @@ wait_for_head() {
   local pr=$1 commit=$2 head attempt
   for ((attempt = 0; attempt < 12; attempt++)); do
     [ "$attempt" -eq 0 ] || sleep 5
-    head=$(gh pr view "$pr" --json headRefOid --jq .headRefOid) || die "could not read PR $pr"
+    head=$(gh pr view "$pr" --json headRefOid --jq .headRefOid 2>/dev/null) || die "could not read PR $pr"
     [[ $head != "$commit"* ]] || return 0
   done
   echo "failed: the head of PR $pr is $head, not $commit. Push first."
@@ -119,7 +119,7 @@ ci() {
     elif [ -z "$none_before" ]; then
       none_before=yes # CI may not have started yet
     else
-      mergeable=$(gh pr view "$pr" --json mergeable --jq .mergeable) || die "could not read PR $pr"
+      mergeable=$(gh pr view "$pr" --json mergeable --jq .mergeable 2>/dev/null) || die "could not read PR $pr"
       case "$mergeable" in
         MERGEABLE) echo "passed: no checks run on this PR" && return 0 ;;
         # GitHub starts no pull request workflows on a PR with conflicts.
@@ -160,7 +160,7 @@ unlanded_children() {
     | "\([.labels[].name] | any(IN("contract-impl", "bug"))) \(.number) \(.title)"') ||
     die "could not list the sub-issues of issue $n"
   if [ -n "$pr" ]; then
-    body=$(gh pr view "$pr" --json body --jq .body) || die "could not read PR $pr"
+    body=$(gh pr view "$pr" --json body --jq .body 2>/dev/null) || die "could not read PR $pr"
   fi
   while read -r tier2 number title; do
     [ -n "$number" ] || continue

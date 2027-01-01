@@ -9,15 +9,15 @@ use contracts::{
     MemoryInventory, MemoryModuleInfo, MetricSnapshot, StorageInventory,
 };
 use desktop_ui::test_support::{
-    CompactScene, DETAIL_SCROLLBAR_MIN_THUMB_HEIGHT_DIP, DETAIL_SCROLLBAR_WIDTH_DIP,
-    DETAIL_SCROLL_PAGE_RATIO, DETAIL_SCROLL_WHEEL_STEP_DIP, DetailCategory, DetailHitZone,
-    DetailScene, DetailViewModel, HostBackend, HostController, MenuCommand, MonitorDescriptor,
-    PixelRect, RenderError, VK_DOWN_CODE, VK_ESCAPE_CODE, VK_NEXT_CODE, VK_PRIOR_CODE, VK_UP_CODE,
-    WHEEL_DELTA, WakeupMessage, WakeupPoster, WindowInfo, clamp_scroll_offset,
-    compute_detail_layout, compute_detail_layout_with_scroll, dispatch_detail_key_down,
-    dispatch_detail_left_click, dispatch_detail_mouse_wheel, dispatch_menu_command,
-    dispatch_session_lock, dispatch_wakeup, run_host_with_backend, scroll_delta_from_wheel,
-    scroll_page_step,
+    CompactScene, DETAIL_SCROLL_PAGE_RATIO, DETAIL_SCROLL_WHEEL_STEP_DIP,
+    DETAIL_SCROLLBAR_MIN_THUMB_HEIGHT_DIP, DETAIL_SCROLLBAR_WIDTH_DIP, DetailCategory,
+    DetailHitZone, DetailScene, DetailViewModel, HostBackend, HostController, MenuCommand,
+    MonitorDescriptor, PixelRect, RenderError, VK_DOWN_CODE, VK_ESCAPE_CODE, VK_NEXT_CODE,
+    VK_PRIOR_CODE, VK_UP_CODE, WHEEL_DELTA, WakeupMessage, WakeupPoster, WindowInfo,
+    clamp_scroll_offset, compute_detail_layout, compute_detail_layout_with_scroll,
+    dispatch_detail_key_down, dispatch_detail_left_click, dispatch_detail_mouse_wheel,
+    dispatch_menu_command, dispatch_session_lock, dispatch_wakeup, run_host_with_backend,
+    scroll_delta_from_wheel, scroll_page_step,
 };
 use desktop_ui::{StateReadSlot, UiError};
 
@@ -125,7 +125,10 @@ fn overflow_categories_compute_max_scroll_and_clamp_extreme_and_non_finite_offse
     let base = compute_detail_layout_with_scroll(&mem_model, DetailCategory::Memory, 0.0);
 
     let expected_max = base.content_height_dip - base.content_viewport_rect.height;
-    assert!(expected_max > 0.0, "16 memory modules must overflow viewport");
+    assert!(
+        expected_max > 0.0,
+        "16 memory modules must overflow viewport"
+    );
     assert!((base.max_scroll_dip - expected_max).abs() < 1e-4);
     assert_eq!(base.scroll_offset_dip, 0.0);
     assert!(base.scrollbar.is_some());
@@ -188,7 +191,8 @@ fn overlay_scrollbar_thumb_is_proportional_monotonic_and_bounded_inside_track() 
     let max_scroll = at_top.max_scroll_dip;
     assert!(max_scroll > 50.0);
 
-    let at_mid = compute_detail_layout_with_scroll(&model, DetailCategory::Memory, max_scroll * 0.5);
+    let at_mid =
+        compute_detail_layout_with_scroll(&model, DetailCategory::Memory, max_scroll * 0.5);
     let at_bottom = compute_detail_layout_with_scroll(&model, DetailCategory::Memory, max_scroll);
 
     let top_sb = at_top.scrollbar.expect("overflow must show scrollbar");
@@ -226,7 +230,9 @@ fn overlay_scrollbar_thumb_is_proportional_monotonic_and_bounded_inside_track() 
         DetailCategory::Memory,
         0.0,
     );
-    let huge_sb = huge_layout.scrollbar.expect("huge overflow must show scrollbar");
+    let huge_sb = huge_layout
+        .scrollbar
+        .expect("huge overflow must show scrollbar");
     assert!((huge_sb.thumb_rect.height - DETAIL_SCROLLBAR_MIN_THUMB_HEIGHT_DIP).abs() < 1e-3);
     assert!(huge_sb.thumb_rect.bottom() <= huge_sb.track_rect.bottom());
 
@@ -365,7 +371,9 @@ impl HostBackend for ScrollFakeBackend {
     fn render_detail(&mut self, scene: &DetailScene) -> Result<(), RenderError> {
         if self.fail_next_detail_device_lost {
             self.fail_next_detail_device_lost = false;
-            return Err(RenderError::DeviceLost("simulated detail scroll device lost".into()));
+            return Err(RenderError::DeviceLost(
+                "simulated detail scroll device lost".into(),
+            ));
         }
         self.log.lock().unwrap().detail_scenes.push(scene.clone());
         Ok(())
@@ -387,7 +395,9 @@ impl HostBackend for ScrollFakeBackend {
                 ScriptEvent::DetailLeftClick(x, y) => {
                     dispatch_detail_left_click(self, controller, x, y)
                 }
-                ScriptEvent::DetailKeyDown(vkey) => dispatch_detail_key_down(self, controller, vkey),
+                ScriptEvent::DetailKeyDown(vkey) => {
+                    dispatch_detail_key_down(self, controller, vkey)
+                }
                 ScriptEvent::DetailMouseWheel(delta) => {
                     dispatch_detail_mouse_wheel(self, controller, delta)
                 }
@@ -418,7 +428,10 @@ fn nav_item_center(scene: &DetailScene, cat: DetailCategory) -> (f32, f32) {
         .iter()
         .find(|n| n.category == cat)
         .expect("nav item must exist");
-    (nav.rect.x + nav.rect.width * 0.5, nav.rect.y + nav.rect.height * 0.5)
+    (
+        nav.rect.x + nav.rect.width * 0.5,
+        nav.rect.y + nav.rect.height * 0.5,
+    )
 }
 
 #[test]
@@ -435,8 +448,10 @@ fn host_non_overflow_scroll_is_noop_with_zero_redundant_renders() {
         inv_slot,
         move |wakeup| {
             thread::spawn(move || {
-                tx.send(ScriptEvent::Menu(MenuCommand::OpenDetailView)).unwrap();
-                tx.send(ScriptEvent::DetailMouseWheel(-WHEEL_DELTA)).unwrap();
+                tx.send(ScriptEvent::Menu(MenuCommand::OpenDetailView))
+                    .unwrap();
+                tx.send(ScriptEvent::DetailMouseWheel(-WHEEL_DELTA))
+                    .unwrap();
                 tx.send(ScriptEvent::DetailMouseWheel(WHEEL_DELTA)).unwrap();
                 tx.send(ScriptEvent::DetailKeyDown(VK_NEXT_CODE)).unwrap();
                 tx.send(ScriptEvent::DetailKeyDown(VK_PRIOR_CODE)).unwrap();
@@ -481,7 +496,8 @@ fn host_overflow_wheel_and_page_keys_clamp_skip_redundant_redraws_and_ignore_scr
         move |wakeup| {
             thread::spawn(move || {
                 // Open -> defaults to CPU, switch to Memory via Down Arrow.
-                tx.send(ScriptEvent::Menu(MenuCommand::OpenDetailView)).unwrap();
+                tx.send(ScriptEvent::Menu(MenuCommand::OpenDetailView))
+                    .unwrap();
                 tx.send(ScriptEvent::DetailKeyDown(VK_DOWN_CODE)).unwrap();
 
                 // At top (0.0), wheel up & PageUp must be no-ops.
@@ -502,7 +518,8 @@ fn host_overflow_wheel_and_page_keys_clamp_skip_redundant_redraws_and_ignore_scr
                 .unwrap();
 
                 // Scroll down 1 notch -> advances by DETAIL_SCROLL_WHEEL_STEP_DIP.
-                tx.send(ScriptEvent::DetailMouseWheel(-WHEEL_DELTA)).unwrap();
+                tx.send(ScriptEvent::DetailMouseWheel(-WHEEL_DELTA))
+                    .unwrap();
                 tx.send(ScriptEvent::Inspect(Box::new(|c| {
                     let off = c.detail_scroll_offset_dip().unwrap();
                     assert!((off - DETAIL_SCROLL_WHEEL_STEP_DIP).abs() < 1e-3);
@@ -554,7 +571,8 @@ fn host_overflow_wheel_and_page_keys_clamp_skip_redundant_redraws_and_ignore_scr
 
                 // At bottom, further wheel down and PageDown must trigger 0 redundant renders.
                 let renders_at_bottom = log_for_thread.lock().unwrap().detail_scenes.len();
-                tx.send(ScriptEvent::DetailMouseWheel(-WHEEL_DELTA)).unwrap();
+                tx.send(ScriptEvent::DetailMouseWheel(-WHEEL_DELTA))
+                    .unwrap();
                 tx.send(ScriptEvent::DetailKeyDown(VK_NEXT_CODE)).unwrap();
                 let (bot2_tx, bot2_rx) = mpsc::channel();
                 tx.send(ScriptEvent::Inspect(Box::new(move |_| {
@@ -610,13 +628,16 @@ fn host_category_switch_and_reopen_reset_scroll_offset_to_zero() {
         move |wakeup| {
             thread::spawn(move || {
                 // Open -> switch to Memory (Down Arrow) -> scroll down.
-                tx.send(ScriptEvent::Menu(MenuCommand::OpenDetailView)).unwrap();
+                tx.send(ScriptEvent::Menu(MenuCommand::OpenDetailView))
+                    .unwrap();
                 tx.send(ScriptEvent::DetailKeyDown(VK_DOWN_CODE)).unwrap();
-                tx.send(ScriptEvent::DetailMouseWheel(-WHEEL_DELTA * 2)).unwrap();
+                tx.send(ScriptEvent::DetailMouseWheel(-WHEEL_DELTA * 2))
+                    .unwrap();
                 let (nav_tx, nav_rx) = mpsc::channel();
                 tx.send(ScriptEvent::Inspect(Box::new(move |c| {
                     assert!(c.detail_scroll_offset_dip().unwrap() > 0.0);
-                    let storage_pt = nav_item_center(c.detail_scene().unwrap(), DetailCategory::Storage);
+                    let storage_pt =
+                        nav_item_center(c.detail_scene().unwrap(), DetailCategory::Storage);
                     let _ = nav_tx.send(storage_pt);
                 })))
                 .unwrap();
@@ -639,7 +660,10 @@ fn host_category_switch_and_reopen_reset_scroll_offset_to_zero() {
                 .unwrap();
                 tx.send(ScriptEvent::DetailKeyDown(VK_UP_CODE)).unwrap();
                 tx.send(ScriptEvent::Inspect(Box::new(|c| {
-                    assert_eq!(c.detail_selected_category(), Some(DetailCategory::MotherboardBios));
+                    assert_eq!(
+                        c.detail_selected_category(),
+                        Some(DetailCategory::MotherboardBios)
+                    );
                     assert_eq!(c.detail_scroll_offset_dip(), Some(0.0));
                 })))
                 .unwrap();
@@ -658,7 +682,8 @@ fn host_category_switch_and_reopen_reset_scroll_offset_to_zero() {
                 })))
                 .unwrap();
 
-                tx.send(ScriptEvent::Menu(MenuCommand::OpenDetailView)).unwrap();
+                tx.send(ScriptEvent::Menu(MenuCommand::OpenDetailView))
+                    .unwrap();
                 tx.send(ScriptEvent::Inspect(Box::new(|c| {
                     assert_eq!(c.detail_selected_category(), Some(DetailCategory::Cpu));
                     assert_eq!(c.detail_scroll_offset_dip(), Some(0.0));
@@ -694,7 +719,8 @@ fn host_shrinking_inventory_clamps_active_scroll_offset_and_hides_scrollbar_when
         move |wakeup| {
             thread::spawn(move || {
                 // Open -> switch to Memory -> scroll to very bottom (with 2 banners active).
-                tx.send(ScriptEvent::Menu(MenuCommand::OpenDetailView)).unwrap();
+                tx.send(ScriptEvent::Menu(MenuCommand::OpenDetailView))
+                    .unwrap();
                 tx.send(ScriptEvent::DetailKeyDown(VK_DOWN_CODE)).unwrap();
                 tx.send(ScriptEvent::DetailMouseWheel(i16::MIN)).unwrap();
 
@@ -775,7 +801,8 @@ fn host_scroll_respects_render_pause_and_recovers_from_device_lost() {
         move |wakeup| {
             thread::spawn(move || {
                 // Open -> switch to Memory.
-                tx.send(ScriptEvent::Menu(MenuCommand::OpenDetailView)).unwrap();
+                tx.send(ScriptEvent::Menu(MenuCommand::OpenDetailView))
+                    .unwrap();
                 tx.send(ScriptEvent::DetailKeyDown(VK_DOWN_CODE)).unwrap();
 
                 // Enter Render Pause -> scroll events update offset without calling render_detail.
@@ -789,7 +816,8 @@ fn host_scroll_respects_render_pause_and_recovers_from_device_lost() {
                 sync_rx.recv().unwrap();
 
                 let renders_before_pause_scroll = log_bg.lock().unwrap().detail_scenes.len();
-                tx.send(ScriptEvent::DetailMouseWheel(-WHEEL_DELTA)).unwrap();
+                tx.send(ScriptEvent::DetailMouseWheel(-WHEEL_DELTA))
+                    .unwrap();
                 tx.send(ScriptEvent::DetailKeyDown(VK_NEXT_CODE)).unwrap();
                 let (paused_tx, paused_rx) = mpsc::channel();
                 tx.send(ScriptEvent::Inspect(Box::new(move |c| {

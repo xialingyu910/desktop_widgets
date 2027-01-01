@@ -166,11 +166,11 @@ mod win32_probes {
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWL_EXSTYLE, GetMessageW,
         GetWindowLongPtrW, GetWindowThreadProcessId, HWND_TOPMOST, IDC_ARROW, LoadCursorW,
         MA_NOACTIVATE, MSG, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage,
-        RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-        SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPos,
-        ShowWindow, TranslateMessage, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_MOUSEACTIVATE,
-        WM_PAINT, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WindowFromPoint,
+        RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+        TranslateMessage, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_PAINT,
+        WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+        WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WindowFromPoint,
     };
     use windows::core::{PCWSTR, w};
 
@@ -184,9 +184,8 @@ mod win32_probes {
     impl StaComGuard {
         fn init() -> Self {
             // SAFETY: Single-threaded STA init for DirectComposition on the probe UI thread.
-            let hr = unsafe {
-                CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
-            };
+            let hr =
+                unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
             Self(hr == S_OK || hr == S_FALSE)
         }
     }
@@ -443,15 +442,8 @@ mod win32_probes {
                 ..Default::default()
             };
             let mut bits_ptr: *mut c_void = ptr::null_mut();
-            let dib = CreateDIBSection(
-                mem_dc,
-                &bmi,
-                DIB_RGB_COLORS,
-                &mut bits_ptr,
-                None,
-                0,
-            )
-            .expect("CreateDIBSection failed");
+            let dib = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0)
+                .expect("CreateDIBSection failed");
             assert!(!bits_ptr.is_null(), "DIB section bits pointer was null");
 
             let prev = SelectObject(mem_dc, dib);
@@ -553,18 +545,21 @@ mod win32_probes {
 
         // 2. Create DComp Compact View window directly on top of the underlying window.
         let compact = create_compact_probe_hwnd(x, y, width, height);
-        let dpi = unsafe { GetDpiForWindow(compact.0) }.max(fallback_dpi).max(96);
+        let dpi = unsafe { GetDpiForWindow(compact.0) }
+            .max(fallback_dpi)
+            .max(96);
 
-        let mut probe =
-            DCompClickThroughProbe::new(compact.0, width as u32, height as u32, dpi)
-                .expect("DCompClickThroughProbe init failed");
+        let mut probe = DCompClickThroughProbe::new(compact.0, width as u32, height as u32, dpi)
+            .expect("DCompClickThroughProbe init failed");
         eprintln!(
             "[probe] renderer backend={:?}, rect=({x},{y},{width}x{height}), dpi={dpi}",
             probe.backend_kind()
         );
 
         let scene_p70 = CompactScene::empty_card(ResolvedTheme::Dark, OpacityPreset::Alpha70);
-        probe.render(&scene_p70).expect("initial DComp render failed");
+        probe
+            .render(&scene_p70)
+            .expect("initial DComp render failed");
         settle_dwm();
 
         // Expected blended dark card (#181A20 = (24,26,32)) over magenta (255,0,255):
@@ -581,7 +576,9 @@ mod win32_probes {
         let hit_baseline = unsafe { WindowFromPoint(center) };
         eprintln!(
             "[probe] baseline hit={:?} compact={:?} underlying={:?}",
-            hit_baseline, compact.0, underlying.hwnd()
+            hit_baseline,
+            compact.0,
+            underlying.hwnd()
         );
         assert_eq!(
             hit_baseline, compact.0,
@@ -591,9 +588,7 @@ mod win32_probes {
         let fb_baseline = capture_screen_region_bgra(x, y, width, height);
         let corner_baseline = pixel_rgb(&fb_baseline, width, 1, 1);
         let center_baseline = pixel_rgb(&fb_baseline, width, width / 2, height / 2);
-        eprintln!(
-            "[probe] baseline pixels: corner={corner_baseline:?} center={center_baseline:?}"
-        );
+        eprintln!("[probe] baseline pixels: corner={corner_baseline:?} center={center_baseline:?}");
         assert!(
             is_near_rgb(corner_baseline, expected_magenta, 12),
             "baseline rounded corner (1,1) should show underlying magenta, got {corner_baseline:?}"
@@ -606,11 +601,7 @@ mod win32_probes {
         // --- Control check: WS_EX_TRANSPARENT alone (without WS_EX_LAYERED) ---
         unsafe {
             let ex = GetWindowLongPtrW(compact.0, GWL_EXSTYLE) as u32;
-            SetWindowLongPtrW(
-                compact.0,
-                GWL_EXSTYLE,
-                (ex | WS_EX_TRANSPARENT.0) as isize,
-            );
+            SetWindowLongPtrW(compact.0, GWL_EXSTYLE, (ex | WS_EX_TRANSPARENT.0) as isize);
             let _ = SetWindowPos(
                 compact.0,
                 None,
@@ -790,11 +781,12 @@ mod win32_probes {
         thread::sleep(Duration::from_millis(80));
 
         let compact = create_compact_probe_hwnd(x, y, width, height);
-        let dpi = unsafe { GetDpiForWindow(compact.0) }.max(fallback_dpi).max(96);
+        let dpi = unsafe { GetDpiForWindow(compact.0) }
+            .max(fallback_dpi)
+            .max(96);
 
-        let mut probe =
-            DCompClickThroughProbe::new(compact.0, width as u32, height as u32, dpi)
-                .expect("DCompClickThroughProbe init failed");
+        let mut probe = DCompClickThroughProbe::new(compact.0, width as u32, height as u32, dpi)
+            .expect("DCompClickThroughProbe init failed");
 
         let scenes = [
             CompactScene::empty_card(ResolvedTheme::Dark, OpacityPreset::Alpha70),
@@ -927,11 +919,12 @@ mod win32_probes {
             .expect("failed to create startup compact probe window");
             ScopedHwnd(hwnd)
         };
-        let dpi = unsafe { GetDpiForWindow(compact.0) }.max(fallback_dpi).max(96);
+        let dpi = unsafe { GetDpiForWindow(compact.0) }
+            .max(fallback_dpi)
+            .max(96);
 
-        let mut probe =
-            DCompClickThroughProbe::new(compact.0, width as u32, height as u32, dpi)
-                .expect("DCompClickThroughProbe init failed");
+        let mut probe = DCompClickThroughProbe::new(compact.0, width as u32, height as u32, dpi)
+            .expect("DCompClickThroughProbe init failed");
         probe
             .sync_click_through(true)
             .expect("startup sync_click_through(true) failed");
@@ -966,7 +959,9 @@ mod win32_probes {
         let fb = capture_screen_region_bgra(x, y, width, height);
         let corner = pixel_rgb(&fb, width, 1, 1);
         let center_px = pixel_rgb(&fb, width, width / 2, height / 2);
-        eprintln!("[probe] startup click-through=true pixels: corner={corner:?} center={center_px:?}");
+        eprintln!(
+            "[probe] startup click-through=true pixels: corner={corner:?} center={center_px:?}"
+        );
         assert!(
             is_near_rgb(corner, (255, 0, 255), 12),
             "startup corner should show transparent rounded corner over magenta, got {corner:?}"

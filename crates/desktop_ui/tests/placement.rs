@@ -15,8 +15,8 @@ use desktop_ui::test_support::{
     WakeupPoster, WindowInfo, anchor_from_rect, apply_menu_command, build_menu,
     classify_setting_change, dispatch_display_change, dispatch_dpi_changed,
     dispatch_enter_size_move, dispatch_exit_size_move, dispatch_menu_command, dispatch_moving,
-    dispatch_tray_left_click, dispatch_wakeup, dispatch_work_area_change,
-    resize_preserving_anchor, resolve_placement, run_host_with_backend, snap_drag_rect,
+    dispatch_tray_left_click, dispatch_wakeup, dispatch_work_area_change, resize_preserving_anchor,
+    resolve_placement, run_host_with_backend, snap_drag_rect,
 };
 use desktop_ui::{StateReadSlot, UiError};
 
@@ -150,7 +150,7 @@ fn resolve_placement_clamps_out_of_bounds_offsets_inside_work_area() {
 
 #[test]
 fn resolve_placement_falls_back_to_primary_top_right_16_dip_when_monitor_absent_and_restores_on_reconnect()
-{
+ {
     let external_anchor = DisplayAnchor {
         monitor_device_path: EXTERNAL_PATH.into(),
         is_primary: false,
@@ -304,15 +304,87 @@ fn anchor_from_rect_round_trips_through_resolve_placement_for_all_anchors_and_dp
 
     // 144 DPI external monitor: 288x180 DIP -> 432x270 px.
     let cases = [
-        (EdgeAnchor::None, PixelRect { x: 2220, y: 150, width: 432, height: 270 }),
-        (EdgeAnchor::Left, PixelRect { x: 1920, y: 180, width: 432, height: 270 }),
-        (EdgeAnchor::Right, PixelRect { x: 4480 - 432, y: 180, width: 432, height: 270 }),
-        (EdgeAnchor::Top, PixelRect { x: 2400, y: 0, width: 432, height: 270 }),
-        (EdgeAnchor::Bottom, PixelRect { x: 2400, y: 1380 - 270, width: 432, height: 270 }),
-        (EdgeAnchor::TopLeft, PixelRect { x: 1920, y: 0, width: 432, height: 270 }),
-        (EdgeAnchor::TopRight, PixelRect { x: 4480 - 432, y: 0, width: 432, height: 270 }),
-        (EdgeAnchor::BottomLeft, PixelRect { x: 1920, y: 1380 - 270, width: 432, height: 270 }),
-        (EdgeAnchor::BottomRight, PixelRect { x: 4480 - 432, y: 1380 - 270, width: 432, height: 270 }),
+        (
+            EdgeAnchor::None,
+            PixelRect {
+                x: 2220,
+                y: 150,
+                width: 432,
+                height: 270,
+            },
+        ),
+        (
+            EdgeAnchor::Left,
+            PixelRect {
+                x: 1920,
+                y: 180,
+                width: 432,
+                height: 270,
+            },
+        ),
+        (
+            EdgeAnchor::Right,
+            PixelRect {
+                x: 4480 - 432,
+                y: 180,
+                width: 432,
+                height: 270,
+            },
+        ),
+        (
+            EdgeAnchor::Top,
+            PixelRect {
+                x: 2400,
+                y: 0,
+                width: 432,
+                height: 270,
+            },
+        ),
+        (
+            EdgeAnchor::Bottom,
+            PixelRect {
+                x: 2400,
+                y: 1380 - 270,
+                width: 432,
+                height: 270,
+            },
+        ),
+        (
+            EdgeAnchor::TopLeft,
+            PixelRect {
+                x: 1920,
+                y: 0,
+                width: 432,
+                height: 270,
+            },
+        ),
+        (
+            EdgeAnchor::TopRight,
+            PixelRect {
+                x: 4480 - 432,
+                y: 0,
+                width: 432,
+                height: 270,
+            },
+        ),
+        (
+            EdgeAnchor::BottomLeft,
+            PixelRect {
+                x: 1920,
+                y: 1380 - 270,
+                width: 432,
+                height: 270,
+            },
+        ),
+        (
+            EdgeAnchor::BottomRight,
+            PixelRect {
+                x: 4480 - 432,
+                y: 1380 - 270,
+                width: 432,
+                height: 270,
+            },
+        ),
     ];
 
     for (edge, rect) in cases {
@@ -340,7 +412,8 @@ fn resize_preserving_anchor_keeps_bottom_edge_fixed_for_bottom_anchors_and_top_f
         offset_y_dip: 0.0,
         anchor: EdgeAnchor::BottomRight,
     };
-    let initial_br = resolve_placement(&monitors, Some(&br_anchor), (COMPACT_CARD_WIDTH_DIP, 160.0));
+    let initial_br =
+        resolve_placement(&monitors, Some(&br_anchor), (COMPACT_CARD_WIDTH_DIP, 160.0));
     let resized_br = resize_preserving_anchor(
         &monitors,
         initial_br.rect_px,
@@ -406,8 +479,7 @@ fn resize_preserving_anchor_keeps_bottom_edge_fixed_for_bottom_anchors_and_top_f
             (COMPACT_CARD_WIDTH_DIP, 250.0),
         );
         assert_eq!(
-            grown.rect_px.y,
-            initial.rect_px.y,
+            grown.rect_px.y, initial.rect_px.y,
             "edge={edge:?} must keep top edge fixed"
         );
         assert_eq!(grown.rect_px.height, 250);
@@ -421,7 +493,11 @@ fn resize_preserving_anchor_keeps_bottom_edge_fixed_for_bottom_anchors_and_top_f
         offset_y_dip: 920.0,
         anchor: EdgeAnchor::None,
     };
-    let initial_nb = resolve_placement(&monitors, Some(&near_bottom), (COMPACT_CARD_WIDTH_DIP, 100.0));
+    let initial_nb = resolve_placement(
+        &monitors,
+        Some(&near_bottom),
+        (COMPACT_CARD_WIDTH_DIP, 100.0),
+    );
     let clamped = resize_preserving_anchor(
         &monitors,
         initial_nb.rect_px,
@@ -614,7 +690,9 @@ impl PlacementFakeBackend {
         let monitors = Arc::new(Mutex::new(initial_monitors));
         let applied_placements = Arc::new(Mutex::new(Vec::new()));
         let render_count = Arc::new(Mutex::new(0));
-        let poster = Arc::new(TestPoster { tx: Mutex::new(wtx) });
+        let poster = Arc::new(TestPoster {
+            tx: Mutex::new(wtx),
+        });
         (
             Self {
                 monitors: Arc::clone(&monitors),
@@ -890,7 +968,10 @@ fn host_fallback_never_overwrites_saved_anchor_until_user_drags_and_reconnect_re
                 })))
                 .unwrap();
                 let (is_fb, saved, fb_rect) = check_rx.recv().unwrap();
-                assert!(is_fb, "missing external monitor must enter Fallback Placement");
+                assert!(
+                    is_fb,
+                    "missing external monitor must enter Fallback Placement"
+                );
                 assert_eq!(saved, Some(expected_saved.clone()));
                 assert_eq!(fb_rect.x, 1920 - 16 - 288);
                 assert_eq!(fb_rect.y, 16);
@@ -960,10 +1041,7 @@ fn host_fallback_never_overwrites_saved_anchor_until_user_drags_and_reconnect_re
                 .unwrap();
                 let (is_fb4, saved4, rect4) = after_rx.recv().unwrap();
                 assert!(!is_fb4);
-                assert_eq!(
-                    saved4.as_ref().unwrap().monitor_device_path,
-                    PRIMARY_PATH
-                );
+                assert_eq!(saved4.as_ref().unwrap().monitor_device_path, PRIMARY_PATH);
                 assert_eq!(rect4.x, 100);
                 assert_eq!(rect4.y, 200);
 
@@ -981,7 +1059,9 @@ fn host_fallback_never_overwrites_saved_anchor_until_user_drags_and_reconnect_re
     // Exactly ONE ConfigChanged (from the deliberate drag during fallback; none from disconnects/reconnects).
     let emitted = events.lock().unwrap();
     assert_eq!(emitted.len(), 1);
-    assert!(matches!(&emitted[0], UiEvent::ConfigChanged(cfg) if cfg.display_anchor.as_ref().unwrap().monitor_device_path == PRIMARY_PATH));
+    assert!(
+        matches!(&emitted[0], UiEvent::ConfigChanged(cfg) if cfg.display_anchor.as_ref().unwrap().monitor_device_path == PRIMARY_PATH)
+    );
 }
 
 #[test]
@@ -1429,7 +1509,10 @@ fn snapshot_height_change_mid_drag_does_not_teleport_and_resizes_on_exit_size_mo
                     snapped_b,
                     "snapshot mid-drag onto Monitor B must not teleport back to Monitor A"
                 );
-                assert_eq!(applied_placements.lock().unwrap().len(), placements_before_b);
+                assert_eq!(
+                    applied_placements.lock().unwrap().len(),
+                    placements_before_b
+                );
 
                 // Drop on Monitor B -> resizes cleanly on Monitor B at 144 DPI, BottomRight pinned!
                 tx.send(PlacementScriptEvent::ExitSizeMove(snapped_b))

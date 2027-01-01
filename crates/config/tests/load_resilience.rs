@@ -264,9 +264,8 @@ fn newer_schema_version_returns_defaults_without_overwriting_and_first_save_back
     // Include a future-version enum variant to verify schema_version is checked
     // before v1 AppConfig deserialization (must NOT be misclassified as corrupt).
     let future_version = SCHEMA_VERSION + 1;
-    let newer_schema_toml = format!(
-        "schema_version = {future_version}\ntheme = \"v2_hologram\"\nlocked = true\n"
-    );
+    let newer_schema_toml =
+        format!("schema_version = {future_version}\ntheme = \"v2_hologram\"\nlocked = true\n");
     let config_path = storage_dir.join("config.toml");
     let bak_path = storage_dir.join("config.toml.bak");
     fs::write(&config_path, &newer_schema_toml).expect("write newer-schema config.toml");
@@ -336,7 +335,8 @@ fn newer_schema_version_returns_defaults_without_overwriting_and_first_save_back
 
 #[cfg(windows)]
 #[test]
-fn portable_read_only_with_newer_schema_prioritizes_portable_read_only_and_buffers_schema_warning() {
+fn portable_read_only_with_newer_schema_prioritizes_portable_read_only_and_buffers_schema_warning()
+{
     let exe_dir = TempDir::new().expect("create temp exe dir");
     let app_data = TempDir::new().expect("create temp appdata dir");
     let future_version = SCHEMA_VERSION + 3;
@@ -375,7 +375,7 @@ fn portable_read_only_with_newer_schema_prioritizes_portable_read_only_and_buffe
 #[cfg(windows)]
 #[test]
 fn portable_read_only_with_corrupt_config_prioritizes_portable_read_only_and_buffers_corrupt_warning()
-{
+ {
     let exe_dir = TempDir::new().expect("create temp exe dir");
     let app_data = TempDir::new().expect("create temp appdata dir");
     let corrupt_toml = "theme = [broken\nlocked = \"wrong\"\n";
@@ -457,7 +457,3 @@ fn standard_mode_returns_io_error_when_existing_config_is_unreadable() {
         "expected ConfigError::Io, got: {err:?}"
     );
 }
-
-
-
-

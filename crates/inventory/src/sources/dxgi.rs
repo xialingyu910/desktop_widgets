@@ -8,6 +8,7 @@ const VENDOR_AMD_ATI: u32 = 0x1002;
 const VENDOR_AMD: u32 = 0x1022;
 const VENDOR_INTEL: u32 = 0x8086;
 const VENDOR_MICROSOFT: u32 = 0x1414;
+const DEVICE_MICROSOFT_BASIC_RENDER: u32 = 0x008C;
 const VENDOR_VMWARE: u32 = 0x15AD;
 const VENDOR_RED_HAT: u32 = 0x1AF4;
 const VENDOR_QEMU: u32 = 0x1234;
@@ -584,6 +585,16 @@ fn match_driver_version(
     None
 }
 
+fn is_software_adapter(adapter: &RawDxgiAdapter) -> bool {
+    // On headless/VM Windows hosts without a physical GPU, DXGI may return
+    // Microsoft Basic Render Driver (0x1414:0x008C) without setting
+    // DXGI_ADAPTER_FLAG_SOFTWARE.
+    adapter.is_software
+        || (adapter.vendor_id == VENDOR_MICROSOFT
+            && (adapter.device_id == DEVICE_MICROSOFT_BASIC_RENDER
+                || normalize_match_key(&adapter.description) == "microsoft basic render driver"))
+}
+
 fn build_gpu_inventory<F>(
     raw_adapters: &[RawDxgiAdapter],
     driver_entries: &[DisplayDriverEntry],
@@ -612,7 +623,7 @@ where
 
     let gpus = raw_adapters
         .iter()
-        .filter(|adapter| !adapter.is_software)
+        .filter(|adapter| !is_software_adapter(adapter))
         .map(|adapter| {
             let adapter_type = query_adapter_type(adapter.adapter_luid);
             let is_discrete = classify_discrete(
@@ -658,6 +669,19 @@ mod tests {
             },
             is_software,
         }
+    }
+
+    #[test]
+    fn filters_microsoft_basic_render_driver_even_without_software_flag() {
+        let raw = vec![
+            adapter("Microsoft Basic Render Driver", 0x1414, 0x008C, 0, 1, false),
+            adapter("Microsoft Basic Render Driver", 0x1414, 0x0000, 0, 2, false),
+            adapter("Microsoft Hyper-V Video", 0x1414, 0x5353, 0, 3, false),
+        ];
+
+        let gpus = build_gpu_inventory(&raw, &[], |_| None);
+        assert_eq!(gpus.len(), 1);
+        assert_eq!(gpus[0].name, "Microsoft Hyper-V Video");
     }
 
     #[test]

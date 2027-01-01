@@ -270,15 +270,8 @@ pub struct DetailVolumeBarLayout {
 /// clipping to [`DetailLayout::content_viewport_rect`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum DetailLayoutItem {
-    SectionDivider {
-        x_start: f32,
-        x_end: f32,
-        y: f32,
-    },
-    SectionHeader {
-        rect: DipRect,
-        title: String,
-    },
+    SectionDivider { x_start: f32, x_end: f32, y: f32 },
+    SectionHeader { rect: DipRect, title: String },
     KeyValue(DetailKvRowLayout),
     VolumeBar(DetailVolumeBarLayout),
 }
@@ -392,16 +385,18 @@ fn status_badge_width_dip(label: &'static str) -> f32 {
 }
 
 /// Computes the fixed 7-item left navigation rail geometry for a given `body_top_y`.
-fn build_nav_items(
-    body_top_y: f32,
-    selected_category: DetailCategory,
-) -> Vec<DetailNavItemLayout> {
+fn build_nav_items(body_top_y: f32, selected_category: DetailCategory) -> Vec<DetailNavItemLayout> {
     let item_width = (DETAIL_NAV_RAIL_WIDTH_DIP - DETAIL_NAV_PAD_X_DIP * 2.0).max(0.0);
     let mut items = Vec::with_capacity(DetailCategory::ALL.len());
     let mut y = body_top_y + DETAIL_NAV_PAD_TOP_DIP;
 
     for category in DetailCategory::ALL {
-        let rect = DipRect::new(DETAIL_NAV_PAD_X_DIP, y, item_width, DETAIL_NAV_ITEM_HEIGHT_DIP);
+        let rect = DipRect::new(
+            DETAIL_NAV_PAD_X_DIP,
+            y,
+            item_width,
+            DETAIL_NAV_ITEM_HEIGHT_DIP,
+        );
         let indicator_h = 16.0;
         let indicator_rect = DipRect::new(
             rect.x + 2.0,
@@ -592,7 +587,12 @@ pub fn compute_detail_layout_with_scroll(
     let mut banner_y = DETAIL_HEADER_HEIGHT_DIP;
     let mut banners = Vec::new();
     for banner in model.banners() {
-        let rect = DipRect::new(0.0, banner_y, DETAIL_WINDOW_WIDTH_DIP, DETAIL_BANNER_HEIGHT_DIP);
+        let rect = DipRect::new(
+            0.0,
+            banner_y,
+            DETAIL_WINDOW_WIDTH_DIP,
+            DETAIL_BANNER_HEIGHT_DIP,
+        );
         let text_rect = DipRect::new(
             DETAIL_BANNER_PAD_X_DIP,
             banner_y,
@@ -659,8 +659,7 @@ pub fn compute_detail_layout_with_scroll(
     match &model.body_state {
         DetailBodyState::Loading { message } => {
             let title_h = 28.0;
-            let title_y =
-                content_viewport_rect.y + (content_viewport_rect.height - title_h) * 0.5;
+            let title_y = content_viewport_rect.y + (content_viewport_rect.height - title_h) * 0.5;
             state_placeholder = Some(DetailStatePlaceholderLayout {
                 kind: DetailStatePlaceholderKind::Loading,
                 title_rect: DipRect::new(inner_x, title_y, inner_width, title_h),

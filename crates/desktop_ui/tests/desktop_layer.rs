@@ -54,11 +54,7 @@ fn shell_topology_resolves_win10_and_pre_24h2_worker_w_hosting_def_view() {
     let snapshot = ShellWindowSnapshot {
         progman: Some(0x1001),
         progman_def_view: None,
-        worker_w_windows: vec![
-            (0x2001, None),
-            (0x2002, Some(0x2003)),
-            (0x2004, None),
-        ],
+        worker_w_windows: vec![(0x2001, None), (0x2002, Some(0x2003)), (0x2004, None)],
     };
 
     let topology = resolve_desktop_shell_topology(&snapshot);
@@ -841,4 +837,3 @@ fn hiding_compact_view_mid_reveal_cancels_highlight_timer_cleanly() {
     let alphas: Vec<f32> = scenes.iter().map(|s| s.highlight_alpha).collect();
     assert_eq!(alphas, vec![0.0, 1.0, 0.0]);
 }
-

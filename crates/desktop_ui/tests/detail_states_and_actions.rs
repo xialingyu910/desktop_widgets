@@ -4,7 +4,9 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
 
-use contracts::{AppConfig, AutostartStatus, CpuInventory, HardwareInventory, InventoryState, UiEvent};
+use contracts::{
+    AppConfig, AutostartStatus, CpuInventory, HardwareInventory, InventoryState, UiEvent,
+};
 use desktop_ui::test_support::{
     CompactScene, DETAIL_COPY_BUTTON_LABEL, DETAIL_ERROR_TITLE, DETAIL_FOOTER_HEIGHT_DIP,
     DETAIL_HEADER_HEIGHT_DIP, DETAIL_LOADING_PLACEHOLDER, DETAIL_PRIVACY_FOOTER_TEXT,
@@ -106,10 +108,7 @@ fn all_five_inventory_states_map_to_exact_badges_banners_body_and_button_availab
         m_failed_cached.status_badge.label,
         DETAIL_STATUS_FAILED_CACHED
     );
-    assert_eq!(
-        m_failed_cached.status_badge.tone,
-        DetailStatusTone::Warning
-    );
+    assert_eq!(m_failed_cached.status_badge.tone, DetailStatusTone::Warning);
     assert_no_timestamp(m_failed_cached.status_badge.label);
     assert_eq!(m_failed_cached.body_state, DetailBodyState::Categories);
     assert_eq!(
@@ -306,7 +305,10 @@ fn header_controls_fit_without_overlap_and_hit_test_returns_client_for_buttons_c
     // Refresh button -> RefreshButton / Client.
     let ref_cx = layout.refresh_button.rect.x + layout.refresh_button.rect.width * 0.5;
     let ref_cy = layout.refresh_button.rect.y + layout.refresh_button.rect.height * 0.5;
-    assert_eq!(layout.hit_test(ref_cx, ref_cy), DetailHitZone::RefreshButton);
+    assert_eq!(
+        layout.hit_test(ref_cx, ref_cy),
+        DetailHitZone::RefreshButton
+    );
     assert_eq!(
         detail_hit_test(ref_cx, ref_cy),
         DetailHitZone::RefreshButton
@@ -412,7 +414,9 @@ fn degradation_and_error_banners_appear_across_all_categories_and_bound_viewport
     let layout_clean = compute_detail_layout(&model_clean, DetailCategory::Cpu);
     assert!(layout_clean.banners.is_empty());
     assert!((layout_clean.content_viewport_rect.y - DETAIL_HEADER_HEIGHT_DIP).abs() < 1e-3);
-    assert!((layout_clean.content_viewport_rect.bottom() - layout_clean.footer.rect.y).abs() < 1e-3);
+    assert!(
+        (layout_clean.content_viewport_rect.bottom() - layout_clean.footer.rect.y).abs() < 1e-3
+    );
 }
 
 #[test]
@@ -703,7 +707,10 @@ fn host_sequence_loading_ready_loading_failed_cached_failed_none_and_button_acti
                 assert_eq!(s2.layout.state_placeholder, None);
                 assert_eq!(s2.layout.banners.len(), 1);
                 assert_eq!(s2.layout.banners[0].tone, DetailBannerTone::Warning);
-                assert_eq!(cpu_name_in_scene(&s2).as_deref(), Some("AMD Ryzen 7 7800X3D"));
+                assert_eq!(
+                    cpu_name_in_scene(&s2).as_deref(),
+                    Some("AMD Ryzen 7 7800X3D")
+                );
 
                 // Click Copy -> emits CopyInventorySummary, zero extra Detail renders, zero local "已复制".
                 let renders_before_copy = rendered_bg.lock().unwrap().len();
@@ -733,7 +740,10 @@ fn host_sequence_loading_ready_loading_failed_cached_failed_none_and_button_acti
                 assert!(s3.layout.copy_button.enabled);
                 assert!(!s3.layout.refresh_button.enabled);
                 assert_eq!(s3.layout.state_placeholder, None);
-                assert_eq!(cpu_name_in_scene(&s3).as_deref(), Some("AMD Ryzen 7 7800X3D"));
+                assert_eq!(
+                    cpu_name_in_scene(&s3).as_deref(),
+                    Some("AMD Ryzen 7 7800X3D")
+                );
                 assert_eq!(s3.layout.banners.len(), 1);
                 assert_eq!(s3.layout.banners[0].tone, DetailBannerTone::Warning);
 
@@ -781,7 +791,10 @@ fn host_sequence_loading_ready_loading_failed_cached_failed_none_and_button_acti
                 assert_eq!(s4.layout.banners[0].tone, DetailBannerTone::Danger);
                 assert_eq!(s4.layout.banners[0].text, "WMI 响应超时");
                 assert_eq!(s4.layout.banners[1].tone, DetailBannerTone::Warning);
-                assert_eq!(cpu_name_in_scene(&s4).as_deref(), Some("AMD Ryzen 7 7800X3D"));
+                assert_eq!(
+                    cpu_name_in_scene(&s4).as_deref(),
+                    Some("AMD Ryzen 7 7800X3D")
+                );
 
                 // Both Copy and Refresh emit events in Failed { cached: Some }.
                 let ev_count_s4 = events_bg.lock().unwrap().len();
@@ -826,10 +839,7 @@ fn host_sequence_loading_ready_loading_failed_cached_failed_none_and_button_acti
                 inspect_ctrl(&tx, |_| ());
                 {
                     let evs = events_bg.lock().unwrap();
-                    assert_eq!(
-                        &evs[ev_count_s5..],
-                        &[UiEvent::RequestInventoryRefresh]
-                    );
+                    assert_eq!(&evs[ev_count_s5..], &[UiEvent::RequestInventoryRefresh]);
                 }
 
                 h.request_exit();

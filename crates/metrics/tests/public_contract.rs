@@ -45,7 +45,9 @@ fn c01_v1_public_surface_and_live_memory_cpu_smoke() {
                     assert!(temp.is_finite());
                 }
             }
-            other => panic!("expected Available GPU metrics when hardware GPU exists, got {other:?}"),
+            other => {
+                panic!("expected Available GPU metrics when hardware GPU exists, got {other:?}")
+            }
         }
     }
     // Differential channels (`disk`, `network`) return Unsupported on the first

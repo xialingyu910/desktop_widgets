@@ -38,6 +38,9 @@ fn c03_v1_public_surface_signatures_and_logs_dir_smoke() {
     // Smoke-test real OS Storage Location resolution via read-only logs_dir().
     let resolved_logs = logs_dir();
     assert!(resolved_logs.is_absolute());
-    assert_eq!(resolved_logs.file_name().and_then(|n| n.to_str()), Some("logs"));
+    assert_eq!(
+        resolved_logs.file_name().and_then(|n| n.to_str()),
+        Some("logs")
+    );
     assert_eq!(logs_dir(), resolved_logs);
 }

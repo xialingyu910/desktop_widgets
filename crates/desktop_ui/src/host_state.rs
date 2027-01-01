@@ -12,9 +12,7 @@ pub const DXGI_ERROR_DEVICE_RESET_CODE: i32 = 0x887A_0007_u32 as i32;
 
 #[cfg(windows)]
 const _: () = {
-    assert!(
-        D2DERR_RECREATE_TARGET_CODE == windows::Win32::Foundation::D2DERR_RECREATE_TARGET.0
-    );
+    assert!(D2DERR_RECREATE_TARGET_CODE == windows::Win32::Foundation::D2DERR_RECREATE_TARGET.0);
     assert!(
         DXGI_ERROR_DEVICE_REMOVED_CODE
             == windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED.0
@@ -29,9 +27,7 @@ const _: () = {
 pub const fn is_device_lost_hresult(code: i32) -> bool {
     matches!(
         code,
-        D2DERR_RECREATE_TARGET_CODE
-            | DXGI_ERROR_DEVICE_REMOVED_CODE
-            | DXGI_ERROR_DEVICE_RESET_CODE
+        D2DERR_RECREATE_TARGET_CODE | DXGI_ERROR_DEVICE_REMOVED_CODE | DXGI_ERROR_DEVICE_RESET_CODE
     )
 }
 

@@ -104,10 +104,7 @@ impl ScriptedNvmlBackend {
         load_result: Result<(), NvmlLoadError>,
         temps: impl IntoIterator<Item = (&'static str, Result<f32, ProbeError>)>,
     ) -> (Self, Arc<Mutex<NvmlScript>>) {
-        let map = temps
-            .into_iter()
-            .map(|(k, v)| (k.to_string(), v))
-            .collect();
+        let map = temps.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
         let state = Arc::new(Mutex::new(NvmlScript {
             load_calls: 0,
             load_result: Some(load_result),
@@ -206,10 +203,7 @@ fn polls_nvidia_temperature_by_pci_bdf_when_d0_confirmed_across_multi_gpu() {
     ]);
     let (nvml, nvml_state) = ScriptedNvmlBackend::new(
         Ok(()),
-        [
-            ("0000:01:00.0", Ok(64.0)),
-            ("0000:04:00.0", Ok(51.0)),
-        ],
+        [("0000:01:00.0", Ok(64.0)), ("0000:04:00.0", Ok(51.0))],
     );
 
     let probes = ProbeBundle::default()
@@ -226,7 +220,10 @@ fn polls_nvidia_temperature_by_pci_bdf_when_d0_confirmed_across_multi_gpu() {
     let MetricValue::Available(g0) = sampler.sample(t0).gpu else {
         panic!("expected Available GPU metrics");
     };
-    assert_eq!(g0.active_gpu_id.as_deref(), Some(r"PCI\VEN_10DE&DEV_2684\1"));
+    assert_eq!(
+        g0.active_gpu_id.as_deref(),
+        Some(r"PCI\VEN_10DE&DEV_2684\1")
+    );
     assert_eq!(g0.temperature_celsius, MetricValue::Available(64.0));
 
     // Switch to secondary NVIDIA GPU -> polls 0000:04:00.0 -> 51.0 C, still only 1 NVML init
@@ -279,16 +276,11 @@ fn skips_nvml_when_power_state_is_not_d0_or_query_fails_or_pnp_id_missing() {
         Some("0000:02:00.0"),
     );
 
-    let (power, power_state) = ScriptedPowerStateProbe::new([(
-        r"PCI\VEN_10DE&DEV_2704\1",
-        Ok(GpuPowerState::LowPower),
-    )]);
+    let (power, power_state) =
+        ScriptedPowerStateProbe::new([(r"PCI\VEN_10DE&DEV_2704\1", Ok(GpuPowerState::LowPower))]);
     let (nvml, nvml_state) = ScriptedNvmlBackend::new(
         Ok(()),
-        [
-            ("0000:01:00.0", Ok(58.0)),
-            ("0000:02:00.0", Ok(49.0)),
-        ],
+        [("0000:01:00.0", Ok(58.0)), ("0000:02:00.0", Ok(49.0))],
     );
 
     let probes = ProbeBundle::default()
@@ -327,14 +319,12 @@ fn skips_nvml_when_power_state_is_not_d0_or_query_fails_or_pnp_id_missing() {
     assert!(nvml_state.lock().unwrap().queried_bdfs.is_empty());
 
     // 2. CfgMgr32 power-state query fails -> conservatively skip NVML.
-    power_state
-        .lock()
-        .unwrap()
-        .states
-        .insert(
-            r"PCI\VEN_10DE&DEV_2704\1".into(),
-            Err(ProbeError::Unavailable("CM_Get_DevNode_PropertyW failed".into())),
-        );
+    power_state.lock().unwrap().states.insert(
+        r"PCI\VEN_10DE&DEV_2704\1".into(),
+        Err(ProbeError::Unavailable(
+            "CM_Get_DevNode_PropertyW failed".into(),
+        )),
+    );
     let MetricValue::Available(g2) = sampler.sample(t0 + Duration::from_secs(2)).gpu else {
         panic!("expected Available GPU metrics");
     };
@@ -447,10 +437,8 @@ fn mismatched_nvml_symbols_are_probed_at_most_once_per_session() {
         Some("0000:01:00.0"),
     );
 
-    let (power, _) = ScriptedPowerStateProbe::new([(
-        r"PCI\VEN_10DE&DEV_2704\1",
-        Ok(GpuPowerState::D0),
-    )]);
+    let (power, _) =
+        ScriptedPowerStateProbe::new([(r"PCI\VEN_10DE&DEV_2704\1", Ok(GpuPowerState::D0))]);
     let (nvml, nvml_state) = ScriptedNvmlBackend::new(
         Err(NvmlLoadError::SymbolMissing(
             "nvmlDeviceGetHandleByPciBusId_v2".into(),
@@ -512,10 +500,8 @@ fn maps_nvml_permission_denied_sanitizes_non_finite_and_isolates_failures() {
         Some("0000:01:00.0"),
     );
 
-    let (power, _) = ScriptedPowerStateProbe::new([(
-        r"PCI\VEN_10DE&DEV_2684\1",
-        Ok(GpuPowerState::D0),
-    )]);
+    let (power, _) =
+        ScriptedPowerStateProbe::new([(r"PCI\VEN_10DE&DEV_2684\1", Ok(GpuPowerState::D0))]);
     let (nvml, nvml_state) = ScriptedNvmlBackend::new(
         Ok(()),
         [("0000:01:00.0", Err(ProbeError::PermissionRestricted))],
@@ -602,13 +588,10 @@ fn nvml_init_permission_denied_maps_to_permission_restricted_without_retrying_lo
         Some("0000:01:00.0"),
     );
 
-    let (power, _) = ScriptedPowerStateProbe::new([(
-        r"PCI\VEN_10DE&DEV_2786\1",
-        Ok(GpuPowerState::D0),
-    )]);
+    let (power, _) =
+        ScriptedPowerStateProbe::new([(r"PCI\VEN_10DE&DEV_2786\1", Ok(GpuPowerState::D0))]);
     // NVML_ERROR_NO_PERMISSION == 4
-    let (nvml, nvml_state) =
-        ScriptedNvmlBackend::new(Err(NvmlLoadError::InitFailed(4)), []);
+    let (nvml, nvml_state) = ScriptedNvmlBackend::new(Err(NvmlLoadError::InitFailed(4)), []);
 
     let probes = ProbeBundle::default()
         .with_gpu_discovery(StaticGpuDiscoveryProbe {
@@ -665,10 +648,8 @@ fn supports_extensible_vendor_thermal_probe_behind_same_d0_gate() {
         Some("0000:03:00.0"),
     );
 
-    let (power, power_state) = ScriptedPowerStateProbe::new([(
-        r"PCI\VEN_1002&DEV_744C\1",
-        Ok(GpuPowerState::D0),
-    )]);
+    let (power, power_state) =
+        ScriptedPowerStateProbe::new([(r"PCI\VEN_1002&DEV_744C\1", Ok(GpuPowerState::D0))]);
     let (nvml, nvml_state) = ScriptedNvmlBackend::new(Ok(()), []);
     let amd_calls = Arc::new(Mutex::new(0usize));
 
@@ -695,11 +676,10 @@ fn supports_extensible_vendor_thermal_probe_behind_same_d0_gate() {
     assert_eq!(nvml_state.lock().unwrap().load_calls, 0);
 
     // In LowPower -> D0 gate blocks AMD thermal probe too.
-    power_state
-        .lock()
-        .unwrap()
-        .states
-        .insert(r"PCI\VEN_1002&DEV_744C\1".into(), Ok(GpuPowerState::LowPower));
+    power_state.lock().unwrap().states.insert(
+        r"PCI\VEN_1002&DEV_744C\1".into(),
+        Ok(GpuPowerState::LowPower),
+    );
     let MetricValue::Available(g1) = sampler.sample(t0 + Duration::from_secs(1)).gpu else {
         panic!("expected Available GPU metrics");
     };

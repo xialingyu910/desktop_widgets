@@ -43,12 +43,7 @@ impl ScriptedNetworkProbe {
 
 impl NetworkProbe for ScriptedNetworkProbe {
     fn check_setup(&mut self) -> Result<(), ProbeError> {
-        self.state
-            .lock()
-            .unwrap()
-            .setup
-            .clone()
-            .unwrap_or(Ok(()))
+        self.state.lock().unwrap().setup.clone().unwrap_or(Ok(()))
     }
 
     fn read_interfaces(&mut self) -> Result<Vec<RawNetworkInterface>, ProbeError> {
@@ -123,9 +118,27 @@ fn excludes_loopback_virtual_and_filter_interfaces_and_aggregates_active_physica
                 in_octets: 10_000,
                 out_octets: 2_000,
             },
-            physical_nic("11111111-1111-1111-1111-111111111111", "Ethernet", true, 10_000, 2_000),
-            physical_nic("22222222-2222-2222-2222-222222222222", "Wi-Fi", true, 50_000, 20_000),
-            physical_nic("33333333-3333-3333-3333-333333333333", "USB LAN", false, 7_000, 3_000),
+            physical_nic(
+                "11111111-1111-1111-1111-111111111111",
+                "Ethernet",
+                true,
+                10_000,
+                2_000,
+            ),
+            physical_nic(
+                "22222222-2222-2222-2222-222222222222",
+                "Wi-Fi",
+                true,
+                50_000,
+                20_000,
+            ),
+            physical_nic(
+                "33333333-3333-3333-3333-333333333333",
+                "USB LAN",
+                false,
+                7_000,
+                3_000,
+            ),
         ]));
 
         // Sample 1 (+2s):
@@ -165,9 +178,27 @@ fn excludes_loopback_virtual_and_filter_interfaces_and_aggregates_active_physica
                 in_octets: 777_000,
                 out_octets: 777_000,
             },
-            physical_nic("11111111-1111-1111-1111-111111111111", "Ethernet", true, 14_000, 4_000),
-            physical_nic("22222222-2222-2222-2222-222222222222", "Wi-Fi", true, 56_000, 21_000),
-            physical_nic("33333333-3333-3333-3333-333333333333", "USB LAN", false, 16_000, 12_000),
+            physical_nic(
+                "11111111-1111-1111-1111-111111111111",
+                "Ethernet",
+                true,
+                14_000,
+                4_000,
+            ),
+            physical_nic(
+                "22222222-2222-2222-2222-222222222222",
+                "Wi-Fi",
+                true,
+                56_000,
+                21_000,
+            ),
+            physical_nic(
+                "33333333-3333-3333-3333-333333333333",
+                "USB LAN",
+                false,
+                16_000,
+                12_000,
+            ),
         ]));
     }
 
@@ -490,17 +521,21 @@ fn reset_baseline_and_non_forward_dt_suppress_network_rate_without_spikes() {
     {
         let mut s = state.lock().unwrap();
         // t0: baseline
-        s.snapshots
-            .push_back(Ok(vec![physical_nic(eth_id, "Ethernet", true, 1_000, 1_000)]));
+        s.snapshots.push_back(Ok(vec![physical_nic(
+            eth_id, "Ethernet", true, 1_000, 1_000,
+        )]));
         // t1 (+1s): normal (+1_000 / +500)
-        s.snapshots
-            .push_back(Ok(vec![physical_nic(eth_id, "Ethernet", true, 2_000, 1_500)]));
+        s.snapshots.push_back(Ok(vec![physical_nic(
+            eth_id, "Ethernet", true, 2_000, 1_500,
+        )]));
         // t1 again (dt == 0): must return Unsupported
-        s.snapshots
-            .push_back(Ok(vec![physical_nic(eth_id, "Ethernet", true, 9_000, 9_000)]));
+        s.snapshots.push_back(Ok(vec![physical_nic(
+            eth_id, "Ethernet", true, 9_000, 9_000,
+        )]));
         // t0 (backwards dt): must return Unsupported
-        s.snapshots
-            .push_back(Ok(vec![physical_nic(eth_id, "Ethernet", true, 9_500, 9_500)]));
+        s.snapshots.push_back(Ok(vec![physical_nic(
+            eth_id, "Ethernet", true, 9_500, 9_500,
+        )]));
         // After reset_baseline() at t2: establishes new baseline at 100_000 / 50_000 -> Unsupported
         s.snapshots.push_back(Ok(vec![physical_nic(
             eth_id, "Ethernet", true, 100_000, 50_000,
@@ -583,10 +618,12 @@ fn os_errors_and_access_denied_degrade_only_network_channel() {
         s.snapshots
             .push_back(Err(ProbeError::Unavailable("GetIfTable2 failed".into())));
         // Recovery: first valid read after failures establishes baseline without spike.
-        s.snapshots
-            .push_back(Ok(vec![physical_nic(eth_id, "Ethernet", true, 50_000, 10_000)]));
-        s.snapshots
-            .push_back(Ok(vec![physical_nic(eth_id, "Ethernet", true, 52_000, 11_000)]));
+        s.snapshots.push_back(Ok(vec![physical_nic(
+            eth_id, "Ethernet", true, 50_000, 10_000,
+        )]));
+        s.snapshots.push_back(Ok(vec![physical_nic(
+            eth_id, "Ethernet", true, 52_000, 11_000,
+        )]));
     }
 
     let probes = ProbeBundle::default()

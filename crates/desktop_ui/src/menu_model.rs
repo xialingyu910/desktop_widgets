@@ -299,8 +299,14 @@ pub fn build_menu(state: &MenuState<'_>) -> Vec<MenuEntry> {
         MenuEntry::Separator,
         build_metrics_submenu(&state.config.visible_metrics),
         build_refresh_submenu(state.config.refresh_interval),
-        build_gpu_submenu(state.config.selection.gpu_id.as_deref(), state.available_gpus),
-        build_nic_submenu(state.config.selection.nic_id.as_deref(), state.available_nics),
+        build_gpu_submenu(
+            state.config.selection.gpu_id.as_deref(),
+            state.available_gpus,
+        ),
+        build_nic_submenu(
+            state.config.selection.nic_id.as_deref(),
+            state.available_nics,
+        ),
         build_theme_submenu(state.config.theme),
         build_opacity_submenu(state.config.opacity),
         MenuEntry::Separator,

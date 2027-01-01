@@ -276,9 +276,7 @@ fn aggregate_gpu_usage(sample: &GpuPdhSample, luid: GpuLuid) -> MetricValue<f32>
         return MetricValue::Unsupported;
     }
 
-    let max_sum = per_engine
-        .into_values()
-        .fold(f64::NEG_INFINITY, f64::max);
+    let max_sum = per_engine.into_values().fold(f64::NEG_INFINITY, f64::max);
 
     match sanitize_percent(max_sum) {
         Some(pct) => MetricValue::Available(pct),
@@ -517,11 +515,11 @@ mod win32_dxgi {
 
     use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
         CM_GETIDLIST_FILTER_CLASS, CM_GETIDLIST_FILTER_PRESENT, CM_Get_DevNode_PropertyW,
-        CM_Get_Device_ID_ListW, CM_Get_Device_ID_List_SizeW, CM_LOCATE_DEVNODE_NORMAL,
+        CM_Get_Device_ID_List_SizeW, CM_Get_Device_ID_ListW, CM_LOCATE_DEVNODE_NORMAL,
         CM_Locate_DevNodeW, CR_SUCCESS,
     };
     use windows_sys::Win32::Devices::Properties::{
-        DEVPROP_TYPE_UINT32, DEVPKEY_Device_Address, DEVPKEY_Device_BusNumber,
+        DEVPKEY_Device_Address, DEVPKEY_Device_BusNumber, DEVPROP_TYPE_UINT32,
     };
     use windows_sys::Win32::Foundation::LUID;
     use windows_sys::core::{GUID, HRESULT};
@@ -574,10 +572,8 @@ mod win32_dxgi {
         adapter: u32,
         pp_adapter: *mut *mut ComObject,
     ) -> HRESULT;
-    type GetDesc1Fn = unsafe extern "system" fn(
-        this: *mut ComObject,
-        p_desc: *mut DxgiAdapterDesc1,
-    ) -> HRESULT;
+    type GetDesc1Fn =
+        unsafe extern "system" fn(this: *mut ComObject, p_desc: *mut DxgiAdapterDesc1) -> HRESULT;
 
     struct ComGuard(*mut ComObject);
 
@@ -745,7 +741,8 @@ mod win32_dxgi {
 
         let mut buf = vec![0u16; list_len as usize];
         // SAFETY: `buf` is sized to `list_len` UTF-16 code units.
-        let cr = unsafe { CM_Get_Device_ID_ListW(filter.as_ptr(), buf.as_mut_ptr(), list_len, flags) };
+        let cr =
+            unsafe { CM_Get_Device_ID_ListW(filter.as_ptr(), buf.as_mut_ptr(), list_len, flags) };
         if cr != CR_SUCCESS {
             return Vec::new();
         }
@@ -775,7 +772,9 @@ mod win32_dxgi {
         let mut wide = to_wide_null(instance_id);
         let mut devinst: u32 = 0;
         // SAFETY: `wide` is NUL-terminated and `devinst` receives the located node handle.
-        let cr = unsafe { CM_Locate_DevNodeW(&mut devinst, wide.as_mut_ptr(), CM_LOCATE_DEVNODE_NORMAL) };
+        let cr = unsafe {
+            CM_Locate_DevNodeW(&mut devinst, wide.as_mut_ptr(), CM_LOCATE_DEVNODE_NORMAL)
+        };
         if cr != CR_SUCCESS {
             return (None, None);
         }
@@ -1002,13 +1001,7 @@ mod tests {
         );
         assert_eq!(
             eng_sub,
-            Some((
-                GpuLuid {
-                    high: 1,
-                    low: 0xFF,
-                },
-                "VideoDecode_0".to_string()
-            ))
+            Some((GpuLuid { high: 1, low: 0xFF }, "VideoDecode_0".to_string()))
         );
 
         let mem = parse_gpu_memory_instance("luid_0x00000000_0x00012ABC_phys_0");
@@ -1049,7 +1042,10 @@ mod tests {
             false,
             Some("PDH_INVALID_HANDLE".into()),
         );
-        assert_eq!(err, Err(ProbeError::Unavailable("PDH_INVALID_HANDLE".into())));
+        assert_eq!(
+            err,
+            Err(ProbeError::Unavailable("PDH_INVALID_HANDLE".into()))
+        );
 
         // One NeedsBaseline + one Unavailable -> propagates Unavailable rather than masking as NeedsBaseline.
         let err = finalize_gpu_pdh_sample(
@@ -1057,7 +1053,10 @@ mod tests {
             true,
             Some("PDH_INVALID_HANDLE".into()),
         );
-        assert_eq!(err, Err(ProbeError::Unavailable("PDH_INVALID_HANDLE".into())));
+        assert_eq!(
+            err,
+            Err(ProbeError::Unavailable("PDH_INVALID_HANDLE".into()))
+        );
 
         // Only NeedsBaseline -> returns NeedsBaseline.
         let err = finalize_gpu_pdh_sample(GpuPdhSample::default(), true, None);

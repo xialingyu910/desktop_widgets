@@ -6,9 +6,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
 
-use contracts::{
-    AppConfig, AutostartStatus, InventoryState, OpacityPreset, UiEvent, WindowLayer,
-};
+use contracts::{AppConfig, AutostartStatus, InventoryState, OpacityPreset, UiEvent, WindowLayer};
 use desktop_ui::test_support::{
     CompactScene, CompactWindowHitTest, HostBackend, HostController, MenuCommand, MenuEntry,
     PixelRect, RenderError, WakeupMessage, WakeupPoster, WindowInfo, build_menu,
@@ -391,19 +389,29 @@ fn menu_toggle_click_through_updates_badge_and_stays_independent_of_locked() {
     assert_eq!(snaps.len(), 5);
 
     // Verify all 4 (locked, click_through) combinations and hit-test independence.
-    assert!(!snaps[0].locked && !snaps[0].configured_click_through && !snaps[0].effective_click_through);
+    assert!(
+        !snaps[0].locked && !snaps[0].configured_click_through && !snaps[0].effective_click_through
+    );
     assert_eq!(snaps[0].body_hit_test, CompactWindowHitTest::Caption);
 
-    assert!(!snaps[1].locked && snaps[1].configured_click_through && snaps[1].effective_click_through);
+    assert!(
+        !snaps[1].locked && snaps[1].configured_click_through && snaps[1].effective_click_through
+    );
     assert_eq!(snaps[1].body_hit_test, CompactWindowHitTest::Caption);
 
-    assert!(snaps[2].locked && snaps[2].configured_click_through && snaps[2].effective_click_through);
+    assert!(
+        snaps[2].locked && snaps[2].configured_click_through && snaps[2].effective_click_through
+    );
     assert_eq!(snaps[2].body_hit_test, CompactWindowHitTest::Client);
 
-    assert!(snaps[3].locked && !snaps[3].configured_click_through && !snaps[3].effective_click_through);
+    assert!(
+        snaps[3].locked && !snaps[3].configured_click_through && !snaps[3].effective_click_through
+    );
     assert_eq!(snaps[3].body_hit_test, CompactWindowHitTest::Client);
 
-    assert!(!snaps[4].locked && !snaps[4].configured_click_through && !snaps[4].effective_click_through);
+    assert!(
+        !snaps[4].locked && !snaps[4].configured_click_through && !snaps[4].effective_click_through
+    );
     assert_eq!(snaps[4].body_hit_test, CompactWindowHitTest::Caption);
 
     // Startup (false) -> Enable (true) -> Disable (false). ToggleLocked never touches apply_click_through.
@@ -621,7 +629,10 @@ fn toggling_click_through_off_while_suspended_persists_false_and_stays_off_after
     assert!(!snaps[2].effective_click_through);
 
     // Backend calls: startup(true) -> suspend(false), NEVER re-enabled on recovery!
-    assert_eq!(*log.applied_click_through.lock().unwrap(), vec![true, false]);
+    assert_eq!(
+        *log.applied_click_through.lock().unwrap(),
+        vec![true, false]
+    );
 
     // Exactly 1 ConfigChanged (from the user's explicit toggle while suspended).
     let events = emitted.lock().unwrap();
@@ -686,7 +697,10 @@ fn enabling_click_through_while_tray_absent_defers_activation_until_tray_recover
     assert!(snaps[1].configured_click_through && snaps[1].effective_click_through);
 
     // Startup(false), then activated(true) only when tray recovers.
-    assert_eq!(*log.applied_click_through.lock().unwrap(), vec![false, true]);
+    assert_eq!(
+        *log.applied_click_through.lock().unwrap(),
+        vec![false, true]
+    );
     assert_eq!(emitted.lock().unwrap().len(), 1);
     assert!(has_warning_click_through_badge(
         log.rendered_scenes.lock().unwrap().last().unwrap()
@@ -786,7 +800,10 @@ fn reveal_compact_view_preserves_click_through_when_visible_hidden_and_suspended
     assert!(emitted.lock().unwrap().is_empty());
 
     // apply_click_through only called at startup(true) and tray loss(false) — NEVER by reveal!
-    assert_eq!(*log.applied_click_through.lock().unwrap(), vec![true, false]);
+    assert_eq!(
+        *log.applied_click_through.lock().unwrap(),
+        vec![true, false]
+    );
     assert_eq!(log.reveal_timer_starts.load(Ordering::SeqCst), 3);
 
     // All scenes before tray loss kept the "穿透" badge; post-suspension scenes had it hidden.
