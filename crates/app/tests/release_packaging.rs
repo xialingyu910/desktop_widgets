@@ -368,6 +368,7 @@ fn release_script_handles_cargo_stderr_and_relative_target_dir_from_non_root_cwd
         .current_dir(&non_root_cwd)
         .env("PATH", &combined_path)
         .env("CARGO_TARGET_DIR", "rel-target")
+        .env_remove("PSModulePath")
         .output()
         .expect("failed to execute powershell.exe");
 
@@ -384,17 +385,16 @@ fn release_script_handles_cargo_stderr_and_relative_target_dir_from_non_root_cwd
         b"fake-release-binary"
     );
 
-    // SHA-256 of b"fake-release-binary"
+    // Exact SHA-256 of b"fake-release-binary"
     let shasums_bytes = fs::read(out_dir.join("SHA256SUMS.txt")).expect("SHA256SUMS.txt missing");
     assert!(
         !shasums_bytes.starts_with(&[0xEF, 0xBB, 0xBF]),
         "SHA256SUMS.txt must be UTF-8 without BOM"
     );
     let shasums = String::from_utf8(shasums_bytes).unwrap();
-    assert!(
-        shasums.ends_with("  desktop_widgets.exe\n")
-            && shasums.len() == 64 + 2 + "desktop_widgets.exe\n".len(),
-        "unexpected SHA256SUMS.txt format: {shasums:?}"
+    assert_eq!(
+        shasums,
+        "c05b02831ff0eac877bb8396673ceec2bb91139349fb15e56fbfaba1d6cb0f11  desktop_widgets.exe\n"
     );
 
     // Also verify non-zero cargo exit code still fails the script cleanly.
@@ -417,6 +417,7 @@ fn release_script_handles_cargo_stderr_and_relative_target_dir_from_non_root_cwd
         .current_dir(&non_root_cwd)
         .env("PATH", &combined_path)
         .env("CARGO_TARGET_DIR", "rel-target")
+        .env_remove("PSModulePath")
         .output()
         .expect("failed to execute powershell.exe");
     assert!(

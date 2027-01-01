@@ -47,7 +47,15 @@ New-Item -ItemType Directory -Path $ResolvedOutDir -Force | Out-Null
 $DestExe = Join-Path $ResolvedOutDir $BinaryName
 Copy-Item -LiteralPath $BuiltExe -Destination $DestExe -Force
 
-$Hash = (Get-FileHash -LiteralPath $DestExe -Algorithm SHA256).Hash.ToLowerInvariant()
+$Sha256 = [System.Security.Cryptography.SHA256]::Create()
+$Stream = [System.IO.File]::OpenRead($DestExe)
+try {
+    $HashBytes = $Sha256.ComputeHash($Stream)
+    $Hash = ([System.BitConverter]::ToString($HashBytes) -replace "-", "").ToLowerInvariant()
+} finally {
+    $Stream.Dispose()
+    $Sha256.Dispose()
+}
 $ShaSumsPath = Join-Path $ResolvedOutDir "SHA256SUMS.txt"
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 [System.IO.File]::WriteAllText($ShaSumsPath, "$Hash  $BinaryName`n", $Utf8NoBom)
